@@ -93,6 +93,16 @@ uv run pytest -m unit
 uv run pytest -m "not slow"
 ```
 
+### Opt-in AppleScript Dialog Test
+
+The year-drift timeout test displays a real dialog for one second on an interactive macOS desktop. Leave it unanswered so it dismisses itself and returns `timeout`; Music.app does not need to be running.
+
+```bash test="skip"
+RUN_APPLESCRIPT_GUI_TESTS=1 uv run pytest tests/integration/services/apple/test_ask_year_drift_real.py -n 0 --no-cov
+```
+
+The test skips by default, on other platforms, and whenever `CI` or `GITHUB_ACTIONS` is set, even with the opt-in enabled. Its subprocess has a ten-second deadline so a broken dialog cannot hang the test run.
+
 ## Git Workflow
 
 ### Branch Strategy
