@@ -18,7 +18,6 @@ if TYPE_CHECKING:
     from core.models.track_models import AppConfig
 
 
-# noinspection PyTypeChecker
 class IncrementalRunTracker:
     """Utility class for tracking incremental run timestamps.
 
