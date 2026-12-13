@@ -2,7 +2,7 @@
     Optimized script for getting track parameters from the Music library.
 
     PERFORMANCE: Uses reference-based bulk property access instead of per-track iteration.
-    This provides ~2000x speedup for large libraries (37k tracks: 3 seconds vs ~2 hours).
+    Paged reads select live persistent IDs and fetch complete records for the requested page.
 
     KEY FEATURES:
     - Uses explicit separators (ASCII 30 for fields, ASCII 29 for lines)
@@ -45,6 +45,9 @@ on run argv
 
 	set fieldSeparator to ASCII character 30
 	set lineSeparator to ASCII character 29
+	if selectedArtist is "" and batchLimit > 0 then
+		return my fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
+	end if
 	set finalResult to {}
 
 	tell application "Music"
@@ -55,20 +58,6 @@ on run argv
 			else
 				set trackRef to a reference to (every track of library playlist 1 whose (artist is selectedArtist) or (album artist is selectedArtist))
 			end if
-		else if batchLimit > 0 then
-			-- Batch mode: get tracks from offset to offset+limit-1
-			set totalTracks to (count of tracks of library playlist 1)
-
-			if batchOffset > totalTracks then
-				return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & totalTracks
-			end if
-
-			set endIndex to batchOffset + batchLimit - 1
-			if endIndex > totalTracks then
-				set endIndex to totalTracks
-			end if
-
-			set trackRef to a reference to (tracks batchOffset thru endIndex of library playlist 1)
 		else
 			if minDateAdded is not missing value then
 				set trackRef to a reference to (every track of library playlist 1 whose date added > minDateAdded)
@@ -83,8 +72,7 @@ on run argv
 			return "NO_TRACKS_FOUND"
 		end if
 
-		-- BULK FETCH all properties at once (this is the major optimization)
-		-- Using reference allows fetching all N tracks' properties in a single Apple Event
+		-- Fetch each property column in one Apple Event.
 		set idList to persistent ID of trackRef
 		set nameList to name of trackRef
 		set artistList to artist of trackRef
@@ -154,6 +142,93 @@ on run argv
 
 	return resultString
 end run
+
+
+on fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
+	-- Numeric ranges can include deleted tracks and fail with -1728.
+	tell application "Music"
+		try
+			set liveIDs to persistent ID of every track of library playlist 1
+		on error errMsg number errNum
+			if errNum is not -1728 then error errMsg number errNum
+			if (count of (every track of library playlist 1)) is not 0 then error errMsg number errNum
+			set liveIDs to {}
+		end try
+	end tell
+
+	set liveCount to count of liveIDs
+	if batchOffset < 1 or batchOffset > liveCount then
+		return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & liveCount
+	end if
+	set pageEnd to batchOffset + batchLimit - 1
+	if pageEnd > liveCount then set pageEnd to liveCount
+
+	set pageRows to {}
+	set queryLimit to 500
+	-- Bound the size of the predicate sent to Music.app, even for large page requests.
+	repeat with startPosition from batchOffset to pageEnd by queryLimit
+		set endPosition to startPosition + queryLimit - 1
+		if endPosition > pageEnd then set endPosition to pageEnd
+		set expectedIDs to items startPosition thru endPosition of liveIDs
+		set pageRecords to my readPageRecords(expectedIDs)
+		set returnedIDs to {}
+		repeat with trackReference in pageRecords
+			set trackRecord to contents of trackReference
+			tell application "Music" to set end of returnedIDs to persistent ID of trackRecord
+			set rowText to my serializePageRecord(trackRecord, fieldSeparator)
+			if rowText is not "" then set end of pageRows to rowText
+		end repeat
+		if returnedIDs is not expectedIDs then return "ERROR:LIBRARY_CHANGED_DURING_READ"
+	end repeat
+	if pageRows is {} then return "EMPTY_TRACK_PAGE"
+	return my joinValues(pageRows, lineSeparator)
+end fetchLivePage
+
+
+on readPageRecords(pageIDs)
+	-- Music.app accepts equality clauses joined by OR. Bind the IDs as data.
+	set bindings to {}
+	set conditions to {}
+	repeat with position from 1 to count of pageIDs
+		set variableName to "pageID" & position
+		set end of bindings to "set " & variableName & " to item " & position & " of requestedIDs"
+		set end of conditions to "(persistent ID is " & variableName & ")"
+	end repeat
+	set sourceCode to "on run {requestedIDs}" & linefeed & my joinValues(bindings, linefeed) & linefeed & ¬
+		"tell application " & quote & "Music" & quote & " to return properties of (every track of library playlist 1 whose " & ¬
+		my joinValues(conditions, " or ") & ")" & linefeed & "end run"
+	return run script sourceCode with parameters {pageIDs}
+end readPageRecords
+
+
+on serializePageRecord(trackRecord, fieldSeparator)
+	tell application "Music"
+		set statusText to my normalize_cloud_status(cloud status of trackRecord)
+		if not my is_valid_cloud_status(statusText) then return ""
+		set releaseDate to missing value
+		try
+			set releaseDate to release date of trackRecord
+		on error errMsg number errNum
+			-- Some record classes omit this optional property.
+			if errNum is not -1728 then error errMsg number errNum
+		end try
+		set trackFields to {my text_or_empty(persistent ID of trackRecord), my text_or_empty(name of trackRecord), ¬
+			my text_or_empty(artist of trackRecord), my text_or_empty(album artist of trackRecord), ¬
+			my text_or_empty(album of trackRecord), my text_or_empty(genre of trackRecord), ¬
+			my formatDate(date added of trackRecord), my formatDate(modification date of trackRecord), ¬
+			statusText, my normalize_year(year of trackRecord), my extractYearFromDate(releaseDate), ""}
+	end tell
+	return my joinValues(trackFields, fieldSeparator)
+end serializePageRecord
+
+
+on joinValues(valuesList, separator)
+	set oldDelimiters to AppleScript's text item delimiters
+	set AppleScript's text item delimiters to separator
+	set joinedText to valuesList as text
+	set AppleScript's text item delimiters to oldDelimiters
+	return joinedText
+end joinValues
 
 
 on normalize_cloud_status(statusValue)

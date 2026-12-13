@@ -161,6 +161,43 @@ class TestMissedTracks:
         assert tracks == [batched]
         missed_fetcher.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("first_name", "second_name", "expected_name"),
+        [("Original", "Updated", "Updated"), ("Original", "Rejected", None), ("Rejected", "Updated", "Updated")],
+        ids=["updated", "latest-row-rejected", "valid-after-rejection"],
+    )
+    async def test_reconciles_pages_after_live_library_changes(
+        self,
+        mock_ap_client: MagicMock,
+        mock_cache_service: MagicMock,
+        loggers: tuple[logging.Logger, logging.Logger],
+        config: AppConfig,
+        *,
+        first_name: str,
+        second_name: str,
+        expected_name: str | None,
+    ) -> None:
+        """Keep the latest live rows in index order and fetch a track skipped between pages."""
+        missed = TrackDict(id="3", name="Missed", artist="Artist", album="Album")
+        missed_fetcher = AsyncMock(return_value=[missed])
+        fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config, missed_track_fetcher=missed_fetcher)
+        fetcher._track_validator = lambda candidates: [track for track in candidates if track.name != "Rejected"]
+        mock_ap_client.fetch_all_track_ids = AsyncMock(return_value=["2", "1", missed.id])
+        first_page = f"1\x1e{first_name}\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1d2\x1eOther\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01"
+        second_page = f"1\x1e{second_name}\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1d4\x1eGone\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01"
+        mock_ap_client.run_script = AsyncMock(side_effect=[first_page, second_page, "ERROR:OFFSET_OUT_OF_BOUNDS:offset=5:total=3"])
+
+        tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        expected = [("2", "Other"), ("3", "Missed")]
+        if expected_name is not None:
+            expected.insert(1, ("1", expected_name))
+        assert [(track.id, track.name) for track in tracks] == expected
+        assert fetcher.rejected_ids == ({"1"} if expected_name is None else set())
+        missed_fetcher.assert_awaited_once_with([missed.id])
+        mock_cache_service.set_async.assert_awaited_once_with("tracks_all", tracks)
+
 
 class TestRejectedTracks:
     """A track the scripts return but validation rejects is read; re-reading it by id cannot change that."""
@@ -185,7 +222,7 @@ class TestRejectedTracks:
             console_logger=console_logger,
             error_logger=error_logger,
             config=config,
-            track_validator=lambda tracks: [track for track in tracks if track.id != rejected.id],
+            track_validator=lambda candidates: [track for track in candidates if track.id != rejected.id],
             artist_processor=AsyncMock(),
             snapshot_loader=AsyncMock(return_value=None),
             snapshot_persister=persister,
@@ -220,7 +257,7 @@ class TestRejectedMissedTracks:
         mock_ap_client.fetch_all_track_ids = AsyncMock(return_value=[kept.id, rejected.id])
         persister = AsyncMock()
         fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config, missed_track_fetcher=AsyncMock(return_value=[rejected]))
-        fetcher._track_validator = lambda tracks: [track for track in tracks if track.id != rejected.id]
+        fetcher._track_validator = lambda candidates: [track for track in candidates if track.id != rejected.id]
         fetcher._snapshot_persister = persister
         fetcher._can_use_snapshot = lambda _artist: True
 
@@ -397,6 +434,32 @@ class TestFetchTracksRawFallback:
             await fetcher._fetch_tracks_in_batches_raw(100)
 
             mock_console.status.assert_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("suffix", ["", "\n", "\r\n"])
+    async def test_continues_past_filtered_page(
+        self,
+        mock_ap_client: MagicMock,
+        mock_cache_service: MagicMock,
+        loggers: tuple[logging.Logger, logging.Logger],
+        config: AppConfig,
+        suffix: str,
+    ) -> None:
+        """A filtered page advances to the next live positions until the offset reaches the end."""
+        fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config)
+        mock_ap_client.run_script = AsyncMock(
+            side_effect=[
+                *[f"EMPTY_TRACK_PAGE{suffix}"] * 5,
+                "501\x1eTrack\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01",
+                "ERROR:OFFSET_OUT_OF_BOUNDS:offset=601:total=501",
+            ],
+        )
+
+        tracks = await fetcher._fetch_tracks_in_batches_raw(100)
+
+        assert [track.id for track in tracks] == ["501"]
+        expected = [[str(offset), "100"] for offset in range(1, 602, 100)]
+        assert [call.args[1][1:] for call in mock_ap_client.run_script.await_args_list] == expected
 
 
 class TestProcessSingleBatch:

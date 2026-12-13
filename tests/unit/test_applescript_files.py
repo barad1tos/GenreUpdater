@@ -158,3 +158,73 @@ return statusText & ":" & (is_valid_cloud_status(statusText) as text)
     result = subprocess.run([OSASCRIPT, "-"], input=query + "\n\n".join(handlers), check=True, capture_output=True, text=True, timeout=10)
 
     assert result.stdout.strip() == "prerelease:true"
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(
+    ("position_list", "expected"),
+    [
+        ("{2}", "ERROR:LIBRARY_CHANGED_DURING_READ"),
+        ("{3, 2}", "ERROR:LIBRARY_CHANGED_DURING_READ"),
+        (
+            "{2, 3}",
+            LINE_SEPARATOR.join(
+                FIELD_SEPARATOR.join(
+                    (
+                        track_id,
+                        f"Track {suffix}",
+                        f"Artist {suffix}",
+                        f"Credit {suffix}",
+                        f"Album {suffix}",
+                        "Jazz",
+                        "2021-01-01 00:00:00",
+                        "2023-01-01 00:00:00",
+                        "prerelease",
+                        str(year),
+                        "2019",
+                        "",
+                    ),
+                )
+                for track_id, suffix, year in (("TWO", "Two", 2025), ("THREE", "Three", 2026))
+            ),
+        ),
+    ],
+    ids=["missing-record", "same-length-id-reorder", "later-page-with-all-fields"],
+)
+def test_batch_returns_complete_live_records(position_list: str, expected: str) -> None:
+    """Serialize the requested native records, or reject a changed selection."""
+    source = (SCRIPTS / FETCH_TRACKS).read_text(encoding="utf-8")
+    source = source.replace("persistent ID of every track of library playlist 1", '{"ONE", "TWO", "THREE"}')
+    source = source.replace("return run script sourceCode with parameters {pageIDs}", "return my fixtureRecords(pageIDs)")
+    source += f"""
+on fixtureRecords(pageIDs)
+    if pageIDs is not {{"TWO", "THREE"}} then error "Wrong page"
+    set rowValues to {{my sampleTrack("ONE", "One", 2024), my sampleTrack("TWO", "Two", 2025), my sampleTrack("THREE", "Three", 2026)}}
+    set selectedRows to {{}}
+    repeat with rowPosition in {position_list}
+        set end of selectedRows to item rowPosition of rowValues
+    end repeat
+    return selectedRows
+end fixtureRecords
+
+on sampleTrack(trackID, suffix, trackYear)
+    using terms from application "Music"
+        return {{persistent ID:trackID, name:"Track " & suffix, artist:"Artist " & suffix, album artist:"Credit " & suffix, ¬
+            album:"Album " & suffix, genre:"Jazz", date added:my sampleDate(2021), modification date:my sampleDate(2023), ¬
+            cloud status:prerelease, year:trackYear, release date:my sampleDate(2019)}}
+    end using terms from
+end sampleTrack
+
+on sampleDate(sampleYear)
+    set stamp to current date
+    set day of stamp to 1
+    set month of stamp to January
+    set year of stamp to sampleYear
+    set time of stamp to 0
+    return stamp
+end sampleDate
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-", "", "2", "2"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    assert result.stdout.rstrip("\r\n") == expected

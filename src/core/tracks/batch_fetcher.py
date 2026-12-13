@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 from core.logger import get_shared_console
 from core.models.metadata_utils import parse_tracks
 from core.tracks.track_delta import LINE_SEPARATOR
-from core.apple_script_names import FETCH_TRACKS, NO_TRACKS_FOUND
+from core.apple_script_names import EMPTY_TRACK_PAGE, FETCH_TRACKS, NO_TRACKS_FOUND
 
 if TYPE_CHECKING:
     import logging
@@ -117,28 +117,34 @@ class BatchTrackFetcher:
         # Snapshot not available - proceed with batch processing
         self.rejected_ids = set()
         all_tracks = await self._fetch_tracks_in_batches(batch_size)
-        missed_tracks, whole_library = await self._fetch_missed_tracks(all_tracks)
+        library_ids = await self.ap_client.fetch_all_track_ids()
+        missed_tracks, whole_library = await self._fetch_missed_tracks(all_tracks, library_ids)
         all_tracks += missed_tracks
+        if self.rejected_ids:
+            all_tracks = [track for track in all_tracks if str(track.id) not in self.rejected_ids]
+        if library_ids:
+            # Pages span separate reads. Keep one current row per ID in live order.
+            tracks_by_id = {str(track.id): track for track in all_tracks}
+            all_tracks = [tracks_by_id[track_id] for track_id in library_ids if track_id in tracks_by_id]
 
         # Cache and persist results
         await self._cache_and_persist_results(all_tracks, full_scan=whole_library)
 
         return all_tracks
 
-    async def _fetch_missed_tracks(self, batched_tracks: list[TrackDict]) -> tuple[list[TrackDict], bool]:
+    async def _fetch_missed_tracks(self, batched_tracks: list[TrackDict], library_ids: list[str]) -> tuple[list[TrackDict], bool]:
         """Fetch the tracks Music.app lists that no batch returned.
 
-        Index ranges also count deleted tracks, so they drift from the library's track order and the last tracks
-        of the library fall past the final batch; a batch that failed and stopped the loop leaves the rest of the
-        library unread as well. Missed tracks are read one persistent ID lookup at a time, so a large gap is slow.
+        The library can change between pages, and a failed page can leave tracks unread.
+        Reading those tracks by persistent ID recovers missing rows before saving the snapshot.
 
         Args:
             batched_tracks: Tracks the batches returned
+            library_ids: Current library IDs in native order
 
         Returns:
             The missed tracks, and whether every track Music.app lists was read
         """
-        library_ids = await self.ap_client.fetch_all_track_ids()
         if not library_ids:
             self.error_logger.warning(
                 "Music.app listed no track ids, so the library read cannot be checked; its snapshot does not count as a full scan"
@@ -162,9 +168,10 @@ class BatchTrackFetcher:
         return missed_tracks, not unread_ids
 
     async def _validate_and_process(self, tracks: list[TrackDict]) -> list[TrackDict]:
-        """Validate parsed tracks, record the ids validation rejects, and apply artist renames to the rest."""
+        """Validate tracks, remember each ID's latest validation result, and process accepted rows."""
         validated_tracks = self._track_validator(tracks)
-        self.rejected_ids |= {str(track.id) for track in tracks} - {str(track.id) for track in validated_tracks}
+        self.rejected_ids.update(str(track.id) for track in tracks)
+        self.rejected_ids.difference_update(str(track.id) for track in validated_tracks)
         await self._artist_processor(validated_tracks)
         return validated_tracks
 
@@ -340,9 +347,13 @@ class BatchTrackFetcher:
                 return None
             self.error_logger.error("Batch %d AppleScript error: %s", batch_number, raw_output)
             return None
-        if raw_output == NO_TRACKS_FOUND:
+        marker = raw_output.rstrip("\r\n")
+        if marker == NO_TRACKS_FOUND:
             self.console_logger.info("Batch %d: no tracks found", batch_number)
             return None
+        if marker == EMPTY_TRACK_PAGE:
+            self.console_logger.debug("Batch %d: page has no eligible tracks, continuing", batch_number)
+            return [], True, False
 
         # Parse the batch
         batch_tracks = parse_tracks(raw_output, self.error_logger)
