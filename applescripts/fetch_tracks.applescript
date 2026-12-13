@@ -8,7 +8,7 @@
     - Uses explicit separators (ASCII 30 for fields, ASCII 29 for lines)
     - Bulk property fetching via reference approach
     - Handles AppleScript raw enum constants (e.g., «constant ****kSub»)
-    - Filters tracks at the source, returning ONLY those with modifiable statuses
+    - Returns editable tracks and read-only prerelease tracks for the pipeline
     - Emits each track's persistent ID as its id: it survives Music.app renumbering its track ids
 *)
 
@@ -108,7 +108,7 @@ on run argv
 				set rawStatus to my item_or_missing(statusList, idx)
 				set statusText to my normalize_cloud_status(rawStatus)
 
-				-- Keep only tracks with modifiable cloud status
+				-- Keep editable tracks and prerelease tracks for read-only processing
 				if my is_valid_cloud_status(statusText) then
 					-- Retrieve pre-fetched values
 					set track_id to my text_or_empty(my item_or_missing(idList, idx))
@@ -172,7 +172,7 @@ on normalize_cloud_status(statusValue)
 			if statusText contains "constant" then
 				-- Map 4-char codes to status strings
 				if statusText contains "kSub" then return "subscription"
-				if statusText contains "kPre" then return "prerelease"
+				if statusText contains "kPrR" or statusText contains "kPre" then return "prerelease"
 				if statusText contains "kLoc" then return "local only"
 				if statusText contains "kPur" then return "purchased"
 				if statusText contains "kMat" then return "matched"
@@ -192,9 +192,8 @@ end normalize_cloud_status
 
 
 on is_valid_cloud_status(statusText)
-	-- Returns true if the cloud status allows editing
-	-- Excludes "prerelease" as they are read-only and cause permission errors
-	return statusText is in {"local only", "purchased", "matched", "uploaded", "subscription", "downloaded"}
+	-- Include prerelease tracks so the pipeline can apply its prerelease policy.
+	return statusText is in {"local only", "purchased", "matched", "uploaded", "subscription", "downloaded", "prerelease"}
 end is_valid_cloud_status
 
 

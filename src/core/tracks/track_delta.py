@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from core.models.track_status import is_prerelease_status, normalize_track_status
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
@@ -14,12 +16,15 @@ __all__ = [
     "FIELD_SEPARATOR",
     "LINE_SEPARATOR",
     "TrackDelta",
+    "TrackState",
     "carry_tool_record",
     "compute_track_delta",
     "find_changed_years",
     "has_identity_changed",
+    "has_status_changed",
     "has_track_changed",
     "parse_id_year_records",
+    "parse_track_states",
     "split_applescript_rows",
     "year_text",
 ]
@@ -56,17 +61,28 @@ def year_text(value: str | int | None) -> str:
     return "" if text == "0" else text
 
 
-def parse_id_year_records(raw: str) -> dict[str, str]:
-    """Parse `fetch_track_ids.applescript` output (persistent ID, year per record) into id → year text.
+@dataclass(frozen=True, slots=True)
+class TrackState:
+    """Metadata available from the library's lightweight index."""
 
-    Records are separated by LINE_SEPARATOR, the two fields by FIELD_SEPARATOR; a record without an id is dropped.
-    """
-    years: dict[str, str] = {}
+    year: str
+    status: str = ""
+
+
+def parse_track_states(raw: str) -> dict[str, TrackState]:
+    """Read persistent IDs, years and optional cloud statuses from the bulk AppleScript index."""
+    tracks: dict[str, TrackState] = {}
     for record in raw.split(LINE_SEPARATOR):
-        raw_id, _, year = record.partition(FIELD_SEPARATOR)
+        raw_id, _, fields = record.partition(FIELD_SEPARATOR)
         if track_id := raw_id.strip():
-            years[track_id] = year_text(year)
-    return years
+            year, _, status = fields.partition(FIELD_SEPARATOR)
+            tracks[track_id] = TrackState(year_text(year), normalize_track_status(status))
+    return tracks
+
+
+def parse_id_year_records(raw: str) -> dict[str, str]:
+    """Project the track index to persistent IDs and years."""
+    return {track_id: state.year for track_id, state in parse_track_states(raw).items()}
 
 
 @dataclass(slots=True)
@@ -109,6 +125,13 @@ def _field_changed(current: str, stored: str) -> bool:
     return bool(current and current != stored)
 
 
+def has_status_changed(current: str | None, stored: str | None) -> bool:
+    """Detect status transitions, including read-only status discovered on a legacy row."""
+    current_status = normalize_track_status(current)
+    stored_status = normalize_track_status(stored)
+    return bool(current_status and current_status != stored_status and (stored_status or is_prerelease_status(current_status)))
+
+
 def has_track_changed(current: TrackDict, stored: TrackDict) -> bool:
     """Check if track metadata has changed between current and stored versions.
 
@@ -124,25 +147,20 @@ def has_track_changed(current: TrackDict, stored: TrackDict) -> bool:
         True if any relevant field has changed (track_status, genre, year)
 
     """
-    stored_track_status = stored.track_status or ""
-    current_track_status = current.track_status or ""
-
     stored_genre = stored.genre or ""
     current_genre = current.genre or ""
 
     stored_year = str(stored.year or "")
     current_year = str(current.year or "")
 
-    # Only consider track_status change if both stored and current have meaningful values
-    # This prevents mass updates on first run after adding track_status field
-    track_status_changed = stored_track_status and current_track_status and current_track_status != stored_track_status
+    track_status_changed = has_status_changed(current.track_status, stored.track_status)
 
     # Check for changes in metadata fields relevant to genre/year processing
     genre_changed = _field_changed(current_genre, stored_genre)
     # A year Apple emptied is a change too, or the clear would never open the incremental gate
     year_changed = year_text(current_year) != year_text(stored_year)
 
-    return bool(track_status_changed or genre_changed or year_changed)
+    return track_status_changed or genre_changed or year_changed
 
 
 def has_identity_changed(current: TrackDict, stored: TrackDict) -> bool:

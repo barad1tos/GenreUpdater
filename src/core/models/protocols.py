@@ -24,7 +24,6 @@ from typing import (
 from core.models.track_models import TrackDict
 
 if TYPE_CHECKING:
-    from core.models.release_record import ReleaseRecord
     import asyncio
     from collections.abc import Callable, Sequence
     from contextlib import AbstractAsyncContextManager
@@ -39,7 +38,9 @@ if TYPE_CHECKING:
         LibraryDeltaCache,
         PendingAlbumEntry,
     )
+    from core.models.release_record import ReleaseRecord
     from core.models.track_models import CachedApiResult
+    from core.tracks.track_delta import TrackState
 
 # Type variable for generic cached values
 T = TypeVar("T")
@@ -414,8 +415,20 @@ class AppleScriptClientProtocol(Protocol):
         """
         ...
 
+    async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
+        """Fetch the year and cloud status of each indexed track in one bulk read.
+
+        Args:
+            timeout: Timeout in seconds for script execution.
+
+        Returns:
+            Library-ordered mapping from persistent IDs to track states, or an empty mapping if the read failed.
+
+        """
+        ...
+
     async def fetch_all_track_years(self, timeout: float | None = None) -> dict[str, str]:
-        """Fetch the persistent ID and year of every editable track in one bulk read.
+        """Fetch the persistent ID and year of each indexed track in one bulk read.
 
         Args:
             timeout: Timeout in seconds for script execution

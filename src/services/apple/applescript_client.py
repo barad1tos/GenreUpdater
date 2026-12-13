@@ -14,13 +14,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
-from core.logger import LogFormat, spinner
-from core.models.protocols import AppleScriptClientProtocol
-from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR, parse_id_year_records
-from services.apple.applescript_executor import AppleScriptExecutor
-from services.apple.file_validator import AppleScriptFileValidator
-from services.apple.rate_limiter import AppleScriptRateLimiter
-from services.apple.sanitizer import AppleScriptSanitizer
 from core.apple_script_names import (
     FETCH_TRACK_IDS,
     FETCH_TRACKS,
@@ -28,10 +21,19 @@ from core.apple_script_names import (
     NO_TRACKS_FOUND,
     UPDATE_PROPERTY,
 )
+from core.logger import LogFormat, spinner
+from core.models.metadata_utils import AppleScriptFieldIndex
+from core.models.protocols import AppleScriptClientProtocol
+from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR, parse_id_year_records, parse_track_states
+from services.apple.applescript_executor import AppleScriptExecutor
+from services.apple.file_validator import AppleScriptFileValidator
+from services.apple.rate_limiter import AppleScriptRateLimiter
+from services.apple.sanitizer import AppleScriptSanitizer
 
 if TYPE_CHECKING:
     from core.models.track_models import AppConfig
     from core.retry_handler import DatabaseRetryHandler
+    from core.tracks.track_delta import TrackState
     from metrics import Analytics
 
 # Logging constants
@@ -418,7 +420,7 @@ class AppleScriptClient(AppleScriptClientProtocol):
         """Fetch just track IDs from Music.app: the key list of the same bulk read as fetch_all_track_years.
 
         Rescans and cache invalidation use it to tell new and removed tracks apart without fetching full metadata;
-        Smart Delta reads fetch_all_track_years itself.
+        Smart Delta also reads cloud status from the index.
 
         Args:
             timeout: Timeout in seconds for script execution
@@ -431,15 +433,39 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
     @track_instance_method("applescript_fetch_all_years")
     async def fetch_all_track_years(self, timeout: float | None = None) -> dict[str, str]:
-        """Fetch the persistent ID and year of every editable track (one bulk read of about 2 s on 33K tracks).
-
-        Smart Delta compares the years with its snapshot to notice years changed outside the tool.
+        """Fetch the persistent ID and year of each indexed track in one bulk read.
 
         Args:
             timeout: Timeout in seconds for script execution
 
         Returns:
             Persistent ID → year text ("" when the track has no year), in library order; empty when the read failed
+
+        """
+        index = await self._fetch_track_index(timeout)
+        return parse_id_year_records(index)
+
+    async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
+        """Fetch the year and cloud status of each indexed track in one bulk read.
+
+        Args:
+            timeout: Timeout in seconds for script execution.
+
+        Returns:
+            Library-ordered mapping from persistent IDs to track states, or an empty mapping if the read failed.
+
+        """
+        index = await self._fetch_track_index(timeout)
+        return parse_track_states(index)
+
+    async def _fetch_track_index(self, timeout: float | None) -> str:
+        """Read the raw AppleScript index or return an empty string on failure.
+
+        Args:
+            timeout: Timeout in seconds for script execution.
+
+        Returns:
+            Raw index rows.
 
         """
         timeout_float = _resolve_timeout(
@@ -449,7 +475,7 @@ class AppleScriptClient(AppleScriptClientProtocol):
             DEFAULT_FETCH_IDS_TIMEOUT_SECONDS,
         )
 
-        async with spinner("Fetching all track IDs and years from Music.app..."):
+        async with spinner("Fetching the track index from Music.app..."):
             raw_output = await self.run_script(
                 FETCH_TRACK_IDS,
                 timeout=timeout_float,
@@ -457,16 +483,15 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
         if not raw_output:
             self.console_logger.warning("No track IDs returned from Music.app")
-            return {}
+            return ""
 
         # Check for error from AppleScript
         if raw_output.startswith("ERROR:"):
             self.error_logger.error("AppleScript error: %s", raw_output[6:])
-            return {}
+            return ""
 
-        years = parse_id_year_records(raw_output)
-        self.console_logger.info("Fetched %d track IDs", len(years))
-        return years
+        self.console_logger.info("Fetched %d track index rows", raw_output.count(LINE_SEPARATOR) + 1)
+        return raw_output
 
     @staticmethod
     def _parse_track_output(raw_output: str) -> list[dict[str, str]]:
@@ -490,11 +515,9 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
             fields = line.split(FIELD_SEPARATOR)
 
-            # Expected fields: id, name, artist, album_artist, album, genre, date_added,
-            # track_status, year, release_year, "" (empty placeholder, ignored)
-            # Note: year_set_by_mgu is a tracking field managed by year_batch.py,
-            # NOT from AppleScript. The last field is always empty.
             if len(fields) >= MIN_TRACK_OUTPUT_FIELDS:
+                # Legacy rows had no modification date and ended with an empty field.
+                legacy_offset = int(len(fields) <= AppleScriptFieldIndex.RELEASE_YEAR + 1)
                 track = {
                     "id": fields[0],
                     "name": fields[1],
@@ -503,10 +526,9 @@ class AppleScriptClient(AppleScriptClientProtocol):
                     "album": fields[4],
                     "genre": fields[5],
                     "date_added": fields[6],
-                    "track_status": fields[7],
-                    "year": fields[8],
-                    "release_year": fields[9],
-                    # fields[10] is empty placeholder - intentionally not exposed
+                    "track_status": fields[AppleScriptFieldIndex.TRACK_STATUS - legacy_offset],
+                    "year": fields[AppleScriptFieldIndex.YEAR - legacy_offset],
+                    "release_year": fields[AppleScriptFieldIndex.RELEASE_YEAR - legacy_offset],
                 }
                 tracks.append(track)
             else:

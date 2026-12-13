@@ -61,7 +61,10 @@ on run argv
                         set the_track to (first track of library playlist 1 whose persistent ID is trackID)
 
                         -- Perform update based on property name
-                        if propName is "genre" then
+                        if cloud status of the_track is prerelease then
+                            log "Track " & trackID & " is prerelease (read-only)"
+                            set failedCount to failedCount + 1
+                        else if propName is "genre" then
                             set genre of the_track to propValue
                         else if propName is "year" then
                             set propValueInt to propValue as integer

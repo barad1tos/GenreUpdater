@@ -10,6 +10,7 @@ import pytest
 
 from core.dry_run import DRY_RUN_SUCCESS_MESSAGE, DryRunAppleScriptClient
 from core.models.types import AppleScriptClientProtocol
+from core.tracks.track_delta import TrackState
 from tests.factories import create_test_app_config
 
 if TYPE_CHECKING:
@@ -201,3 +202,12 @@ async def test_fetch_all_track_years_delegates_to_the_real_client(dry_run_client
 
     assert await dry_run_client.fetch_all_track_years(timeout=5.0) == {"1": "2016"}
     mock_real_client.fetch_all_track_years.assert_awaited_once_with(timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_dry_run_reads_track_states(dry_run_client: DryRunAppleScriptClient, mock_real_client: Any) -> None:
+    prerelease = TrackState(year="2016", status="prerelease")
+    mock_real_client.fetch_all_track_states = AsyncMock(return_value={"1": prerelease})
+
+    assert await dry_run_client.fetch_all_track_states(timeout=5.0) == {"1": prerelease}
+    mock_real_client.fetch_all_track_states.assert_awaited_once_with(timeout=5.0)

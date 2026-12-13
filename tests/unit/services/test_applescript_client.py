@@ -464,3 +464,20 @@ Track 3|Artist 3|Album 3|2022|Pop"""
 
         with pytest.raises(AppleScriptSanitizationError, match="move"):
             sanitizer.validate_script_code("move file to folder")
+
+
+@pytest.mark.asyncio
+async def test_fetch_tracks_by_ids_reads_status_after_modification_date(applescript_test_dir: Path) -> None:
+    """The modern row passes its status and year to the by-ID consumer."""
+    config = create_test_app_config(apple_scripts_dir=str(applescript_test_dir))
+    client = AppleScriptClient(config=config, analytics=MockAnalytics())
+    await client.initialize()
+    row = "1\x1eTrack\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1e2025-03-01\x1eprerelease\x1e2016\x1e2018\x1e"
+
+    with patch.object(client, "run_script", new_callable=AsyncMock, return_value=row):
+        tracks = await client.fetch_tracks_by_ids(["1"])
+
+    assert len(tracks) == 1
+    assert tracks[0]["track_status"] == "prerelease"
+    assert tracks[0]["year"] == "2016"
+    assert tracks[0]["release_year"] == "2018"

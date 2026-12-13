@@ -121,6 +121,10 @@ on run argv
             end try
 
             if trackExists then
+                if cloud status of trackRef is prerelease then
+                    return "Error: Track " & tID & " is prerelease (read-only)"
+                end if
+
                 -- Combined read-compare-write logic for each property
                 set currentValue to ""
 

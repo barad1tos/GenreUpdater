@@ -9,7 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from core.apple_script_names import ASK_YEAR_DRIFT, FETCH_TRACK_IDS, NOTIFY_YEAR_CHANGES
+from core.apple_script_names import (
+    ASK_YEAR_DRIFT,
+    BATCH_UPDATE_TRACKS,
+    FETCH_TRACK_IDS,
+    FETCH_TRACKS,
+    FETCH_TRACKS_BY_IDS,
+    NOTIFY_YEAR_CHANGES,
+    UPDATE_PROPERTY,
+)
 from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "applescripts"
@@ -57,9 +65,12 @@ def test_the_id_read_uses_the_separators_the_parser_splits_on() -> None:
 
 
 @pytest.mark.skipif(OSACOMPILE is None, reason="osacompile is macOS only")
-@pytest.mark.parametrize("name", [ASK_YEAR_DRIFT, NOTIFY_YEAR_CHANGES, FETCH_TRACK_IDS])
+@pytest.mark.parametrize(
+    "name", [ASK_YEAR_DRIFT, NOTIFY_YEAR_CHANGES, FETCH_TRACK_IDS, FETCH_TRACKS, FETCH_TRACKS_BY_IDS, UPDATE_PROPERTY, BATCH_UPDATE_TRACKS]
+)
 def test_scripts_compile(name: str, tmp_path: Path) -> None:
     assert OSACOMPILE is not None
-    result = subprocess.run([OSACOMPILE, "-o", str(tmp_path / "out.scpt"), str(SCRIPTS / name)], check=False, capture_output=True, text=True)
+    compiled = tmp_path / "out.scpt"
+    subprocess.run([OSACOMPILE, "-o", str(compiled), str(SCRIPTS / name)], check=True)
 
-    assert result.returncode == 0, result.stderr
+    assert compiled.is_file()

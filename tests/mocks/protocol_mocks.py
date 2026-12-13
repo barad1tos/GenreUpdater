@@ -10,11 +10,11 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, overload
 
-from core.models.track_models import CachedApiResult, TrackDict
 from core.models.cache_types import AlbumCacheEntry, PendingAlbumEntry, VerificationReason
+from core.models.track_models import CachedApiResult, TrackDict
+from core.tracks.track_delta import TrackState
 
 if TYPE_CHECKING:
-    from core.models.release_record import ReleaseRecord
     from collections.abc import Awaitable, Callable
 
     from core.models.protocols import (
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         ExternalApiServiceProtocol,
         PendingVerificationServiceProtocol,
     )
+    from core.models.release_record import ReleaseRecord
 
 
 class MockAppleScriptError(RuntimeError):
@@ -136,6 +137,11 @@ class MockAppleScriptClient:
         """Return the persistent ID and year of every track the library lists."""
         del timeout
         return self.library_track_years
+
+    async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
+        """Return the lightweight index entries for the test library."""
+        ids = await self.fetch_all_track_ids(timeout=timeout)
+        return {track_id: TrackState(self.library_track_years.get(track_id, "")) for track_id in ids}
 
 
 class MockCacheService:

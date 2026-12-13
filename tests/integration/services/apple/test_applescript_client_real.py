@@ -19,9 +19,15 @@ from typing import TYPE_CHECKING
 import pytest
 
 from app.app_config import Config
-from core.apple_script_names import FETCH_TRACKS
+from core.apple_script_names import FETCH_TRACKS, FETCH_TRACKS_BY_IDS, NO_TRACKS_FOUND
+from core.models.metadata_utils import parse_tracks
+from core.models.track_status import is_prerelease_status
+from core.tracks.prerelease_handler import PrereleaseHandler
 from metrics.analytics import Analytics, LoggerContainer
 from services.apple.applescript_client import AppleScriptClient
+from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
+from tests.mocks.protocol_mocks import MockPendingVerificationService
 
 if TYPE_CHECKING:
     from core.models.track_models import AppConfig
@@ -35,10 +41,10 @@ def is_music_app_running() -> bool:
             capture_output=True,
             text=True,
             timeout=5,
-            check=False,
+            check=True,
         )
         return result.stdout.strip() == "true"
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+    except (subprocess.SubprocessError, FileNotFoundError):
         return False
 
 
@@ -127,7 +133,6 @@ class TestMusicAppConnection:
         applescript_client: AppleScriptClient,
     ) -> None:
         """Test client can be initialized with real config."""
-        assert applescript_client is not None
         assert applescript_client.apple_scripts_dir is not None
         assert Path(applescript_client.apple_scripts_dir).exists()
 
@@ -173,5 +178,54 @@ class TestRunScriptFile:
             timeout=30,
         )
 
-        # Should return empty or valid output (no crash)
-        assert result is not None or result == ""
+        assert result is not None
+        assert result.strip() == NO_TRACKS_FOUND
+
+
+@pytest.mark.asyncio
+async def test_music_app_prerelease_contract(console_logger: logging.Logger, error_logger: logging.Logger) -> None:
+    """Read the native enum, refresh one track by ID and run its read-only prerelease policy."""
+    result = subprocess.run(
+        [
+            "/usr/bin/osascript",
+            "-e",
+            """
+            tell application "Music"
+                set AppleScript's text item delimiters to linefeed
+                return (persistent ID of every track of library playlist 1 whose cloud status is prerelease) as text
+            end tell
+            """,
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=15,
+    )
+    expected_ids = set(result.stdout.split())
+    scripts_dir = Path(__file__).resolve().parents[4] / "applescripts"
+    config = create_test_app_config(apple_scripts_dir=str(scripts_dir))
+    applescript_client = AppleScriptClient(config=config, analytics=MockAnalytics())
+    await applescript_client.initialize()
+    states = await applescript_client.fetch_all_track_states(timeout=30)
+    actual_ids = {track_id for track_id, state in states.items() if is_prerelease_status(state.status)}
+
+    assert states, "Music.app did not return a library index"
+    assert actual_ids == expected_ids
+    if expected_ids:
+        track_id = min(expected_ids)
+        raw = await applescript_client.run_script(FETCH_TRACKS_BY_IDS, [track_id], timeout=20)
+        assert raw
+        tracks = parse_tracks(raw, error_logger)
+        assert len(tracks) == 1
+        assert tracks[0].id == track_id
+
+        pending = MockPendingVerificationService()
+        handler = PrereleaseHandler(
+            console_logger=console_logger,
+            config=config,
+            pending_verification=pending,
+            prerelease_recheck_days=7,
+        )
+        assert await handler.handle_prerelease_tracks(tracks[0].artist, tracks[0].album, tracks) == (False, [])
+        assert len(pending.marked_albums) == 1
+        assert pending.marked_albums[0][2] == "prerelease"

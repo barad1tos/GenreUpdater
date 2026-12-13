@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     import logging
 
     from core.models.track_models import AppConfig
+    from core.tracks.track_delta import TrackState
 
 DRY_RUN_SUCCESS_MESSAGE = "Success (dry run)"
 
@@ -153,8 +154,20 @@ class DryRunAppleScriptClient(AppleScriptClientProtocol):
         self.console_logger.info("DRY-RUN: Fetching all track IDs (delegating to real client)")
         return await self._real_client.fetch_all_track_ids(timeout=timeout)
 
+    async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
+        """Fetch the year and cloud status of each indexed track in one bulk read.
+
+        Args:
+            timeout: Timeout in seconds for script execution.
+
+        Returns:
+            Library-ordered mapping from persistent IDs to track states, or an empty mapping if the read failed.
+
+        """
+        return await self._real_client.fetch_all_track_states(timeout=timeout)
+
     async def fetch_all_track_years(self, timeout: float | None = None) -> dict[str, str]:
-        """Fetch every editable track's id and year - delegates to real client in dry-run mode.
+        """Fetch each indexed track's ID and year - delegates to real client in dry-run mode.
 
         Args:
             timeout: Timeout in seconds for script execution
