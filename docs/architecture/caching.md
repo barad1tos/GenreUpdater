@@ -119,7 +119,7 @@ cache_ttl_seconds: 1800  # Override default 5 min to 30 min for long sessions
 
 Cache keys are SHA-256 hashes of the names after `normalize_for_matching` (trimmed and lowercased), so an album matches whatever its case or spacing:
 
-```python test="skip"
+```python {test="skip"}
 """Cache keys for one album."""
 
 from services.cache.hash_service import UnifiedHashService

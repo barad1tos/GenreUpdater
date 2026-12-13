@@ -19,7 +19,7 @@ The recommended approach is a **daemon** that monitors your Music library and ap
 
 Copy the project to a stable location:
 
-```bash test="skip"
+```bash {test="skip"}
 cp -r /path/to/project ~/.local/share/genreupdater/app
 ```
 
@@ -221,7 +221,7 @@ caching:
 
 For simpler scheduling, use cron instead:
 
-```bash test="skip"
+```bash {test="skip"}
 crontab -e
 ```
 

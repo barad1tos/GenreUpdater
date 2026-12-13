@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from markdown import Markdown
+from mkdocs.config import load_config
 from pytest_examples import CodeExample, EvalExample, find_examples
 
 DOCS_DIR = Path(__file__).parent.parent / "docs"
@@ -33,6 +35,20 @@ def test_docs_python_examples(example: CodeExample, eval_example: EvalExample) -
     if example.prefix_settings().get("test") == "skip":
         pytest.skip("Marked as illustrative")
     eval_example.lint(example)
+
+
+def test_illustrative_examples_render_as_code() -> None:
+    """Render marked examples with the same Markdown extensions as the site."""
+    config = load_config(str(DOCS_DIR.parent / "mkdocs.yml"))
+    renderer = Markdown(extensions=config.markdown_extensions, extension_configs=config.mdx_configs)
+    marked_fence = re.compile(r"""^```[\w+-]+[^\n]*test=(["'])skip\1[^\n]*\n.*?^```[ \t]*$""", re.MULTILINE | re.DOTALL)
+    for path in sorted(DOCS_DIR.rglob("*.md")):
+        relative_path = path.relative_to(DOCS_DIR)
+        if any(part in _EXCLUDED_DIRS for part in relative_path.parts):
+            continue
+        for example in marked_fence.finditer(path.read_text(encoding="utf-8")):
+            rendered = renderer.reset().convert(example[0])
+            assert "<pre" in rendered, f"{relative_path} example did not render as a code block: {example[0].splitlines()[0]}"
 
 
 # Bash code block validation via shellcheck
