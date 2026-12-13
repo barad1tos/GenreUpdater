@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.apple.applescript_client import AppleScriptClient
+from services.apple.applescript_client import AppleScriptClient, _resolve_timeout
 from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
 
 if TYPE_CHECKING:
     from core.models.track_models import AppConfig
@@ -29,6 +30,7 @@ def base_config(tmp_path: Path) -> AppConfig:
         apple_scripts_dir=str(scripts_dir),
         apple_script_concurrency=2,
         applescript_timeout_seconds=30,
+        applescript_timeouts={"default": 45},
     )
 
 
@@ -41,10 +43,20 @@ def client(
     """Create AppleScriptClient instance."""
     return AppleScriptClient(
         config=base_config,
-        analytics=MagicMock(),
+        analytics=MockAnalytics(),
         console_logger=console_logger,
         error_logger=error_logger,
     )
+
+
+@pytest.mark.parametrize(
+    ("timeout", "configured_default", "legacy_default", "expected"),
+    [(2.5, 45, 30, 2.5), (0.0, 45, 30, 0.0), (None, 45, 30, 45.0), (None, None, 30, 30.0), (None, None, None, 600.0)],
+    ids=["explicit", "explicit-zero", "configured", "legacy", "fallback"],
+)
+def test_resolve_timeout(timeout: float | None, configured_default: int | None, legacy_default: int | None, expected: float) -> None:
+    """Keep the timeout precedence and fallback independent of execution."""
+    assert _resolve_timeout(timeout, configured_default, legacy_default, fallback=600.0) == expected
 
 
 class TestInitializationErrors:
@@ -236,6 +248,18 @@ class TestRunScript:
             assert result == "Success"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("timeout", "expected"), [(None, 45.0), (2.5, 2.5), (0.0, 0.0)])
+    async def test_passes_timeout_to_executor(self, client: AppleScriptClient, timeout: float | None, expected: float) -> None:
+        """Use the configured default only when no timeout was provided."""
+        await client.initialize()
+        with patch.object(client.executor, "run_osascript", AsyncMock(return_value="Success")) as mock_run:
+            assert await client.run_script("update_property.applescript", timeout=timeout) == "Success"
+
+        mock_run.assert_awaited_once()
+        assert mock_run.await_args is not None
+        assert mock_run.await_args.args[2] == expected
+
+    @pytest.mark.asyncio
     async def test_raises_timeout_error(self, client: AppleScriptClient) -> None:
         """Test raises TimeoutError when script times out."""
         await client.initialize()
@@ -304,6 +328,7 @@ class TestRunScriptFileAccessValidation:
             assert result is None
 
 
+@pytest.mark.filterwarnings("error::RuntimeWarning", "error::pytest.PytestUnraisableExceptionWarning")
 class TestFetchTracksByIds:
     """Tests for fetch_tracks_by_ids method."""
 
@@ -322,17 +347,18 @@ class TestFetchTracksByIds:
         # Create mock output that matches expected format
         field_sep = "\x1e"
         line_sep = "\x1d"
-        track_data = (
-            f"123{field_sep}Track Name{field_sep}Artist{field_sep}Album Artist{field_sep}"
+        track_fields = (
+            f"Track Name{field_sep}Artist{field_sep}Album Artist{field_sep}"
             f"Album{field_sep}Rock{field_sep}2023-01-01{field_sep}subscription{field_sep}"
             f"2020{field_sep}2020{field_sep}{line_sep}"
         )
 
         with patch.object(client, "run_script", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = track_data
-            result = await client.fetch_tracks_by_ids(["123", "456"], batch_size=1)
-            assert len(result) == 2  # Called twice with batch_size=1
-            assert mock_run.call_count == 2
+            mock_run.side_effect = [f"{track_id}{field_sep}{track_fields}" for track_id in ("123", "456")]
+            result = await client.fetch_tracks_by_ids(["123", "456"], batch_size=1, timeout=2.5)
+            assert [track["id"] for track in result] == ["123", "456"]
+            assert [call.args[1] for call in mock_run.await_args_list] == [["123"], ["456"]]
+            assert [call.kwargs["timeout"] for call in mock_run.await_args_list] == [2.5, 2.5]
 
     @pytest.mark.asyncio
     async def test_handles_no_tracks_found_response(self, client: AppleScriptClient) -> None:
@@ -362,10 +388,9 @@ class TestFetchTracksByIds:
         with patch.object(client, "run_script", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = ""
             await client.fetch_tracks_by_ids(["123"])
-            # Check that timeout was passed
-            mock_run.assert_called_once()
-            call_kwargs = mock_run.call_args
-            assert "timeout" in call_kwargs.kwargs
+            mock_run.assert_awaited_once()
+            assert mock_run.await_args is not None
+            assert mock_run.await_args.kwargs["timeout"] == 45.0
 
 
 class TestParseTrackOutput:
@@ -557,3 +582,6 @@ class TestFetchAllTrackYears:
             result = await client.fetch_all_track_years()
 
         assert result == {"1": "2016", "2": "", "3": ""}
+        mock_run.assert_awaited_once()
+        assert mock_run.await_args is not None
+        assert mock_run.await_args.kwargs["timeout"] == 45.0
