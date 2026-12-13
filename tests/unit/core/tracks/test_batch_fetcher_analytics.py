@@ -303,9 +303,16 @@ class TestCompleteLibraryRead:
         fetcher = bulk_fetcher
         initial_index = mock_ap_client.fetch_all_track_states.return_value
         current_index = {**initial_index, "A2": TrackState("2020", "subscription")}
-        mock_ap_client.fetch_all_track_states.side_effect = [initial_index, current_index]
         mock_ap_client.fetch_all_track_ids.return_value = list(current_index)
         fetcher._track_validator = lambda rows: [row for row in rows if row.track_status != "prerelease"]
+        processor = fetcher._artist_processor
+        assert isinstance(processor, AsyncMock)
+
+        def change_library(_tracks: list[TrackDict]) -> None:
+            """Publish the newer track state while the initial rows are processed."""
+            mock_ap_client.fetch_all_track_states.return_value = current_index
+
+        processor.side_effect = change_library
         fresh_tracks = [
             TrackDict(id=track_id, name="Song", artist="Artist", album="Album", track_status=state.status)
             for track_id, state in current_index.items()
@@ -317,6 +324,7 @@ class TestCompleteLibraryRead:
 
         fallback.assert_awaited_once_with(2)
         assert tracks == fresh_tracks
+        assert not fetcher.rejected_ids
         persister.assert_awaited_once_with(fresh_tracks, list(current_index), full_scan=True, library_mtime_override=None)
 
 
