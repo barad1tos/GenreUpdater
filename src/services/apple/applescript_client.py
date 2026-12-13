@@ -48,6 +48,27 @@ MIN_TRACK_OUTPUT_FIELDS: int = 10
 _logger = logging.getLogger(__name__)
 
 
+def _resolve_timeout(
+    timeout: float | None,
+    configured_default: int | None,
+    legacy_default: int | None,
+    fallback: float,
+) -> float:
+    """Resolve an explicit limit before the configured defaults.
+
+    Args:
+        timeout: Explicit timeout in seconds, if supplied.
+        configured_default: Default from the per-operation timeout settings.
+        legacy_default: Default from the top-level timeout setting.
+        fallback: Operation-specific limit when no default is available.
+
+    Returns:
+        The timeout to pass to the executor, in seconds.
+    """
+    selected = timeout if timeout is not None else configured_default or legacy_default
+    return float(selected) if selected is not None else fallback
+
+
 # noinspection PyUnboundLocalVariable
 class AppleScriptClient(AppleScriptClientProtocol):
     """A client to run AppleScript commands asynchronously using the osascript command.
@@ -282,10 +303,12 @@ class AppleScriptClient(AppleScriptClientProtocol):
         if cmd is None:
             return None
 
-        # Convert timeout to float, using configured default if not specified
-        if timeout is None:
-            timeout = self.config.applescript_timeouts.default or self.config.applescript_timeout_seconds
-        timeout_float = float(timeout) if timeout is not None else DEFAULT_SCRIPT_TIMEOUT_SECONDS
+        timeout_float = _resolve_timeout(
+            timeout,
+            self.config.applescript_timeouts.default,
+            self.config.applescript_timeout_seconds,
+            DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+        )
 
         # Build contextual information
         context_parts: list[str] = []
@@ -352,10 +375,12 @@ class AppleScriptClient(AppleScriptClientProtocol):
             msg = f"Invalid batch_size: {batch_size}, must be positive"
             raise ValueError(msg)
 
-        if timeout is None:
-            timeout = self.config.applescript_timeouts.default or self.config.applescript_timeout_seconds
-
-        timeout_float = float(timeout) if timeout is not None else DEFAULT_SCRIPT_TIMEOUT_SECONDS
+        timeout_float = _resolve_timeout(
+            timeout,
+            self.config.applescript_timeouts.default,
+            self.config.applescript_timeout_seconds,
+            DEFAULT_SCRIPT_TIMEOUT_SECONDS,
+        )
 
         all_tracks: list[dict[str, str]] = []
         total_batches = (len(track_ids) + batch_size - 1) // batch_size
@@ -417,10 +442,12 @@ class AppleScriptClient(AppleScriptClientProtocol):
             Persistent ID → year text ("" when the track has no year), in library order; empty when the read failed
 
         """
-        if timeout is None:
-            timeout = self.config.applescript_timeouts.default or self.config.applescript_timeout_seconds
-
-        timeout_float = float(timeout) if timeout is not None else DEFAULT_FETCH_IDS_TIMEOUT_SECONDS
+        timeout_float = _resolve_timeout(
+            timeout,
+            self.config.applescript_timeouts.default,
+            self.config.applescript_timeout_seconds,
+            DEFAULT_FETCH_IDS_TIMEOUT_SECONDS,
+        )
 
         async with spinner("Fetching all track IDs and years from Music.app..."):
             raw_output = await self.run_script(
