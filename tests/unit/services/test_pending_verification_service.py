@@ -445,6 +445,30 @@ async def test_get_attempt_count_returns_zero_for_unknown_album(
 
 
 @pytest.mark.asyncio
+async def test_record_recheck_survives_reloading_the_queue(service: PendingVerificationService) -> None:
+    """Keep the early recheck's attempt, date, reason, and metadata across a reload."""
+    previous_check = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    metadata = json.dumps({"recheck_days": 7, "expected_year": 2027})
+    pending_file = Path(service.pending_file_path)
+    with pending_file.open("w", encoding="utf-8", newline="") as stream:
+        rows = csv.writer(stream)
+        rows.writerow(["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"])
+        rows.writerow(["Artist", "Album", previous_check.strftime("%Y-%m-%d %H:%M:%S"), "prerelease", metadata, "3"])
+
+    await service.initialize()
+    assert not await service.is_verification_needed("Artist", "Album")
+    await service.record_recheck("Artist", "Album")
+    await service.initialize()
+
+    entry = await service.get_entry("Artist", "Album")
+    assert entry is not None
+    assert entry.attempt_count == 4
+    assert entry.timestamp > previous_check
+    assert entry.reason == VerificationReason.PRERELEASE
+    assert json.loads(entry.metadata) == json.loads(metadata)
+
+
+@pytest.mark.asyncio
 async def test_attempt_count_persisted_to_csv(service: PendingVerificationService) -> None:
     """attempt_count should be persisted and loaded from CSV."""
     await service.initialize()
