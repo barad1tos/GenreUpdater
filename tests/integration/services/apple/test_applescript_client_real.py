@@ -233,21 +233,19 @@ class TestRunScriptFile:
                 end run
             """
             try:
-                sample = subprocess.run(
-                    ["/usr/bin/osascript", "-", *sample_ids], input=lookup, capture_output=True, text=True, timeout=15, check=True
-                )
+                sample = subprocess.run(["/usr/bin/osascript", "-", *sample_ids], input=lookup.encode(), capture_output=True, timeout=15, check=True)
             except subprocess.CalledProcessError as error:
                 if await client.run_script(FETCH_TRACK_LOCATIONS, timeout=30) != raw:
                     continue
                 pytest.fail(f"Music.app could not resolve sampled file tracks by persistent ID (exit {error.returncode})", pytrace=False)
             if await client.run_script(FETCH_TRACK_LOCATIONS, timeout=30) != raw:
                 continue
-            native_count, separator, native_paths = sample.stdout.removesuffix("\n").partition("\n")
+            native_count, separator, native_paths = sample.stdout.removesuffix(b"\n").partition(b"\n")
             assert separator, "Missing independent Music.app location count"
-            assert native_count.isdecimal(), "Malformed independent Music.app location count"
+            assert native_count.isdigit(), "Malformed independent Music.app location count"
             assert len(locations) == int(native_count), "The location projection missed available file tracks"
             expected = LINE_SEPARATOR.join(locations[track_id] for track_id in sample_ids)
-            assert hashlib.sha256(native_paths.encode()).digest() == hashlib.sha256(expected.encode()).digest()
+            assert hashlib.sha256(native_paths).digest() == hashlib.sha256(expected.encode()).digest()
             return
 
         pytest.fail("Music.app file locations changed during both sampling attempts")

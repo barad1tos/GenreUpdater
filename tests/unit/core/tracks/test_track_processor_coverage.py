@@ -606,8 +606,11 @@ async def test_full_scan_invalidates_a_moved_file_before_saving_snapshot(
 
     mock_snapshot_service.update_snapshot_metadata.side_effect = persist_metadata
     await fetch_and_save()
+    expected_fingerprints = {track.id: FingerprintGenerator().generate_track_fingerprint({"persistent_id": track.id, "location": old_location})}
     await processor.cache_manager.update_snapshot([track])
+    assert mock_snapshot_service.get_snapshot_metadata.return_value.track_fingerprints == expected_fingerprints
     await fetch_and_save()
+    assert mock_snapshot_service.get_snapshot_metadata.return_value.track_fingerprints == expected_fingerprints
     assert [event.track_id for event in seen_events] == [track.id]
     assert await cache.get_async("tracks_Artist") is None
     assert await cache.get_async("tracks_Album Artist") is None
