@@ -9,7 +9,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from services.apple.applescript_client import AppleScriptClient, _resolve_timeout
+from core.apple_script_names import FETCH_TRACK_IDS
+from services.apple.applescript_client import AppleScriptClient
+from services.apple.applescript_executor import AppleScriptExecutor
+from services.apple.file_validator import AppleScriptFileValidator
 from tests.factories import create_test_app_config
 from tests.mocks.csv_mock import MockAnalytics
 
@@ -49,14 +52,35 @@ def client(
     )
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("timeout", "configured_default", "legacy_default", "expected"),
     [(2.5, 45, 30, 2.5), (0.0, 45, 30, 0.0), (None, 45, 30, 45.0), (None, None, 30, 30.0), (None, None, None, 600.0)],
     ids=["explicit", "explicit-zero", "configured", "legacy", "fallback"],
 )
-def test_resolve_timeout(timeout: float | None, configured_default: int | None, legacy_default: int | None, expected: float) -> None:
-    """Keep the timeout precedence and fallback independent of execution."""
-    assert _resolve_timeout(timeout, configured_default, legacy_default, fallback=600.0) == expected
+async def test_resolve_timeout(
+    client: AppleScriptClient,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    timeout: float | None,
+    configured_default: int | None,
+    legacy_default: int | None,
+    expected: float,
+) -> None:
+    """Verify the index timeout across the client-to-executor boundary."""
+    scripts_dir = client.apple_scripts_dir
+    assert scripts_dir is not None
+    script_path = Path(scripts_dir) / FETCH_TRACK_IDS
+    script_path.write_text("-- index fixture", encoding="utf-8")
+    await client.initialize()
+
+    # Exercise the defensive fallbacks with absent timeout values.
+    monkeypatch.setattr(client.config.applescript_timeouts, "default", configured_default)
+    monkeypatch.setattr(client.config, "applescript_timeout_seconds", legacy_default)
+    with patch.object(AppleScriptExecutor, "run_osascript", AsyncMock(return_value="100\x1e2016")) as mock_run:
+        assert await client.fetch_all_track_years(timeout=timeout) == {"100": "2016"}
+
+    mock_run.assert_awaited_once_with(["osascript", str(script_path)], FETCH_TRACK_IDS, expected)
 
 
 class TestInitializationErrors:
@@ -222,7 +246,7 @@ class TestRunScript:
     async def test_accepts_shell_metacharacters_in_args(self, client: AppleScriptClient) -> None:
         """Test accepts shell metacharacters - safe with create_subprocess_exec."""
         await client.initialize()
-        with patch.object(client.executor, "run_osascript", new_callable=AsyncMock) as mock_run:
+        with patch.object(AppleScriptExecutor, "run_osascript", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = "Success"
             result = await client.run_script(
                 "update_property.applescript",
@@ -237,7 +261,7 @@ class TestRunScript:
     async def test_logs_context_info_when_provided(self, client: AppleScriptClient) -> None:
         """Test logs contextual information when provided."""
         await client.initialize()
-        with patch.object(client.executor, "run_osascript", new_callable=AsyncMock) as mock_run:
+        with patch.object(AppleScriptExecutor, "run_osascript", new_callable=AsyncMock) as mock_run:
             mock_run.return_value = "Success"
             result = await client.run_script(
                 "update_property.applescript",
@@ -252,7 +276,7 @@ class TestRunScript:
     async def test_passes_timeout_to_executor(self, client: AppleScriptClient, timeout: float | None, expected: float) -> None:
         """Use the configured default only when no timeout was provided."""
         await client.initialize()
-        with patch.object(client.executor, "run_osascript", AsyncMock(return_value="Success")) as mock_run:
+        with patch.object(AppleScriptExecutor, "run_osascript", AsyncMock(return_value="Success")) as mock_run:
             assert await client.run_script("update_property.applescript", timeout=timeout) == "Success"
 
         mock_run.assert_awaited_once()
@@ -263,7 +287,7 @@ class TestRunScript:
     async def test_raises_timeout_error(self, client: AppleScriptClient) -> None:
         """Test raises TimeoutError when script times out."""
         await client.initialize()
-        with patch.object(client.executor, "run_osascript", new_callable=AsyncMock) as mock_run:
+        with patch.object(AppleScriptExecutor, "run_osascript", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = TimeoutError("Timed out")
             with pytest.raises(TimeoutError):
                 await client.run_script("update_property.applescript", timeout=1)
@@ -272,7 +296,7 @@ class TestRunScript:
     async def test_raises_os_error(self, client: AppleScriptClient) -> None:
         """Test raises OSError when script fails."""
         await client.initialize()
-        with patch.object(client.executor, "run_osascript", new_callable=AsyncMock) as mock_run:
+        with patch.object(AppleScriptExecutor, "run_osascript", new_callable=AsyncMock) as mock_run:
             mock_run.side_effect = OSError("Script failed")
             with pytest.raises(OSError, match="Script failed"):
                 await client.run_script("update_property.applescript")
@@ -321,8 +345,8 @@ class TestRunScriptFileAccessValidation:
         """Test returns None when file_validator.validate_script_file_access returns False."""
         await client.initialize()
         with (
-            patch.object(client.file_validator, "validate_script_path", return_value=True),
-            patch.object(client.file_validator, "validate_script_file_access", return_value=False),
+            patch.object(AppleScriptFileValidator, "validate_script_path", return_value=True),
+            patch.object(AppleScriptFileValidator, "validate_script_file_access", return_value=False),
         ):
             result = await client.run_script("update_property.applescript")
             assert result is None
