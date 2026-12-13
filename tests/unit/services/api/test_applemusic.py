@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tests.factories import fetch_and_score
+from tests.factories import create_test_app_config, fetch_and_score
 
 import logging
 from datetime import UTC, datetime
@@ -14,12 +14,14 @@ import pytest
 from metrics.analytics import Analytics
 from services.api.applemusic import AppleMusicClient
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext
+from services.api.year_scoring import ArtistContext, ReleaseScorer
+from services.cache.api_cache import ApiCacheService
 from tests.mocks.csv_mock import MockAnalytics
 
-from core.models.release_record import ReleaseRecord
-
 if TYPE_CHECKING:
+    from pathlib import Path
+
+    from core.models.release_record import ReleaseRecord
     from services.api.api_base import ScoredRelease
 
 
@@ -1068,24 +1070,65 @@ class TestRequestFailurePropagation:
 class TestSharedRecordShape:
     """iTunes records carry the same release fields as the MusicBrainz and Discogs records."""
 
+    @pytest.mark.parametrize("cached_genre", ["Rock", "", None], ids=["genre", "empty-genre", "missing-genre"])
     @pytest.mark.asyncio
-    async def test_records_have_the_shared_release_fields(self, sample_itunes_result: dict[str, Any]) -> None:
+    async def test_records_have_the_shared_release_fields(
+        self, sample_itunes_result: dict[str, Any], cached_genre: str | None, tmp_path: Path
+    ) -> None:
+        """Preserve provider records with a populated, empty, or absent genre in the cache."""
+        if not cached_genre:
+            sample_itunes_result.pop("primaryGenreName")
         client = AppleMusicClient(
             console_logger=logging.getLogger("test.itunes.console"),
             error_logger=logging.getLogger("test.itunes.error"),
             make_api_request_func=AsyncMock(return_value={"results": [sample_itunes_result]}),
             score_release_func=MagicMock(return_value=50),
-            analytics=MagicMock(),
+            analytics=MockAnalytics(),
         )
 
         [record] = await client.fetch_release_records("pink floyd", "the dark side of the moon")
 
-        assert ReleaseRecord.__required_keys__ <= record.keys()
-        assert (record["label"], record["source"], record["genre"]) == ("℗ 1973 Pink Floyd Records", "itunes", "Rock")
+        assert (record["label"], record["source"], record["genre"]) == ("℗ 1973 Pink Floyd Records", "itunes", cached_genre or "")
+        if cached_genre is None:
+            record.pop("genre")
+
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        cache = ApiCacheService(config)
+        await cache.set_cached_result("pink floyd", "the dark side of the moon", source="itunes", records=[record])
+        await cache.save_to_disk()
+
+        reloaded_cache = ApiCacheService(config)
+        await reloaded_cache.initialize()
+        result = await reloaded_cache.get_cached_result("pink floyd", "the dark side of the moon", "itunes")
+        assert result is not None
+        assert result.api_response == {"records": [record]}
 
 
 class TestRecordsAndScoring:
     """iTunes fetches release records without the artist context or the clock, and scores them with both."""
+
+    def test_scores_cached_record_without_genre(self, client: AppleMusicClient) -> None:
+        """Scoring accepts a valid cached record with no genre and preserves the fields it carries."""
+        client.score_release_func = ReleaseScorer().score_original_release
+        record: ReleaseRecord = {
+            "title": "The Dark Side of the Moon",
+            "year": "1973",
+            "artist": "Pink Floyd",
+            "album_type": "Album",
+            "country": None,
+            "status": "Official",
+            "format": "Digital Media",
+            "label": None,
+            "source": "itunes",
+            "releasegroup_first_date": "1973-03-01",
+        }
+
+        original_record = record.copy()
+        [scored] = client.score_records([record], "pink floyd", "the dark side of the moon", ArtistContext())
+
+        assert scored["score"] > 0
+        assert scored == {**original_record, "score": scored["score"]}
+        assert record == original_record
 
     @staticmethod
     def create_client(score_release: MagicMock, response: dict[str, Any]) -> tuple[AppleMusicClient, AsyncMock]:
