@@ -309,3 +309,37 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
         assert await handler.handle_prerelease_tracks(paged_tracks[0].artist, paged_tracks[0].album, paged_tracks) == (False, [])
         assert len(pending.marked_albums) == 1
         assert pending.marked_albums[0][2] == "prerelease"
+
+
+@pytest.mark.asyncio
+async def test_music_app_full_scan_matches_index(console_logger: logging.Logger, error_logger: logging.Logger) -> None:
+    """Check full-read parity in a stable index window and exercise its prerelease policy."""
+    scripts_dir = Path(__file__).resolve().parents[4] / "applescripts"
+    config = create_test_app_config(apple_scripts_dir=str(scripts_dir))
+    applescript_client = AppleScriptClient(config=config, analytics=MockAnalytics())
+    await applescript_client.initialize()
+    for _ in range(2):
+        before = await applescript_client.fetch_all_track_states(timeout=30)
+        output = await applescript_client.run_script(FETCH_TRACKS, timeout=60)
+        after = await applescript_client.fetch_all_track_states(timeout=30)
+        if list(before.items()) == list(after.items()) and (output or "").rstrip("\r\n") != "ERROR:LIBRARY_CHANGED_DURING_READ":
+            break
+    else:
+        pytest.fail("Music.app library changed during both full scan attempts")
+
+    assert after, "Music.app did not return a library index"
+    assert output, "Music.app did not return a full scan"
+    assert not output.startswith("ERROR:"), "Music.app reported a full scan error"
+    tracks = parse_tracks(output, error_logger)
+    assert [track.id for track in tracks] == list(after)
+    assert all((track.year or "", track.track_status) == (after[track.id].year, after[track.id].status) for track in tracks)
+
+    prereleases = [track for track in tracks if is_prerelease_status(track.track_status)]
+    if prereleases:
+        track = prereleases[0]
+        pending = MockPendingVerificationService()
+        handler = PrereleaseHandler(console_logger=console_logger, config=config, pending_verification=pending, prerelease_recheck_days=7)
+
+        assert await handler.handle_prerelease_tracks(track.artist, track.album, [track]) == (False, [])
+        assert len(pending.marked_albums) == 1
+        assert pending.marked_albums[0][2] == "prerelease"

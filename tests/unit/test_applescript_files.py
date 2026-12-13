@@ -162,6 +162,88 @@ return statusText & ":" & (is_valid_cloud_status(statusText) as text)
 
 @pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
 @pytest.mark.parametrize(
+    ("returned_id", "recovered_id", "complete"),
+    [("A2", "", True), ("A1", "", False), ("AF", "A2", True), ("AF", "A3", False), ("AF", "", False)],
+    ids=["native-order", "duplicate", "recover-omitted-id", "wrong-id-on-recovery", "missing-on-recovery"],
+)
+def test_full_scan_joins_native_records_by_id(returned_id: str, recovered_id: str, *, complete: bool) -> None:
+    """Restore library order, recover substituted tracks and reject a mismatched read."""
+    source = (SCRIPTS / FETCH_TRACKS).read_text(encoding="utf-8")
+    source = source.replace("persistent ID of every track of library playlist 1", '{"B1", "A1", "A2"}')
+    source = source.replace(
+        "properties of (every track of library playlist 1 whose persistent ID begins with prefixText)",
+        "my prefixFixture(prefixText)",
+    )
+    source = source.replace("return run script sourceCode with parameters {pageIDs}", "return my recoveryFixture(pageIDs)")
+    source += f"""
+on prefixFixture(prefixText)
+    if prefixText is "B" then return {{my recordFixture("B1", "prerelease")}}
+    if prefixText is "A" then return {{my recordFixture("{returned_id}", "purchased"), my recordFixture("A1", "ineligible")}}
+    return {{}}
+end prefixFixture
+
+on recoveryFixture(missingIDs)
+    if missingIDs is not {{"A2"}} then error "Wrong recovery request"
+    if "{recovered_id}" is "" then return {{}}
+    return {{my recordFixture("{recovered_id}", "purchased")}}
+end recoveryFixture
+
+on recordFixture(trackID, statusText)
+    using terms from application "Music"
+        return {{persistent ID:trackID, name:"Track " & trackID, artist:"Artist", album artist:"", album:"Album", genre:"Jazz", ¬
+            date added:missing value, modification date:missing value, cloud status:statusText, year:2026}}
+    end using terms from
+end recordFixture
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
+    output = result.stdout.rstrip("\r\n")
+
+    if not complete:
+        assert output == "ERROR:LIBRARY_CHANGED_DURING_READ"
+        return
+    assert [row.split(FIELD_SEPARATOR) for row in output.split(LINE_SEPARATOR)] == [
+        ["B1", "Track B1", "Artist", "", "Album", "Jazz", "", "", "prerelease", "2026", "", ""],
+        ["A2", "Track A2", "Artist", "", "Album", "Jazz", "", "", "purchased", "2026", "", ""],
+    ]
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(("missing_count", "expected"), [(500, "NO_TRACKS_FOUND"), (501, "ERROR:LIBRARY_CHANGED_DURING_READ")])
+def test_full_scan_caps_exact_id_recovery(missing_count: int, expected: str) -> None:
+    """One exact lookup may recover 500 IDs, while larger gaps go to the paged reader."""
+    source = (SCRIPTS / FETCH_TRACKS).read_text(encoding="utf-8")
+    source = source.replace("persistent ID of every track of library playlist 1", "my fixtureIDs()")
+    source = source.replace("properties of (every track of library playlist 1 whose persistent ID begins with prefixText)", "{}")
+    source = source.replace("return run script sourceCode with parameters {pageIDs}", "return my fixtureRecords(pageIDs)")
+    source += f"""
+on fixtureIDs()
+    set trackIDs to {{}}
+    repeat with trackPosition from 1 to {missing_count}
+        set end of trackIDs to "A" & trackPosition
+    end repeat
+    return trackIDs
+end fixtureIDs
+
+on fixtureRecords(pageIDs)
+    if (count of pageIDs) is not 500 then error "Exact lookup exceeded its limit"
+    set filteredRecords to {{}}
+    using terms from application "Music"
+        repeat with trackID in pageIDs
+            set end of filteredRecords to {{persistent ID:contents of trackID, cloud status:"ineligible"}}
+        end repeat
+    end using terms from
+    return filteredRecords
+end fixtureRecords
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    assert result.stdout.rstrip("\r\n") == expected
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(
     ("position_list", "expected"),
     [
         ("{2}", "ERROR:LIBRARY_CHANGED_DURING_READ"),

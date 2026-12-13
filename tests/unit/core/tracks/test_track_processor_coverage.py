@@ -5,15 +5,16 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
-from core.models.protocols import AnalyticsProtocol
 from core.models.track_models import TrackDict
 from core.models.validators import SecurityValidationError, SecurityValidator
+from core.tracks.track_delta import TrackState
 from core.tracks.track_processor import TrackProcessor
 from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
 
 if TYPE_CHECKING:
     from core.models.protocols import AppleScriptClientProtocol, CacheServiceProtocol, LibrarySnapshotServiceProtocol
@@ -25,6 +26,8 @@ def mock_ap_client() -> AsyncMock:
     """Create a mock AppleScript client."""
     client = AsyncMock()
     client.run_script = AsyncMock(return_value="")
+    client.fetch_all_track_ids = AsyncMock(return_value=[])
+    client.fetch_all_track_states = AsyncMock(return_value={})
     return client
 
 
@@ -80,7 +83,7 @@ def processor(
         console_logger=logger,
         error_logger=error_logger,
         config=config,
-        analytics=cast(AnalyticsProtocol, cast(object, MagicMock())),
+        analytics=MockAnalytics(),
         security_validator=security_validator,
     )
 
@@ -577,27 +580,42 @@ class TestFetchTracksAsync:
         assert len(result) == 1
         assert result[0] == sample_track
 
+    @pytest.mark.parametrize("artist", [None, ""])
     @pytest.mark.asyncio
     async def test_updates_snapshot_on_fetch(
         self,
         processor: TrackProcessor,
         mock_ap_client: AsyncMock,
         mock_cache_service: AsyncMock,
+        mock_snapshot_service: AsyncMock,
+        artist: str | None,
     ) -> None:
-        """Test updates snapshot when fetching tracks."""
-        processor.config.caching.library_snapshot.enabled = True
-        processor.snapshot_service = None
-        mock_ap_client.run_script.return_value = "123\x1eTrack\x1eArtist\x1eArtist\x1eAlbum\x1eRock\x1e2020-01-01\x1d"
+        """An unfiltered request recovers from an unverified full read before stamping its snapshot."""
+        rows = "123\x1eTrack\x1eArtist\x1eArtist\x1eAlbum\x1eRock\x1e\x1e\x1epurchased\x1e2020\x1e\x1e"
+        mock_ap_client.run_script.side_effect = [rows.replace("2020", "2022"), rows, "ERROR:OFFSET_OUT_OF_BOUNDS", None]
+        mock_ap_client.fetch_all_track_states.return_value = {"123": TrackState("2020", "purchased")}
+        mock_ap_client.fetch_all_track_ids.return_value = ["123"]
+        processor.snapshot_service = cast("LibrarySnapshotServiceProtocol", cast(object, mock_snapshot_service))
+        scan_start = datetime(2026, 12, 13, 1, tzinfo=UTC)
+        mock_snapshot_service.get_library_mtime.return_value = scan_start
+        read_order = MagicMock()
+        read_order.attach_mock(mock_snapshot_service.get_library_mtime, "get_library_mtime")
+        read_order.attach_mock(mock_ap_client.run_script, "run_script")
 
         with (
-            patch.object(processor, "_can_use_snapshot", return_value=True),
-            patch.object(processor, "_update_snapshot", new_callable=AsyncMock) as mock_update,
+            patch.object(processor.cache_manager, "can_use_snapshot", return_value=True),
+            patch.object(processor.cache_manager, "update_snapshot", new_callable=AsyncMock) as mock_update,
         ):
-            result = await processor.fetch_tracks_async()
+            result = await processor.fetch_tracks_async(artist)
 
-            assert len(result) == 1
-            mock_update.assert_called_once()
-            mock_cache_service.set_async.assert_called_once()
+        assert [(track.id, track.year) for track in result] == [("123", "2020")]
+        mock_ap_client.fetch_all_track_states.assert_awaited_once()
+        assert mock_ap_client.run_script.await_count >= 3
+        assert read_order.mock_calls[0] == call.get_library_mtime()
+        assert mock_update.await_args is not None
+        assert mock_update.await_args.kwargs["full_scan"] is True
+        assert mock_update.await_args.kwargs["library_mtime_override"] == scan_start
+        mock_cache_service.set_async.assert_awaited_once_with("tracks_all", result)
 
     @pytest.mark.asyncio
     async def test_caches_fetched_tracks(
@@ -609,7 +627,7 @@ class TestFetchTracksAsync:
         """Test caches tracks after fetching."""
         mock_ap_client.run_script.return_value = "123\x1eTrack\x1eArtist\x1eArtist\x1eAlbum\x1eRock\x1e2020-01-01\x1d"
 
-        result = await processor.fetch_tracks_async()
+        result = await processor.fetch_tracks_async(artist="Artist")
 
         assert len(result) == 1
         mock_cache_service.set_async.assert_called_once()
@@ -619,15 +637,17 @@ class TestFetchTracksAsync:
         self,
         processor: TrackProcessor,
         mock_ap_client: AsyncMock,
+        mock_cache_service: AsyncMock,
     ) -> None:
-        """Test logs warning when no tracks are fetched."""
+        """Report an empty scan without caching a failed read."""
         mock_ap_client.run_script.return_value = ""
 
         with patch.object(processor.console_logger, "warning") as mock_warning:
             result = await processor.fetch_tracks_async()
 
             assert result == []
-            mock_warning.assert_called_once()
+            mock_warning.assert_any_call("No tracks fetched for key: %s. This may indicate an empty library or an upstream issue.", "tracks_all")
+            mock_cache_service.set_async.assert_not_awaited()
 
 
 class TestUpdateArtistAsync:

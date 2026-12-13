@@ -288,9 +288,16 @@ class TrackProcessor:
         )
         return merged_tracks
 
-    async def _update_snapshot(self, tracks: list[TrackDict], processed_track_ids: Sequence[str] | None = None, *, full_scan: bool) -> None:
+    async def _update_snapshot(
+        self,
+        tracks: list[TrackDict],
+        processed_track_ids: Sequence[str] | None = None,
+        *,
+        full_scan: bool,
+        library_mtime_override: datetime | None = None,
+    ) -> None:
         """Persist the latest snapshot, metadata, and delta state; a full scan also stamps the scan times."""
-        await self.cache_manager.update_snapshot(tracks, processed_track_ids, full_scan=full_scan)
+        await self.cache_manager.update_snapshot(tracks, processed_track_ids, full_scan=full_scan, library_mtime_override=library_mtime_override)
 
     @staticmethod
     def _merge_tracks(existing: list[TrackDict], updates: list[TrackDict]) -> list[TrackDict]:
@@ -500,16 +507,13 @@ class TrackProcessor:
             result = await self._try_fetch_snapshot_tracks(cache_key, use_snapshot, force_refresh)
 
         if result is None:
-            tracks = await self._fetch_tracks_from_applescript(artist=artist)
-
-            if use_snapshot and tracks and not self.dry_run:
-                await self._update_snapshot(tracks, [track.id for track in tracks], full_scan=True)
-
-            if tracks:
-                await self.cache_service.set_async(cache_key, tracks)
-                self.console_logger.info("Cached %d tracks for key: %s", len(tracks), cache_key)
-
-            result = tracks
+            if artist:
+                result = await self._fetch_tracks_from_applescript(artist=artist)
+                if result:
+                    await self.cache_service.set_async(cache_key, result)
+                    self.console_logger.info("Cached %d tracks for key: %s", len(result), cache_key)
+            else:
+                result = await self.fetch_tracks_in_batches(self.config.batch_processing.batch_size, skip_snapshot_check=True)
 
         if not result:
             self.console_logger.warning(
@@ -531,7 +535,7 @@ class TrackProcessor:
         *,
         skip_snapshot_check: bool = False,
     ) -> list[TrackDict]:
-        """Fetch all tracks from Music.app in batches to avoid timeout.
+        """Fetch all tracks from Music.app with verified full reads and paged recovery.
 
         Delegates to BatchTrackFetcher for batch-based fetching with snapshot support.
 
@@ -542,9 +546,17 @@ class TrackProcessor:
         Returns:
             List of all track dictionaries
         """
+        library_mtime = None
+        if self.snapshot_service is not None and self._can_use_snapshot(None) and not self.dry_run:
+            try:
+                library_mtime = await self.snapshot_service.get_library_mtime()
+            except FileNotFoundError as error:
+                self.console_logger.debug("Music library mtime unavailable before the scan: %s", error)
+
         return await self.batch_fetcher.fetch_all_tracks(
             batch_size,
             skip_snapshot_check=skip_snapshot_check,
+            library_mtime_override=library_mtime,
         )
 
     # Update Operations (delegated to TrackUpdateExecutor)
