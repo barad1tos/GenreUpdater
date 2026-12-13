@@ -555,6 +555,19 @@ class TestRequestFailurePropagation:
     """A failed request fails the MusicBrainz lookup instead of shrinking it."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("format_value", [42, 0, False])
+    async def test_malformed_media_format_fails_the_lookup(self, format_value: object) -> None:
+        """Reject a non-text format even when its value is falsy."""
+        releases, release_group = TestMusicBrainzClientAllure.create_release_group_result()
+        releases["releases"][0]["media"] = [{"format": "CD"}, {"format": format_value}]
+        search = {"count": 1, "release-groups": [{**release_group, "artist-credit": [{"name": "The Beatles"}]}]}
+        request = AsyncMock(side_effect=[search, releases])
+        client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=request)
+
+        with pytest.raises(TypeError, match=rf"media\[1\]\.format: expected text or null, got {type(format_value).__name__}"):
+            await client.fetch_release_records("the beatles", "abbey road")
+
+    @pytest.mark.asyncio
     async def test_failed_release_fetch_fails_the_lookup(self) -> None:
         """A release-group fetch that failed must fail the lookup, not shrink it."""
         search = {"count": 1, "release-groups": [{"id": "rg-1", "title": "Album", "primary-type": "Album", "artist-credit": [{"name": "Artist"}]}]}
@@ -586,6 +599,15 @@ class TestRequestFailurePropagation:
 
 class TestRecordsAndScoring:
     """MusicBrainz fetches release records without the artist context and scores them with it."""
+
+    @pytest.mark.parametrize(
+        ("media", "expected_format"),
+        [(None, None), ([], None), ([{}, {"format": None}, {"format": ""}], None), ([{"format": "CD"}, {}, {"format": "Vinyl"}], "CD, Vinyl")],
+        ids=["no-media", "empty-media", "no-format", "multiple-formats"],
+    )
+    def test_media_formats_preserve_available_text(self, media: list[dict[str, Any]] | None, expected_format: str | None) -> None:
+        """Preserve text in medium order and leave absent formats unknown."""
+        assert MusicBrainzClient._get_format_from_media(media) == expected_format
 
     @staticmethod
     def create_search_and_releases() -> AsyncMock:

@@ -687,6 +687,8 @@ class MusicBrainzClient(BaseApiClient):
     def _build_release_record(self, release: dict[str, Any], rg_info: dict[str, Any], artist_name: str) -> ReleaseRecord:
         """Build a release record from MusicBrainz release data.
 
+        Invalid media formats fail record construction with TypeError.
+
         Args:
             release: MusicBrainz release data
             rg_info: Release group information
@@ -728,6 +730,7 @@ class MusicBrainzClient(BaseApiClient):
         """Fetch MusicBrainz release records for an album, using fallback searches when the precise query finds nothing.
 
         Any error propagates: a failed lookup must not read as an album MusicBrainz does not know.
+        A medium with a non-text format fails the lookup with TypeError.
 
         Args:
             artist_norm: Normalized artist name
@@ -763,11 +766,20 @@ class MusicBrainzClient(BaseApiClient):
         Returns:
             Format string or None
 
+        Raises:
+            TypeError: A medium has a non-text format value.
         """
         if not media:
             return None
 
-        formats: list[str] = [format_str for medium in media if (format_str := medium.get("format"))]
+        formats: list[str] = []
+        for medium_index, medium in enumerate(media):
+            format_value: object = medium.get("format")
+            if format_value is not None and not isinstance(format_value, str):
+                msg = f"Invalid MusicBrainz media[{medium_index}].format: expected text or null, got {type(format_value).__name__}"
+                raise TypeError(msg)
+            if format_value:
+                formats.append(format_value)
 
         return ", ".join(formats) if formats else None
 
