@@ -654,7 +654,7 @@ class PendingVerificationService:
     async def get_verified_album_keys(self) -> set[str]:
         """Get the set of album hash keys that need verification now.
 
-        Checks the timestamp in the stored tuple.
+        Uses the same recheck date as the per-album verification check.
         Accesses the in-memory cache asynchronously with a lock.
 
         Returns:
@@ -666,13 +666,8 @@ class PendingVerificationService:
 
         # Acquire lock before accessing the in-memory cache
         async with self._lock:
-            # Iterate through items (key_hash, value_tuple) in the in-memory cache
-            # Iterate over entries
             for key_hash, entry in self.pending_albums.items():
-                verification_time = entry.timestamp + timedelta(
-                    days=self.verification_interval_days,
-                )
-                if now >= verification_time:
+                if now >= self._recheck_time(entry):
                     self.console_logger.info(
                         "Album '%s - %s' needs verification",
                         entry.artist,
@@ -736,7 +731,10 @@ class PendingVerificationService:
         min_attempts: int = 3,
         report_path: str | None = None,
     ) -> int:
-        """Generate a report of albums that failed to get year after multiple attempts.
+        """Generate a report of pending albums with enough recorded attempts.
+
+        The queue stores the latest attempt date. For multiple attempts the
+        first attempt date and its elapsed days are unknown.
 
         Args:
             min_attempts: Minimum number of verification attempts to include in the report
@@ -753,25 +751,11 @@ class PendingVerificationService:
                 self.config.reporting.problematic_albums_path,
             )
 
-        # Track attempts per album
-        album_attempts: dict[str, list[datetime]] = {}
-
         async with self._lock:
-            current_time = datetime.now(UTC)
+            report_entries = [entry for entry in self.pending_albums.values() if entry.attempt_count >= min_attempts]
 
-            for key, entry in self.pending_albums.items():
-                # Calculate how many verification periods have passed
-                time_diff = current_time - entry.timestamp
-                periods_passed = int(time_diff.total_seconds() / (self.verification_interval_days * 86400))
-
-                if periods_passed >= min_attempts - 1:
-                    if key not in album_attempts:
-                        album_attempts[key] = []
-
-                    # Reconstruct verification dates
-                    for i in range(periods_passed + 1):
-                        attempt_time = entry.timestamp + timedelta(seconds=i * self.verification_interval_days * 86400)
-                        album_attempts[key].append(attempt_time)
+        report_entries.sort(key=lambda entry: entry.attempt_count, reverse=True)
+        reported_at = datetime.now(UTC)
 
         # Generate report
         try:
@@ -795,23 +779,18 @@ class PendingVerificationService:
                         ]
                     )
 
-                    for album_key, attempts in sorted(
-                        album_attempts.items(),
-                        key=lambda x: len(x[1]),
-                        reverse=True,
-                    ):
-                        album_entry = self.pending_albums[album_key]
-                        first_attempt = min(attempts)
-                        last_attempt = max(attempts)
-                        days_since_first = (datetime.now(UTC) - first_attempt).days
+                    for album_entry in report_entries:
+                        last_attempt = album_entry.timestamp.strftime("%Y-%m-%d") if album_entry.attempt_count > 0 else ""
+                        first_attempt = last_attempt if album_entry.attempt_count == 1 else ""
+                        days_since_first = (reported_at - album_entry.timestamp).days if first_attempt else ""
 
                         writer.writerow(
                             [
                                 album_entry.artist,
                                 album_entry.album,
-                                first_attempt.strftime("%Y-%m-%d"),
-                                last_attempt.strftime("%Y-%m-%d"),
-                                len(attempts),
+                                first_attempt,
+                                last_attempt,
+                                album_entry.attempt_count,
                                 days_since_first,
                                 "Pending verification",
                             ]
@@ -822,10 +801,10 @@ class PendingVerificationService:
             self.console_logger.info(
                 "Generated problematic albums report: %s (%d albums)",
                 report_path,
-                len(album_attempts),
+                len(report_entries),
             )
 
-            return len(album_attempts)
+            return len(report_entries)
 
         except (OSError, csv.Error) as e:
             self.error_logger.exception(

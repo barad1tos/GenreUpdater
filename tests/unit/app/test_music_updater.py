@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from app.cli import CLI
 from app.music_updater import LibraryFetchError, MusicUpdater
+from app.orchestrator import Orchestrator
 from core.apple_script_names import NOTIFY_YEAR_CHANGES
 from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.tracks.track_delta import TrackDelta
+from services.pending_verification import PendingVerificationService
 from tests.factories import create_test_app_config
 from tests.mocks.csv_mock import MockAnalytics, MockLogger
 from tests.mocks.protocol_mocks import (
@@ -87,7 +91,7 @@ class TestMusicUpdaterAllure:
         assert updater.analytics is deps.analytics
 
         # Verify component initialization
-        assert updater.track_processor is not None
+        assert updater.track_processor.ap_client is deps.ap_client
         assert updater.genre_manager is not None
         assert updater.year_retriever is not None
         assert updater.database_verifier is not None
@@ -305,6 +309,36 @@ class TestMusicUpdaterAllure:
         # Check that external API was called for pending albums
         api_calls = deps.external_api_service.get_album_year_calls
         assert len(api_calls) >= 0  # May or may not be called depending on implementation
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("arguments", "force"),
+        [
+            (["verify_pending"], False),
+            (["--force", "verify_pending"], True),
+            (["--force", "pending"], True),
+        ],
+    )
+    async def test_verify_pending_cli_force_bypasses_recheck_interval(self, tmp_path: Path, arguments: list[str], force: bool) -> None:
+        """An explicit force flag reaches prereleases whose next check is still in the future."""
+        deps = self.create_mock_dependencies()
+        deps.app_config = create_test_app_config(logs_base_dir=str(tmp_path))
+        pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        await pending.initialize()
+        await pending.mark_for_verification("Artist", "Album", reason=VerificationReason.PRERELEASE)
+        assert not await pending.is_verification_needed("Artist", "Album")
+        deps.pending_verification_service = pending
+        deps.external_api_service.get_album_year_response = (None, False, 0, {})
+
+        args = CLI().parse_args(arguments)
+        with (
+            patch("app.orchestrator.is_music_app_running", return_value=True),
+            patch("app.orchestrator.migrate_to_persistent_ids", new_callable=AsyncMock),
+        ):
+            exit_code = await Orchestrator(deps).run_command(args)
+
+        assert exit_code == 0
+        assert deps.external_api_service.get_album_year_calls == ([("Artist", "Album", None)] if force else [])
 
     @pytest.mark.asyncio
     async def test_fetch_tracks_captures_library_mtime_before_fetch(self) -> None:
@@ -537,22 +571,24 @@ class TestVerifyPendingUnavailable:
         pending.update_verification_timestamp.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_all_unavailable_does_not_claim_no_years(self) -> None:
+    @pytest.mark.parametrize(("force", "selection"), [(False, "due"), (True, "forced")])
+    async def test_all_unavailable_does_not_claim_no_years(self, force: bool, selection: str) -> None:
         """When no due album could be checked, the summary says the providers were unavailable, not that no years exist."""
         deps = TestMusicUpdaterAllure.create_mock_dependencies()
         entry = PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Down", album="Gone", reason=VerificationReason.NO_YEAR_FOUND)
         pending = MagicMock()
         pending.get_all_pending_albums = AsyncMock(return_value=[entry])
-        pending.is_verification_needed = AsyncMock(return_value=True)
+        pending.is_verification_needed = AsyncMock(return_value=not force)
         pending.update_verification_timestamp = AsyncMock()
         deps.pending_verification_service = pending
         deps.external_api_service.get_album_year = AsyncMock(side_effect=YearLookupUnavailableError("no provider"))
 
-        await MusicUpdater(deps).run_verify_pending()
+        await MusicUpdater(deps).run_verify_pending(_force=force)
 
         messages = deps.console_logger.info_messages
         assert all("no years found" not in message for message in messages)
-        assert any("providers unavailable" in message for message in messages)
+        assert any("providers unavailable" in message and f"{LogFormat.number(1)} {selection})" in message for message in messages)
+        pending.update_verification_timestamp.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_partly_unavailable_still_reports_no_years(self) -> None:

@@ -379,7 +379,7 @@ class MusicUpdater:
         """Re-verify albums that are pending year verification.
 
         Args:
-            _force: Force verification even if recently done (currently unused)
+            _force: Recheck pending albums before their scheduled date
 
         """
         start_time = time.time()
@@ -393,9 +393,11 @@ class MusicUpdater:
             )
             return
 
-        # Filter albums that need verification (interval elapsed)
+        # A forced run also includes albums whose recheck date is in the future.
         albums_to_verify: list[PendingAlbumEntry] = [
-            entry for entry in pending_albums if await self.deps.pending_verification_service.is_verification_needed(entry.artist, entry.album)
+            entry
+            for entry in pending_albums
+            if _force or await self.deps.pending_verification_service.is_verification_needed(entry.artist, entry.album)
         ]
         skipped_count = len(pending_albums) - len(albums_to_verify)
 
@@ -408,10 +410,12 @@ class MusicUpdater:
             )
             return
 
+        selection_label = "forced" if _force else "due"
         self.console_logger.info(
-            "%s %s | due: %s (skipped: %s)",
+            "%s %s | %s: %s (skipped: %s)",
             LogFormat.label("PENDING"),
             LogFormat.success("START"),
+            selection_label,
             LogFormat.number(len(albums_to_verify)),
             LogFormat.dim(str(skipped_count)),
         )
@@ -448,7 +452,7 @@ class MusicUpdater:
             if written and not self.deps.dry_run:
                 await self.snapshot_manager.persist_updates(written)
 
-        # A run that could not check every due album must not postpone the next one
+        # A run that could not check every selected album must not postpone the next one
         if unavailable_count == 0:
             await self.deps.pending_verification_service.update_verification_timestamp()
 
@@ -465,10 +469,11 @@ class MusicUpdater:
             )
         elif unavailable_count == len(albums_to_verify):
             self.console_logger.info(
-                "%s %s | providers unavailable, nothing verified (%s due) %s",
+                "%s %s | providers unavailable, nothing verified (%s %s) %s",
                 LogFormat.label("PENDING"),
                 LogFormat.warning("DONE"),
                 LogFormat.number(unavailable_count),
+                selection_label,
                 LogFormat.duration(duration),
             )
         else:
