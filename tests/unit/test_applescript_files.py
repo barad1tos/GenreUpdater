@@ -26,6 +26,13 @@ OSACOMPILE = shutil.which("osacompile")
 OSASCRIPT = shutil.which("osascript")
 
 
+def _use_music_terms(source: str) -> str:
+    """Keep Music's compile-time terminology in a fixture with synthetic I/O."""
+    music_target = 'tell application "Music"'
+    assert source.count(music_target) == source.count("end tell"), "Unexpected application target in fixture"
+    return source.replace(music_target, 'using terms from application "Music"').replace("end tell", "end using terms from")
+
+
 @pytest.mark.parametrize("name", [ASK_YEAR_DRIFT, NOTIFY_YEAR_CHANGES])
 def test_user_facing_scripts_take_their_text_from_argv(name: str) -> None:
     source = (SCRIPTS / name).read_text(encoding="utf-8")
@@ -126,6 +133,7 @@ def test_file_location_read_checks_id_order(observed_ids: str) -> None:
     for native_read, fixture in fixtures.items():
         assert native_read in source
         source = source.replace(native_read, fixture)
+    source = _use_music_terms(source)
     assert OSASCRIPT is not None
     result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
 
@@ -145,6 +153,7 @@ def test_reports_track_becoming_prerelease_on_write_failure(name: str, reference
     source, replaced = re.subn(pattern, r'\1error "fixture write failed" number -10006', source)
     assert replaced == 6
     assert "(first track of library playlist 1" not in source
+    source = _use_music_terms(source)
     source += """
 property reads : 0
 
