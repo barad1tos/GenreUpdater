@@ -2,6 +2,7 @@
     Optimized script for getting track parameters from the Music library.
 
     PERFORMANCE: Uses reference-based bulk property access instead of per-track iteration.
+    Full reads assemble native records in live library order.
     Paged reads select live persistent IDs and fetch complete records for the requested page.
 
     KEY FEATURES:
@@ -11,6 +12,10 @@
     - Returns editable tracks and read-only prerelease tracks for the pipeline
     - Emits each track's persistent ID as its id: it survives Music.app renumbering its track ids
 *)
+
+use AppleScript version "2.4"
+use framework "Foundation"
+use scripting additions
 
 on run argv
 	-- Getting the artist (if specified)
@@ -47,6 +52,9 @@ on run argv
 	set lineSeparator to ASCII character 29
 	if selectedArtist is "" and batchLimit > 0 then
 		return my fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
+	end if
+	if selectedArtist is "" and minDateAdded is missing value and batchLimit = 0 then
+		return my fetchFullLibrary(fieldSeparator, lineSeparator)
 	end if
 	set finalResult to {}
 
@@ -144,18 +152,77 @@ on run argv
 end run
 
 
-on fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
-	-- Numeric ranges can include deleted tracks and fail with -1728.
+on fetchFullLibrary(fieldSeparator, lineSeparator)
+	script fullScan
+		property expectedIDs : {}
+		property prefixRecords : {}
+		property rows : {}
+	end script
+	set fullScan's expectedIDs to my readLiveIDs()
+	if fullScan's expectedIDs is {} then return "NO_TRACKS_FOUND"
+	set readCount to 0
+	set rowsByID to current application's NSMutableDictionary's dictionary()
+	-- Bound each Apple Event while keeping every row tied to a native track record.
+	repeat with prefixRef in characters of "0123456789ABCDEF"
+		set prefixText to contents of prefixRef
+		tell application "Music" to set fullScan's prefixRecords to properties of (every track of library playlist 1 whose persistent ID begins with prefixText)
+		set readCount to readCount + (count of fullScan's prefixRecords)
+		repeat with trackRef in fullScan's prefixRecords
+			set trackRecord to contents of trackRef
+			tell application "Music" to set trackID to (persistent ID of trackRecord) as text
+			set rowText to my serializePageRecord(trackRecord, fieldSeparator)
+			rowsByID's setObject:rowText forKey:trackID
+		end repeat
+	end repeat
+
+	if (rowsByID's |count|() as integer) is not readCount then return "ERROR:LIBRARY_CHANGED_DURING_READ"
+	-- Music.app can substitute records in prefix queries. Recover omitted IDs with one bounded exact query.
+	set missingIDs to {}
+	repeat with idRef in fullScan's expectedIDs
+		set expectedID to (contents of idRef) as text
+		if (rowsByID's objectForKey:expectedID) is missing value then set end of missingIDs to expectedID
+	end repeat
+	if (count of missingIDs) > 500 then return "ERROR:LIBRARY_CHANGED_DURING_READ"
+	if missingIDs is not {} then
+		set recoveredIDs to {}
+		repeat with trackRef in my readPageRecords(missingIDs)
+			set trackRecord to contents of trackRef
+			tell application "Music" to set trackID to (persistent ID of trackRecord) as text
+			set end of recoveredIDs to trackID
+			set rowText to my serializePageRecord(trackRecord, fieldSeparator)
+			rowsByID's setObject:rowText forKey:trackID
+		end repeat
+		if recoveredIDs is not missingIDs then return "ERROR:LIBRARY_CHANGED_DURING_READ"
+	end if
+
+	-- Publish only the expected IDs, in library order.
+	repeat with idRef in fullScan's expectedIDs
+		set expectedID to (contents of idRef) as text
+		set rowText to (rowsByID's objectForKey:expectedID) as text
+		if rowText is not "" then set end of fullScan's rows to rowText
+	end repeat
+	if fullScan's rows is {} then return "NO_TRACKS_FOUND"
+	return my joinValues(fullScan's rows, lineSeparator)
+end fetchFullLibrary
+
+
+on readLiveIDs()
 	tell application "Music"
 		try
-			set liveIDs to persistent ID of every track of library playlist 1
+			return persistent ID of every track of library playlist 1
 		on error errMsg number errNum
+			-- An empty library can report a missing object for the property projection.
 			if errNum is not -1728 then error errMsg number errNum
 			if (count of (every track of library playlist 1)) is not 0 then error errMsg number errNum
-			set liveIDs to {}
+			return {}
 		end try
 	end tell
+end readLiveIDs
 
+
+on fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
+	-- Numeric ranges can include deleted tracks and fail with -1728.
+	set liveIDs to my readLiveIDs()
 	set liveCount to count of liveIDs
 	if batchOffset < 1 or batchOffset > liveCount then
 		return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & liveCount

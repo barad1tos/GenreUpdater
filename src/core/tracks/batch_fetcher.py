@@ -1,24 +1,28 @@
 """Batch track fetching module.
 
-This module handles fetching tracks from Music.app in batches to avoid
-timeouts when processing large libraries.
+This module reads the Music.app library and falls back to pages when a
+complete read cannot be verified.
 """
 
 from __future__ import annotations
 
+from itertools import batched
+from subprocess import SubprocessError
 from typing import TYPE_CHECKING, Protocol
 
-from core.logger import get_shared_console
-from core.models.metadata_utils import parse_tracks
-from core.tracks.track_delta import LINE_SEPARATOR
 from core.apple_script_names import EMPTY_TRACK_PAGE, FETCH_TRACKS, NO_TRACKS_FOUND
+from core.logger import get_shared_console
+from core.models.metadata_utils import AppleScriptFieldIndex, parse_tracks
+from core.models.track_status import normalize_track_status
+from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR, year_text
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
     from core.models.protocols import AnalyticsProtocol, AppleScriptClientProtocol, CacheServiceProtocol
     from core.models.track_models import AppConfig, TrackDict
+    from core.tracks.track_delta import TrackState
 
 
 class SnapshotPersister(Protocol):
@@ -32,11 +36,29 @@ class SnapshotPersister(Protocol):
 MAX_CONSECUTIVE_PARSE_FAILURES = 3
 
 
+def matches_track_index(tracks: Sequence[TrackDict], index: Mapping[str, TrackState]) -> bool:
+    """Check a full scan against the Music.app index.
+
+    Args:
+        tracks: Detailed rows in scan order.
+        index: Track states by persistent ID in live library order.
+
+    Returns:
+        Whether every indexed track's ID, position, year and status match.
+    """
+    if not index or [track.id for track in tracks] != list(index):
+        return False
+    return all(
+        state.status and (year_text(track.year), normalize_track_status(track.track_status)) == (state.year, state.status)
+        for track, state in zip(tracks, index.values(), strict=True)
+    )
+
+
 class BatchTrackFetcher:
-    """Fetches tracks from Music.app in batches.
+    """Fetches tracks from Music.app.
 
     This class handles:
-    - Batch-based track fetching to avoid AppleScript timeouts
+    - Verified full reads with paged fallback
     - Parse failure tracking and recovery
     - Caching and snapshot persistence of fetched tracks
 
@@ -95,7 +117,7 @@ class BatchTrackFetcher:
         *,
         skip_snapshot_check: bool = False,
     ) -> list[TrackDict]:
-        """Fetch all tracks from Music.app in batches.
+        """Fetch all tracks from Music.app and process them in batches.
 
         Args:
             batch_size: Number of tracks to fetch per batch
@@ -114,8 +136,47 @@ class BatchTrackFetcher:
                 )
                 return snapshot_tracks
 
-        # Snapshot not available - proceed with batch processing
         self.rejected_ids = set()
+        all_tracks = await self._try_full_scan(batch_size)
+        whole_library = all_tracks is not None
+        if all_tracks is None:
+            all_tracks, whole_library = await self._scan_pages(batch_size)
+
+        await self._cache_and_persist_results(all_tracks, full_scan=whole_library)
+        return all_tracks
+
+    async def _try_full_scan(self, batch_size: int) -> list[TrackDict] | None:
+        """Verify the full read against the live index before processing any rows."""
+        try:
+            output = await self.ap_client.run_script(FETCH_TRACKS, timeout=self.config.applescript_timeouts.full_library_fetch)
+            if not output or output.startswith("ERROR:") or output.rstrip("\r\n") == NO_TRACKS_FOUND:
+                self.console_logger.warning("Music.app returned no complete library response. Reading pages.")
+                return None
+            # The full wire format ends with an empty field after release year.
+            separator_count = AppleScriptFieldIndex.RELEASE_YEAR + 1
+            if any(row.count(FIELD_SEPARATOR) != separator_count for row in output.rstrip("\r\n").split(LINE_SEPARATOR)):
+                self.error_logger.warning("Music.app returned malformed full library rows. Reading pages.")
+                return None
+            tracks = parse_tracks(output, self.error_logger)
+            index = await self.ap_client.fetch_all_track_states()
+        except (OSError, SubprocessError, ValueError) as error:
+            self.error_logger.warning("Unable to read the complete Music.app library. Reading pages. %s", error)
+            return None
+
+        if not matches_track_index(tracks, index):
+            self.console_logger.warning(
+                "Full library IDs, years or statuses could not be verified (%d rows, %d indexed). Reading pages.", len(tracks), len(index)
+            )
+            return None
+
+        validated_tracks: list[TrackDict] = []
+        for batch in batched(tracks, batch_size, strict=False):
+            validated_tracks.extend(await self._validate_and_process(list(batch)))
+        self.console_logger.info("Read the complete Music.app library (%d tracks, %d validated)", len(tracks), len(validated_tracks))
+        return validated_tracks
+
+    async def _scan_pages(self, batch_size: int) -> tuple[list[TrackDict], bool]:
+        """Read pages and reconcile their rows against the latest library index."""
         all_tracks = await self._fetch_tracks_in_batches(batch_size)
         library_ids = await self.ap_client.fetch_all_track_ids()
         missed_tracks, whole_library = await self._fetch_missed_tracks(all_tracks, library_ids)
@@ -127,10 +188,7 @@ class BatchTrackFetcher:
             tracks_by_id = {str(track.id): track for track in all_tracks}
             all_tracks = [tracks_by_id[track_id] for track_id in library_ids if track_id in tracks_by_id]
 
-        # Cache and persist results
-        await self._cache_and_persist_results(all_tracks, full_scan=whole_library)
-
-        return all_tracks
+        return all_tracks, whole_library
 
     async def _fetch_missed_tracks(self, batched_tracks: list[TrackDict], library_ids: list[str]) -> tuple[list[TrackDict], bool]:
         """Fetch the tracks Music.app lists that no batch returned.

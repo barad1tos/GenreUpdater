@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,7 +14,8 @@ if TYPE_CHECKING:
     from core.models.types import AppleScriptClientProtocol
 
 from core.models.track_models import AppConfig, TrackDict
-from core.tracks.batch_fetcher import BatchTrackFetcher
+from core.tracks.batch_fetcher import BatchTrackFetcher, matches_track_index
+from core.tracks.track_delta import TrackState
 from metrics.analytics import Analytics, LoggerContainer
 from tests.factories import create_test_app_config
 
@@ -24,6 +26,7 @@ def mock_ap_client() -> MagicMock:
     client = MagicMock()
     client.run_script = AsyncMock(return_value=None)
     client.fetch_all_track_ids = AsyncMock(return_value=[])
+    client.fetch_all_track_states = AsyncMock(return_value={})
     return client
 
 
@@ -119,8 +122,166 @@ class TestBatchFetcherInit:
         assert fetcher.analytics is analytics
 
 
+def test_full_scan_matches_canonical_track_states() -> None:
+    """The wire forms of an unset year and the prerelease enum match the normalized index."""
+    track = TrackDict(id="A1", name="Track", artist="Artist", album="Album", year="0", track_status="«constant ****kPrR»")
+
+    assert matches_track_index([track], {track.id: TrackState("", "prerelease")})
+
+
+class TestCompleteLibraryRead:
+    """Accept a checked bulk response before processing it in batches."""
+
+    @pytest.fixture
+    def bulk_fetcher(
+        self, mock_ap_client: MagicMock, mock_cache_service: MagicMock, loggers: tuple[logging.Logger, logging.Logger], config: AppConfig
+    ) -> BatchTrackFetcher:
+        """Provide three rows with a matching index and a usable snapshot."""
+        fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config)
+        fetcher._can_use_snapshot = MagicMock(return_value=True)
+        mock_ap_client.run_script.return_value = self.rows()
+        mock_ap_client.fetch_all_track_states.return_value = {
+            "A1": TrackState("2020", "purchased"),
+            "A2": TrackState("2020", "prerelease"),
+            "A3": TrackState("2020", "purchased"),
+        }
+        return fetcher
+
+    @staticmethod
+    def rows(ids: tuple[str, ...] = ("A1", "A2", "A3"), *, middle_year: str = "2020", middle_status: str = "prerelease") -> str:
+        """Serialize the requested order using the full AppleScript format."""
+        return "\x1d".join(
+            "\x1e".join(
+                (
+                    track_id,
+                    "Song",
+                    "Artist",
+                    "",
+                    "Album",
+                    "Rock",
+                    "",
+                    "",
+                    middle_status if track_id == "A2" else "purchased",
+                    middle_year if track_id == "A2" else "2020",
+                    "",
+                    "",
+                )
+            )
+            for track_id in ids
+        )
+
+    @pytest.mark.asyncio
+    async def test_verified_bulk_read_uses_one_metadata_call_and_processes_chunks(
+        self, bulk_fetcher: BatchTrackFetcher, mock_ap_client: MagicMock
+    ) -> None:
+        """A verified scan preserves the prerelease and saves exactly one full snapshot."""
+        fetcher = bulk_fetcher
+        with patch.object(fetcher, "_fetch_tracks_in_batches", AsyncMock()) as fallback:
+            tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        assert [track.id for track in tracks] == ["A1", "A2", "A3"]
+        assert tracks[1].track_status == "prerelease"
+        artist_processor = fetcher._artist_processor
+        snapshot_persister = fetcher._snapshot_persister
+        assert isinstance(artist_processor, AsyncMock)
+        assert isinstance(snapshot_persister, AsyncMock)
+        assert [len(call.args[0]) for call in artist_processor.await_args_list] == [2, 1]
+        mock_ap_client.run_script.assert_awaited_once_with("fetch_tracks.applescript", timeout=fetcher.config.applescript_timeouts.full_library_fetch)
+        mock_ap_client.fetch_all_track_states.assert_awaited_once_with()
+        snapshot_persister.assert_awaited_once_with(tracks, ["A1", "A2", "A3"], full_scan=True)
+        fallback.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "defect", ["missing", "duplicate", "order", "year", "status", "malformed", "missing-status", "index", "timeout", "script-error", "empty"]
+    )
+    @pytest.mark.asyncio
+    async def test_unverified_bulk_read_falls_back_without_processing_candidate(
+        self, bulk_fetcher: BatchTrackFetcher, mock_ap_client: MagicMock, defect: str
+    ) -> None:
+        """The page path owns processing and snapshot completeness when the bulk read cannot be verified."""
+        fetcher = bulk_fetcher
+        safe_track = TrackDict(id="B1", name="Recovered", artist="Artist", album="Album")
+        mock_ap_client.fetch_all_track_ids.return_value = [safe_track.id]
+        if defect == "index":
+            mock_ap_client.fetch_all_track_states.return_value = {}
+        elif defect == "missing-status":
+            mock_ap_client.fetch_all_track_states.return_value["A2"] = TrackState("2020")
+        elif defect == "timeout":
+            mock_ap_client.run_script.side_effect = TimeoutError("Music.app not responding")
+        else:
+            mock_ap_client.run_script.return_value = {
+                "missing": self.rows(("A1", "A3")),
+                "duplicate": self.rows(("A1", "A2", "A2")),
+                "order": self.rows(("A2", "A1", "A3")),
+                "year": self.rows(middle_year="2021"),
+                "status": self.rows(middle_status="subscription"),
+                "malformed": self.rows().removesuffix("\x1e"),
+                "script-error": "ERROR:LIBRARY_CHANGED_DURING_READ\n",
+                "empty": "NO_TRACKS_FOUND\n",
+            }[defect]
+        with (
+            patch.object(fetcher, "_fetch_tracks_in_batches", AsyncMock(return_value=[safe_track])) as fallback,
+            patch.object(fetcher, "_fetch_missed_tracks", AsyncMock(return_value=([], False))) as recover,
+        ):
+            assert await fetcher.fetch_all_tracks(2, skip_snapshot_check=True) == [safe_track]
+
+        mock_ap_client.run_script.assert_awaited_once()
+        fallback.assert_awaited_once_with(2)
+        recover.assert_awaited_once_with([safe_track], [safe_track.id])
+        artist_processor = fetcher._artist_processor
+        snapshot_persister = fetcher._snapshot_persister
+        assert isinstance(artist_processor, AsyncMock)
+        assert isinstance(snapshot_persister, AsyncMock)
+        artist_processor.assert_not_awaited()
+        snapshot_persister.assert_awaited_once_with([safe_track], ["B1"], full_scan=False)
+
+    @pytest.mark.asyncio
+    async def test_cancelled_bulk_read_stops_without_fallback(self, bulk_fetcher: BatchTrackFetcher, mock_ap_client: MagicMock) -> None:
+        """Cancellation must not trigger a second library read or persist a snapshot."""
+        fetcher = bulk_fetcher
+        mock_ap_client.run_script.side_effect = asyncio.CancelledError()
+        with patch.object(fetcher, "_fetch_tracks_in_batches", AsyncMock(return_value=[])) as fallback, pytest.raises(asyncio.CancelledError):
+            await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        fallback.assert_not_awaited()
+        snapshot_persister = fetcher._snapshot_persister
+        assert isinstance(snapshot_persister, AsyncMock)
+        snapshot_persister.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_processing_failure_does_not_retry(self, bulk_fetcher: BatchTrackFetcher) -> None:
+        """A failure during processing must not repeat the actions from the first batch."""
+        processor = bulk_fetcher._artist_processor
+        persister = bulk_fetcher._snapshot_persister
+        assert isinstance(processor, AsyncMock)
+        assert isinstance(persister, AsyncMock)
+        processor.side_effect = [None, OSError("Second batch failed")]
+
+        with patch.object(bulk_fetcher, "_fetch_tracks_in_batches", AsyncMock()) as fallback, pytest.raises(OSError, match="Second batch failed"):
+            await bulk_fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        assert [len(call.args[0]) for call in processor.await_args_list] == [2, 1]
+        fallback.assert_not_awaited()
+        persister.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_verified_bulk_read_keeps_rejected_ids_without_rereading_them(self, bulk_fetcher: BatchTrackFetcher) -> None:
+        """Rejecting a row after verification does not make the scan incomplete."""
+        fetcher = bulk_fetcher
+        fetcher._track_validator = lambda rows: [row for row in rows if row.id != "A2"]
+        with patch.object(fetcher, "_fetch_missed_tracks", AsyncMock()) as recover:
+            tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        assert [track.id for track in tracks] == ["A1", "A3"]
+        assert fetcher.rejected_ids == {"A2"}
+        snapshot_persister = fetcher._snapshot_persister
+        assert isinstance(snapshot_persister, AsyncMock)
+        snapshot_persister.assert_awaited_once_with(tracks, ["A1", "A3"], full_scan=True)
+        recover.assert_not_awaited()
+
+
 class TestMissedTracks:
-    """Music.app's index ranges include deleted tracks, so the batches can miss the last tracks of the library."""
+    """Recover tracks missed by a failed batch or a change in the live library."""
 
     @pytest.mark.asyncio
     async def test_tracks_the_batches_missed_are_fetched_by_id(
@@ -186,7 +347,7 @@ class TestMissedTracks:
         mock_ap_client.fetch_all_track_ids = AsyncMock(return_value=["2", "1", missed.id])
         first_page = f"1\x1e{first_name}\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1d2\x1eOther\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01"
         second_page = f"1\x1e{second_name}\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1d4\x1eGone\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01"
-        mock_ap_client.run_script = AsyncMock(side_effect=[first_page, second_page, "ERROR:OFFSET_OUT_OF_BOUNDS:offset=5:total=3"])
+        mock_ap_client.run_script = AsyncMock(side_effect=[None, first_page, second_page, "ERROR:OFFSET_OUT_OF_BOUNDS:offset=5:total=3"])
 
         tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
 
@@ -232,7 +393,7 @@ class TestRejectedTracks:
         raw = f"{kept.id}\x1eSong\x1eA\x1eA\x1eB\x1d{rejected.id}\x1e{rejected.name}\x1eA\x1eA\x1eB"
 
         with patch("core.tracks.batch_fetcher.parse_tracks", return_value=[kept, rejected]):
-            mock_ap_client.run_script = AsyncMock(side_effect=[raw, None])
+            mock_ap_client.run_script = AsyncMock(side_effect=[None, raw, None])
             tracks = await fetcher.fetch_all_tracks(1000, skip_snapshot_check=True)
 
         assert tracks == [kept]
@@ -464,6 +625,24 @@ class TestFetchTracksRawFallback:
 
 class TestProcessSingleBatch:
     """Tests for _process_single_batch helper."""
+
+    @pytest.mark.parametrize("reply", ["EMPTY_TRACK_PAGE", "EMPTY_TRACK_PAGE\n"])
+    @pytest.mark.asyncio
+    async def test_an_empty_live_page_advances_to_the_next_offset(
+        self,
+        mock_ap_client: MagicMock,
+        mock_cache_service: MagicMock,
+        loggers: tuple[logging.Logger, logging.Logger],
+        config: AppConfig,
+        reply: str,
+    ) -> None:
+        """A page containing only filtered tracks is distinct from the end of the library."""
+        mock_ap_client.run_script.return_value = reply
+        fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config)
+
+        result = await fetcher._process_single_batch(batch_number=2, offset=101, batch_size=100, consecutive_failures=1)
+
+        assert result == ([], 201, 0, True)
 
     @pytest.mark.asyncio
     async def test_returns_none_on_empty_result(

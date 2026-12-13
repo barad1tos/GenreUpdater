@@ -267,6 +267,15 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
 
     assert states, "Music.app did not return a library index"
     assert actual_ids == expected_ids
+
+    full_output = await applescript_client.run_script(FETCH_TRACKS, timeout=60)
+    assert full_output, "Music.app did not return a full scan"
+    assert not full_output.startswith("ERROR:"), "Music.app reported a full scan error"
+    full_tracks = parse_tracks(full_output, error_logger)
+    assert [track.id for track in full_tracks] == list(states)
+    assert all((track.year or "", track.track_status) == (states[track.id].year, states[track.id].status) for track in full_tracks)
+    assert {track.id for track in full_tracks if is_prerelease_status(track.track_status)} == expected_ids
+
     if expected_ids:
         track_id = min(expected_ids)
         raw = await applescript_client.run_script(FETCH_TRACKS_BY_IDS, [track_id], timeout=20)
@@ -281,6 +290,8 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
         paged_tracks = parse_tracks(page_output, error_logger)
         assert [track.id for track in paged_tracks] == [track_id]
         paged_track = paged_tracks[0]
+        full_track = next(track for track in full_tracks if track.id == track_id)
+        assert full_track == paged_track
         by_id_track = tracks[0]
         assert is_prerelease_status(paged_track.track_status)
         assert (paged_track.name, paged_track.artist, paged_track.album_artist, paged_track.album, paged_track.genre, paged_track.release_year) == (
@@ -306,6 +317,6 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
             pending_verification=pending,
             prerelease_recheck_days=7,
         )
-        assert await handler.handle_prerelease_tracks(paged_tracks[0].artist, paged_tracks[0].album, paged_tracks) == (False, [])
+        assert await handler.handle_prerelease_tracks(full_track.artist, full_track.album, [full_track]) == (False, [])
         assert len(pending.marked_albums) == 1
         assert pending.marked_albums[0][2] == "prerelease"
