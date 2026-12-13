@@ -149,6 +149,7 @@ async def api_orchestrator(
         cache_service=cache_service,
         pending_verification_service=pending_verification_service,
     )
+    assert "musicbrainz" in orchestrator.rate_limiters, "MusicBrainz limiter was not initialized"
     orchestrator.rate_limiters["musicbrainz"] = musicbrainz_limiter
     await orchestrator.initialize()
     yield orchestrator
