@@ -55,7 +55,7 @@ class LibraryFetchError(RuntimeError):
     """
 
 
-# noinspection PyArgumentEqualDefault,PyTypeChecker
+# noinspection PyArgumentEqualDefault
 class MusicUpdater:
     """Orchestrates music library updates using modular components.
 

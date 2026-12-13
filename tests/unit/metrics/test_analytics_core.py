@@ -196,17 +196,29 @@ class TestTrackDecorator:
         assert disabled_analytics.success_counts == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.filterwarnings("error::RuntimeWarning", "error::pytest.PytestUnraisableExceptionWarning")
     async def test_sync_call_from_event_loop(self, analytics: Analytics) -> None:
-        """Test that sync function executes without tracking from event loop."""
+        """Run the sync callback without tracking or leaking a coroutine."""
 
         def sync_func(x: int) -> int:
             """Simple sync function."""
             return x * 2
 
-        # When called from inside an event loop, execute_sync_wrapped_call
-        # catches RuntimeError and executes without tracking
         result = analytics.execute_sync_wrapped_call(sync_func, "test_event", 5)
         assert result == 10
+        assert analytics.call_counts == {}
+
+    def test_sync_callback_errors_propagate_once(self, analytics: Analytics) -> None:
+        """Propagate a callback error resembling an event loop error after one call."""
+        callback_error = RuntimeError("asyncio.run() cannot be called from a running event loop")
+        callback = MagicMock(side_effect=callback_error)
+
+        with pytest.raises(RuntimeError) as raised:
+            analytics.execute_sync_wrapped_call(callback, "test_event")
+
+        assert raised.value is callback_error
+        callback.assert_called_once_with()
+        assert sum(analytics.call_counts.values()) == 1
 
 
 class TestTrackInstanceMethod:
@@ -564,8 +576,7 @@ class TestDurationSymbol:
     def test_very_slow_duration(self, analytics: Analytics) -> None:
         """Test very slow duration (beyond long_max)."""
         symbol = analytics._get_duration_symbol(15.0)  # Beyond long_max
-        # Should still return some symbol (implementation returns _VERY_SLOW or similar)
-        assert symbol is not None
+        assert symbol == Analytics._SLOW
 
 
 class TestGcCollection:
