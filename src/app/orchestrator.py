@@ -5,6 +5,7 @@ This module handles the high-level coordination of all operations.
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,11 +16,15 @@ import yaml
 from app.id_migration import migrate_to_persistent_ids
 from app.features.batch.batch_processor import BatchProcessor
 from app.music_updater import MusicUpdater
+from core.dry_run import DryRunAppleScriptClient
+from core.logger import get_full_log_path
 from core.models.metadata_utils import is_music_app_running, reset_cleaning_exceptions_log
+from metrics.dry_run_report import write_dry_run_report
 from stubs.cryptography.secure_config import SecureConfig, SecurityConfigError
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Mapping
     from services.dependency_container import DependencyContainer
 
 
@@ -122,17 +127,40 @@ class Orchestrator:
             case "verify_pending" | "pending":
                 await self._run_verify_pending(args)
             case "lock_year":
-                return 0 if await self.music_updater.run_lock_year(args.artist, args.album, args.year) else 1
+                if not await self.music_updater.run_lock_year(args.artist, args.album, args.year):
+                    return 1
             case "unlock_year":
                 return 0 if await self.music_updater.run_unlock_year(args.artist, args.album) else 1
             case "batch":
                 await self._run_batch(args)
             case "rotate_keys" | "rotate-keys":
                 self._run_rotate_encryption_keys(args)
+                return 0
             case _:
                 await self._run_main_workflow(args)
 
+        if self.deps.dry_run:
+            await self._save_dry_run_report()
         return 0
+
+    async def _save_dry_run_report(self) -> None:
+        """Persist the actions collected by a completed dry-run command."""
+        actions: list[Mapping[str, object]] = [
+            *self.music_updater.track_processor.get_dry_run_actions(),
+            *self.music_updater.database_verifier.get_dry_run_actions(),
+        ]
+        apple_client = self.deps.ap_client
+        if isinstance(apple_client, DryRunAppleScriptClient):
+            actions.extend(apple_client.get_actions())
+
+        report_path = Path(get_full_log_path(self.config, "dry_run_report_file", "reports/dry_run_report.html", self.error_logger))
+        try:
+            await asyncio.to_thread(write_dry_run_report, report_path, actions)
+        except (OSError, TypeError, ValueError) as report_error:
+            message = f"Could not write dry-run report to {report_path} ({len(actions)} actions)"
+            raise RuntimeError(message) from report_error
+
+        self.console_logger.info("Dry-run report saved to %s (%d actions)", report_path, len(actions))
 
     def _requires_music_app(self, command: str | None) -> bool:
         """Determine whether the given command depends on Music.app being available."""

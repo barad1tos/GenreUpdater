@@ -48,9 +48,12 @@ All paths relative to `logs_base_dir` in config:
 | `main/year_changes.log`            | Year update decisions and API responses |
 | `csv/track_list.csv`               | Full track listing from last run        |
 | `csv/changes_report.csv`           | All changes made (for revert)           |
-| `csv/dry_run_report.csv`           | Changes that would be made (dry-run)    |
+| `reports/dry_run_report.html`     | Actions previewed by `--dry-run`       |
 | `analytics/analytics.log`          | Function timing and call counts         |
 | `analytics/reports/analytics.html` | Visual performance dashboard            |
+
+Set `logging.dry_run_report_file` to change the report path. Relative paths are resolved under `logs_base_dir` and absolute paths are used directly.
+Use a `.csv` or `.json` extension to export the same actions in that format. A successful dry run with no actions writes an empty report.
 
 ## Performance Issues
 
