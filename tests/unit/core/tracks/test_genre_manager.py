@@ -530,7 +530,8 @@ class TestGenreManager:
                 assert len(change_logs) == 2
 
     @pytest.mark.asyncio
-    async def test_band_track_without_album_artist_gets_band_genre(self) -> None:
+    @pytest.mark.parametrize("stray_first", [False, True], ids=["album-first", "stray-first"])
+    async def test_band_track_without_album_artist_gets_band_genre(self, stray_first: bool) -> None:
         """A band track without album artist takes the band's genre, though the band name contains "and"."""
         mock_processor = MagicMock()
         mock_processor.update_track_async = AsyncMock(return_value=True)
@@ -559,7 +560,8 @@ class TestGenreManager:
             track_status="subscription",
         )
 
-        _, change_logs = await manager.update_genres_by_artist_async([*album_tracks, stray_track])
+        library_tracks = [stray_track, *album_tracks] if stray_first else [*album_tracks, stray_track]
+        _, change_logs = await manager.update_genres_by_artist_async(library_tracks)
 
         assert [(log.track_id, log.old_genre, log.new_genre) for log in change_logs] == [("4FFBAD9C586B033F", "Unknown", "Indie-Folk")]
         mock_processor.update_track_async.assert_awaited_once_with(
