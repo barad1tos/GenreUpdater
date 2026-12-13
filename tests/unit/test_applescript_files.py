@@ -117,8 +117,11 @@ def test_file_location_read_checks_id_order(observed_ids: str) -> None:
     source = (SCRIPTS / FETCH_TRACK_LOCATIONS).read_text(encoding="utf-8")
     fixtures = {
         "a reference to (every file track of library playlist 1)": "{}",
-        "{persistent ID, location} of fileTracks": '{{"FIRST", "SECOND"}, {POSIX file "/Music/a.mp3 ", missing value}}',
+        "{persistent ID, location} of fileTracks": (
+            '{{"FIRST", "SECOND"}, {"/Music/a%1D" & (ASCII character 29) & (ASCII character 30) & ".mp3 ", missing value}}'
+        ),
         "persistent ID of fileTracks": observed_ids,
+        "POSIX path of fileLocation": "fileLocation",
     }
     for native_read, fixture in fixtures.items():
         assert native_read in source
@@ -126,7 +129,7 @@ def test_file_location_read_checks_id_order(observed_ids: str) -> None:
     assert OSASCRIPT is not None
     result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
 
-    expected = f"FIRST{FIELD_SEPARATOR}/Music/a.mp3 " if observed_ids.startswith('{"FIRST"') else "ERROR:FILE_TRACKS_CHANGED_DURING_READ"
+    expected = f"FIRST{FIELD_SEPARATOR}/Music/a%251D%1D%1E.mp3 " if observed_ids.startswith('{"FIRST"') else "ERROR:FILE_TRACKS_CHANGED_DURING_READ"
     assert result.stdout.removesuffix("\n") == expected
 
 

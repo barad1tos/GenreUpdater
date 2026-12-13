@@ -178,7 +178,7 @@ class CacheOrchestrator(CacheServiceProtocol):
     def refresh_track_fingerprints(
         self, tracks: Sequence[TrackDict], locations: dict[str, str], previous_fingerprints: dict[str, str]
     ) -> dict[str, str]:
-        """Compare available local paths and publish changes to the track metadata cache.
+        """Publish new and changed local path fingerprints to the track metadata cache.
 
         Args:
             tracks: Tracks from the completed scan
@@ -204,7 +204,7 @@ class CacheOrchestrator(CacheServiceProtocol):
                 continue
             fingerprint = self._fingerprint_generator.generate_track_fingerprint({"persistent_id": track.id, "location": location})
             fingerprints[track.id] = fingerprint
-            if previous and fingerprint != previous:
+            if fingerprint != previous:
                 self.api_service.event_manager.emit_event(
                     CacheEvent(
                         CacheEventType.FINGERPRINT_CHANGED,

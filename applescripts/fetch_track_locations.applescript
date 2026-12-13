@@ -33,7 +33,11 @@ on run
 				-- The file is unavailable, for example when its volume is disconnected.
 				set filePath to ""
 			end try
-			if filePath is not "" and filePath does not contain fieldSeparator and filePath does not contain recordSeparator then
+			if filePath is not "" then
+				-- Escape percent first so the projection can carry both delimiters losslessly.
+				if filePath contains "%" then set filePath to my replaceText(filePath, "%", "%25")
+				if filePath contains recordSeparator then set filePath to my replaceText(filePath, recordSeparator, "%1D")
+				if filePath contains fieldSeparator then set filePath to my replaceText(filePath, fieldSeparator, "%1E")
 				set end of projection's rows to (item trackIndex of projection's trackIDs) & fieldSeparator & filePath
 			end if
 		end if
@@ -45,3 +49,13 @@ on run
 	set AppleScript's text item delimiters to oldDelimiters
 	return output
 end run
+
+on replaceText(sourceText, searchText, replacementText)
+	set previousDelimiters to AppleScript's text item delimiters
+	set AppleScript's text item delimiters to searchText
+	set segments to text items of sourceText
+	set AppleScript's text item delimiters to replacementText
+	set replacedText to segments as text
+	set AppleScript's text item delimiters to previousDelimiters
+	return replacedText
+end replaceText

@@ -199,14 +199,37 @@ class TestRunScriptFile:
             sample_ids = sorted({track_ids[0], track_ids[len(track_ids) // 2], track_ids[-1]}) if track_ids else []
             lookup = """
                 on run sampleIDs
+                    set rowSeparator to ASCII character 29
+                    tell application "Music"
+                        try
+                            set nativeLocations to location of every file track of library playlist 1
+                        on error errMsg number errNum
+                            if errNum is not -1728 then error errMsg number errNum
+                            if (count of (every file track of library playlist 1)) is not 0 then error errMsg number errNum
+                            set nativeLocations to {}
+                        end try
+                    end tell
+                    set availableCount to 0
+                    repeat with nativeLocation in nativeLocations
+                        if contents of nativeLocation is not missing value then
+                            try
+                                set filePath to POSIX path of (contents of nativeLocation)
+                            on error number -43
+                                set filePath to ""
+                            end try
+                            if filePath is not "" then
+                                set availableCount to availableCount + 1
+                            end if
+                        end if
+                    end repeat
                     set paths to {}
                     repeat with sampleID in sampleIDs
                         set expectedID to contents of sampleID
                         tell application "Music" to set fileLocation to location of (first file track of library playlist 1 whose persistent ID is expectedID)
                         set end of paths to POSIX path of fileLocation
                     end repeat
-                    set AppleScript's text item delimiters to ASCII character 29
-                    return paths as text
+                    set AppleScript's text item delimiters to rowSeparator
+                    return (availableCount as text) & linefeed & (paths as text)
                 end run
             """
             try:
@@ -219,8 +242,12 @@ class TestRunScriptFile:
                 pytest.fail(f"Music.app could not resolve sampled file tracks by persistent ID (exit {error.returncode})", pytrace=False)
             if await client.run_script(FETCH_TRACK_LOCATIONS, timeout=30) != raw:
                 continue
+            native_count, separator, native_paths = sample.stdout.removesuffix("\n").partition("\n")
+            assert separator, "Missing independent Music.app location count"
+            assert native_count.isdecimal(), "Malformed independent Music.app location count"
+            assert len(locations) == int(native_count), "The location projection missed available file tracks"
             expected = LINE_SEPARATOR.join(locations[track_id] for track_id in sample_ids)
-            assert hashlib.sha256(sample.stdout.removesuffix("\n").encode()).digest() == hashlib.sha256(expected.encode()).digest()
+            assert hashlib.sha256(native_paths.encode()).digest() == hashlib.sha256(expected.encode()).digest()
             return
 
         pytest.fail("Music.app file locations changed during both sampling attempts")

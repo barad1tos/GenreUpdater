@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
@@ -14,7 +15,7 @@ from core.models.metadata_utils import parse_tracks
 from core.models.track_models import TrackDict
 from core.models.validators import SecurityValidationError, SecurityValidator
 from core.tracks.track_delta import TrackState
-from core.tracks.track_processor import TrackProcessor
+from core.tracks.track_processor import TrackProcessor, parse_track_locations
 from metrics.analytics import Analytics, LoggerContainer
 from services.cache.cache_config import CacheEventType
 from services.cache.fingerprint import FingerprintGenerator
@@ -488,6 +489,40 @@ class TestUpdateSnapshot:
 
 
 @pytest.mark.asyncio
+async def test_full_scans_serialize_before_reading_metadata(processor: TrackProcessor) -> None:
+    """A later request cannot overtake a full scan whose output will be persisted."""
+    started: list[int] = []
+    first_read = asyncio.Event()
+    finish_first = asyncio.Event()
+    second_requested = asyncio.Event()
+
+    async def read_tracks(batch_size: int, **_options: object) -> list[TrackDict]:
+        """Hold the first request at the real read-and-persist seam."""
+        started.append(batch_size)
+        if batch_size == 1:
+            first_read.set()
+            await finish_first.wait()
+        return []
+
+    async def request_second() -> list[TrackDict]:
+        """Signal that the competing full scan has reached the same entry point."""
+        second_requested.set()
+        return await processor.fetch_tracks_in_batches(batch_size=2)
+
+    with patch.object(processor.batch_fetcher, "fetch_all_tracks", AsyncMock(side_effect=read_tracks)):
+        first = asyncio.create_task(processor.fetch_tracks_in_batches(batch_size=1))
+        await asyncio.wait_for(first_read.wait(), timeout=3)
+        second = asyncio.create_task(request_second())
+        try:
+            await asyncio.wait_for(second_requested.wait(), timeout=3)
+            assert started == [1]
+        finally:
+            finish_first.set()
+            await asyncio.gather(first, second)
+    assert started == [1, 2]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "output",
     ["A1\x1e/Music/a.mp3\x1dA1\x1e/Music/b.mp3", "A1\x1eMusic/a.mp3", "ERROR:FILE_TRACKS_CHANGED_DURING_READ\n", "A1\x1e/Music/a\x1e.mp3"],
@@ -499,10 +534,24 @@ async def test_invalid_file_locations_are_unavailable(processor: TrackProcessor,
     assert await processor._fetch_file_track_locations() is None
 
 
+def test_location_projection_preserves_literal_escapes_and_delimiters() -> None:
+    """Decode reserved characters without altering literal percent sequences in the path."""
+    output = "A1\x1e/Music/a%251D%1D%1E.mp3 \n"
+
+    assert parse_track_locations(output) == {"A1": "/Music/a%1D\x1d\x1e.mp3 "}
+
+
 @pytest.mark.parametrize("bulk_read", [True, False], ids=["bulk", "pages"])
+@pytest.mark.parametrize("missed_payload", ["", None], ids=["no-local-files", "unavailable-projection"])
 @pytest.mark.asyncio
 async def test_full_scan_invalidates_a_moved_file_before_saving_snapshot(
-    config: AppConfig, logger: logging.Logger, mock_ap_client: AsyncMock, mock_snapshot_service: AsyncMock, bulk_read: bool
+    config: AppConfig,
+    logger: logging.Logger,
+    mock_ap_client: AsyncMock,
+    mock_snapshot_service: AsyncMock,
+    *,
+    bulk_read: bool,
+    missed_payload: str | None,
 ) -> None:
     """Seed the first location, retain it through missed reads, and emit only for a changed location."""
     cache = CacheOrchestrator(config, logger)
@@ -526,7 +575,7 @@ async def test_full_scan_invalidates_a_moved_file_before_saving_snapshot(
     location_rows = iter(
         (
             f"{track.id}\x1e{old_location}\n",
-            "",
+            missed_payload,
             f"{track.id}\x1e{new_location}\n",
             f"{track.id}\x1e{new_location}\n",
         )
@@ -559,9 +608,12 @@ async def test_full_scan_invalidates_a_moved_file_before_saving_snapshot(
     await fetch_and_save()
     await processor.cache_manager.update_snapshot([track])
     await fetch_and_save()
-    assert not seen_events
-    assert await cache.get_async("tracks_Artist") == [track]
-    assert await cache.get_async("tracks_Album Artist") == [track]
+    assert [event.track_id for event in seen_events] == [track.id]
+    assert await cache.get_async("tracks_Artist") is None
+    assert await cache.get_async("tracks_Album Artist") is None
+    seen_events.clear()
+    cache.set("tracks_Artist", [track])
+    cache.set("tracks_Album Artist", [track])
 
     async def save_after_invalidation(_tracks: list[TrackDict]) -> str:
         """Check that consumers have handled the event before storage starts."""

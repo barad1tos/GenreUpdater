@@ -10,6 +10,7 @@ import asyncio
 import errno
 import logging
 import subprocess
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,6 +22,7 @@ from core.apple_script_names import (
     UPDATE_PROPERTY,
 )
 from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
+from services.apple.applescript_client import AppleScriptClient
 from services.apple.applescript_executor import (
     ERRNO_CONNECTION_REFUSED,
     ERRNO_CONNECTION_TIMED_OUT,
@@ -29,6 +31,8 @@ from services.apple.applescript_executor import (
     AppleScriptExecutionError,
     AppleScriptExecutor,
 )
+from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
 
 
 # AppleScriptExecutionError
@@ -96,6 +100,23 @@ class TestLogScriptSuccess:
         label = f"{UPDATE_PROPERTY} year=2020"
         executor.log_script_success(label, "OK", 0.5)
         mock_console_logger.debug.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_client_returns_location_output_without_logging_the_path(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Exercise the client preview separately from the executor's log formatting."""
+        for script in (UPDATE_PROPERTY, FETCH_TRACKS, FETCH_TRACK_LOCATIONS):
+            (tmp_path / script).write_text("-- fixture", encoding="utf-8")
+        config = create_test_app_config(apple_scripts_dir=str(tmp_path))
+        client = AppleScriptClient(config=config, analytics=MockAnalytics())
+        await client.initialize()
+        output = "A1\x1e/Music/synthetic-private-path.mp3\n"
+
+        with caplog.at_level(logging.DEBUG), patch.object(AppleScriptExecutor, "run_osascript", AsyncMock(return_value=output)):
+            result = await client.run_script(FETCH_TRACK_LOCATIONS)
+
+        assert result == output
+        assert "Result length" in caplog.text
+        assert "synthetic-private-path" not in caplog.text
 
     def test_location_output_stays_private_even_when_malformed(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
         """The script label protects paths even if output no longer contains separators."""

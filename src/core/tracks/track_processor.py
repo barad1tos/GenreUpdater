@@ -6,9 +6,11 @@ and updating track properties.
 
 from __future__ import annotations
 
+from asyncio import Lock
 from datetime import UTC, datetime
 from subprocess import SubprocessError
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from core.models.cache_types import SNAPSHOT_VERSION
 from core.tracks.batch_fetcher import BatchTrackFetcher
@@ -35,7 +37,7 @@ def parse_track_locations(output: str) -> dict[str, str]:
     """Parse Music.app's file-track projection without altering POSIX paths.
 
     Args:
-        output: Script output with persistent IDs and POSIX paths.
+        output: Script output with persistent IDs and escaped POSIX paths.
 
     Returns:
         Local paths keyed by persistent ID, or an empty mapping for an empty projection.
@@ -59,7 +61,7 @@ def parse_track_locations(output: str) -> dict[str, str]:
         if track_id in locations:
             message = "Repeated persistent ID in file locations from Music.app"
             raise ValueError(message)
-        locations[track_id] = location
+        locations[track_id] = unquote(location, errors="strict")
     return locations
 
 
@@ -106,6 +108,7 @@ class TrackProcessor:
         self.dry_run_mode: str = ""
         self.dry_run_test_artists: set[str] = set()
         self.artist_renamer: ArtistRenamer | None = None
+        self._full_scan_lock = Lock()
 
         # Initialize cache manager for snapshot/cache operations
         self.cache_manager: TrackCacheManager = TrackCacheManager(
@@ -592,18 +595,20 @@ class TrackProcessor:
         Returns:
             List of all track dictionaries
         """
-        library_mtime = None
-        if self.snapshot_service is not None and self._can_use_snapshot(None) and not self.dry_run:
-            try:
-                library_mtime = await self.snapshot_service.get_library_mtime()
-            except FileNotFoundError as error:
-                self.console_logger.debug("Music library mtime unavailable before the scan: %s", error)
+        # Keep later full scans from persisting ahead of an earlier read on the same processor.
+        async with self._full_scan_lock:
+            library_mtime = None
+            if self.snapshot_service is not None and self._can_use_snapshot(None) and not self.dry_run:
+                try:
+                    library_mtime = await self.snapshot_service.get_library_mtime()
+                except FileNotFoundError as error:
+                    self.console_logger.debug("Music library mtime unavailable before the scan: %s", error)
 
-        return await self.batch_fetcher.fetch_all_tracks(
-            batch_size,
-            skip_snapshot_check=skip_snapshot_check,
-            library_mtime_override=library_mtime,
-        )
+            return await self.batch_fetcher.fetch_all_tracks(
+                batch_size,
+                skip_snapshot_check=skip_snapshot_check,
+                library_mtime_override=library_mtime,
+            )
 
     # Update Operations (delegated to TrackUpdateExecutor)
 
