@@ -271,6 +271,7 @@ python_functions = ["test_*"]
 addopts = [
     "-ra",
     "-n", "auto", # Parallel test execution (pytest-xdist)
+    "--dist", "loadfile", # Keep the live API module on one worker
     "--strict-markers",
     "--ignore=venv",
     "--ignore=.venv",

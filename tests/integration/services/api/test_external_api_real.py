@@ -14,11 +14,13 @@ import socket
 from collections.abc import AsyncGenerator
 
 import pytest
+import pytest_asyncio
 
 from app.app_config import Config
 from core.models.protocols import YearLookupUnavailableError
 from core.models.track_models import AppConfig
 from metrics.analytics import Analytics, LoggerContainer
+from services.api.api_base import ApiRateLimiter
 from services.api.orchestrator import ExternalApiOrchestrator
 from services.cache.orchestrator import CacheOrchestrator
 from services.pending_verification import PendingVerificationService
@@ -37,6 +39,7 @@ def is_internet_available() -> bool:
 pytestmark = [
     pytest.mark.skipif(not is_internet_available(), reason="Requires internet connection"),
     pytest.mark.integration,
+    pytest.mark.asyncio(loop_scope="module"),
     pytest.mark.slow,  # API tests are inherently slow
 ]
 
@@ -120,7 +123,13 @@ def pending_verification_service(
     )
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
+def musicbrainz_limiter() -> ApiRateLimiter:
+    """Share MusicBrainz's one-request-per-second budget across live test clients."""
+    return ApiRateLimiter(requests_per_window=1, window_seconds=1.0)
+
+
+@pytest_asyncio.fixture(loop_scope="module")
 async def api_orchestrator(
     *,
     app_config: AppConfig,
@@ -129,6 +138,7 @@ async def api_orchestrator(
     error_logger: logging.Logger,
     cache_service: CacheOrchestrator,
     pending_verification_service: PendingVerificationService,
+    musicbrainz_limiter: ApiRateLimiter,
 ) -> AsyncGenerator[ExternalApiOrchestrator]:
     """Create and initialize a real ExternalApiOrchestrator."""
     orchestrator = ExternalApiOrchestrator(
@@ -139,6 +149,7 @@ async def api_orchestrator(
         cache_service=cache_service,
         pending_verification_service=pending_verification_service,
     )
+    orchestrator.rate_limiters["musicbrainz"] = musicbrainz_limiter
     await orchestrator.initialize()
     yield orchestrator
     await orchestrator.close()
@@ -147,7 +158,6 @@ async def api_orchestrator(
 class TestApiOrchestratorInitialization:
     """Tests for API orchestrator initialization."""
 
-    @pytest.mark.asyncio
     async def test_orchestrator_initializes(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -157,7 +167,6 @@ class TestApiOrchestratorInitialization:
         assert api_orchestrator._initialized is True
         assert api_orchestrator.session is not None
 
-    @pytest.mark.asyncio
     async def test_rate_limiters_initialized(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -167,7 +176,6 @@ class TestApiOrchestratorInitialization:
         # Should have rate limiters for each API
         assert len(api_orchestrator.rate_limiters) > 0
 
-    @pytest.mark.asyncio
     async def test_api_clients_initialized(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -184,7 +192,6 @@ class TestApiOrchestratorInitialization:
 class TestMusicBrainzIntegration:
     """Tests for MusicBrainz API integration."""
 
-    @pytest.mark.asyncio
     async def test_get_album_year_known_album(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -203,7 +210,6 @@ class TestMusicBrainzIntegration:
         assert year == "1969"
         assert is_reliable is True
 
-    @pytest.mark.asyncio
     async def test_get_album_year_returns_none_for_nonexistent(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -224,7 +230,6 @@ class TestMusicBrainzIntegration:
         assert year is None
         assert is_reliable is False
 
-    @pytest.mark.asyncio
     async def test_get_album_year_classic_rock(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -240,7 +245,6 @@ class TestMusicBrainzIntegration:
         year, _, _confidence, _year_scores = result
         assert year == "1973"
 
-    @pytest.mark.asyncio
     async def test_get_album_year_modern_album(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -260,7 +264,6 @@ class TestMusicBrainzIntegration:
 class TestArtistActivityPeriod:
     """Tests for artist activity period retrieval."""
 
-    @pytest.mark.asyncio
     async def test_get_activity_period_classic_band(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -282,7 +285,6 @@ class TestArtistActivityPeriod:
         if end_year is not None:
             assert 1968 <= end_year <= 1972
 
-    @pytest.mark.asyncio
     async def test_get_activity_period_active_artist(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -302,7 +304,6 @@ class TestArtistActivityPeriod:
             # _end_year should either be None (still active) or recent year
             # APIs may report differently for active artists
 
-    @pytest.mark.asyncio
     async def test_get_activity_period_nonexistent_artist(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -320,7 +321,6 @@ class TestArtistActivityPeriod:
 class TestConcurrentApiCalls:
     """Tests for concurrent API operations."""
 
-    @pytest.mark.asyncio
     async def test_concurrent_year_lookups(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -352,7 +352,6 @@ class TestConcurrentApiCalls:
 class TestApiErrorHandling:
     """Tests for API error handling."""
 
-    @pytest.mark.asyncio
     async def test_handles_special_characters_in_artist(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -371,7 +370,6 @@ class TestApiErrorHandling:
         assert year is not None, "Expected a year for Back in Black"
         assert int(year) in range(1979, 1991), f"Expected ~1980 for Back in Black, got {year}"
 
-    @pytest.mark.asyncio
     async def test_handles_unicode_artist(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -388,7 +386,6 @@ class TestApiErrorHandling:
             year, _, _confidence, _year_scores = result
             assert year == "1995"
 
-    @pytest.mark.asyncio
     async def test_handles_very_long_album_name(
         self,
         api_orchestrator: ExternalApiOrchestrator,
@@ -411,7 +408,6 @@ class TestApiErrorHandling:
 class TestApiCleanup:
     """Tests for proper resource cleanup."""
 
-    @pytest.mark.asyncio
     async def test_close_releases_resources(
         self,
         *,
@@ -443,7 +439,6 @@ class TestApiCleanup:
         # Session should be closed
         assert orchestrator.session.closed
 
-    @pytest.mark.asyncio
     async def test_double_close_safe(
         self,
         *,
