@@ -199,7 +199,7 @@ jobs:
         run: sudo apt-get install -y shellcheck
 
       - name: MkDocs build
-        run: uv run mkdocs build
+        run: uv run mkdocs build --strict
 
       - name: Validate code examples
         run: uv run pytest tests/test_docs.py -v -p no:xdist --override-ini="addopts="

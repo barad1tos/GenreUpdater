@@ -317,7 +317,7 @@ src/
 
 All services are wired via `DependencyContainer`:
 
-```python test="skip"
+```python {test="skip"}
 container = DependencyContainer(config, logger)
 await container.initialize()
 
@@ -345,7 +345,7 @@ instance, the wrapper logs an error and falls back to untracked execution.
 Test factories use `cast(Protocol, cast(object, mock))` to satisfy strict
 type checkers when passing mock objects as protocol-typed parameters.
 
-```python test="skip"
+```python {test="skip"}
 class ExternalApiServiceProtocol(Protocol):
     async def get_album_year(
             self, artist: str, album: str, ...
@@ -382,7 +382,7 @@ before they reach runtime:
 Config is being migrated from `dict[str, Any]` to typed `AppConfig`.
 During migration, both access paths coexist:
 
-```python test="skip"
+```python {test="skip"}
 # Typed access (preferred, new code)
 container.app_config.year_retrieval.api_auth.discogs_token
 
@@ -400,7 +400,7 @@ attribute access for `python_settings.prevent_bytecode`.
 
 All I/O operations use `async/await`:
 
-```python test="skip"
+```python {test="skip"}
 async def process_tracks(self, tracks: list[Track]) -> None:
     async with aiohttp.ClientSession() as session:
         results = await asyncio.gather(*[

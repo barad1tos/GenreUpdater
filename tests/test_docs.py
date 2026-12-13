@@ -1,3 +1,5 @@
+"""Lint the Python and shell examples in the published documentation."""
+
 from __future__ import annotations
 
 import re
@@ -23,7 +25,7 @@ def _is_excluded(example: CodeExample) -> bool:
 
 
 # Python code block validation via pytest-examples
-@pytest.mark.parametrize("example", find_examples("docs/"), ids=str)
+@pytest.mark.parametrize("example", list(find_examples("docs/")), ids=str)
 def test_docs_python_examples(example: CodeExample, eval_example: EvalExample) -> None:
     """Validate Python code blocks in documentation."""
     if _is_excluded(example):
@@ -97,12 +99,14 @@ def test_docs_bash_examples(block: BashBlock) -> None:
         pytest.skip("Empty block")
     if not _SHELLCHECK_PATH:
         pytest.skip("shellcheck not installed")
-    result = subprocess.run(
-        [_SHELLCHECK_PATH, "--shell=bash", "-"],
-        input=block.source,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert result.returncode == 0, f"shellcheck errors in {block.file}:{block.line}:\n{result.stdout}\n{result.stderr}"
+    try:
+        subprocess.run(
+            [_SHELLCHECK_PATH, "--shell=bash", "-"],
+            input=block.source,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        pytest.fail(f"shellcheck errors in {block.file}:{block.line}:\n{error.stdout}\n{error.stderr}")
