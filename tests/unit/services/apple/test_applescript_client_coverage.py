@@ -347,16 +347,17 @@ class TestFetchTracksByIds:
         # Create mock output that matches expected format
         field_sep = "\x1e"
         line_sep = "\x1d"
-        track_data = (
-            f"123{field_sep}Track Name{field_sep}Artist{field_sep}Album Artist{field_sep}"
+        track_fields = (
+            f"Track Name{field_sep}Artist{field_sep}Album Artist{field_sep}"
             f"Album{field_sep}Rock{field_sep}2023-01-01{field_sep}subscription{field_sep}"
             f"2020{field_sep}2020{field_sep}{line_sep}"
         )
 
         with patch.object(client, "run_script", new_callable=AsyncMock) as mock_run:
-            mock_run.return_value = track_data
+            mock_run.side_effect = [f"{track_id}{field_sep}{track_fields}" for track_id in ("123", "456")]
             result = await client.fetch_tracks_by_ids(["123", "456"], batch_size=1, timeout=2.5)
-            assert len(result) == 2  # Called twice with batch_size=1
+            assert [track["id"] for track in result] == ["123", "456"]
+            assert [call.args[1] for call in mock_run.await_args_list] == [["123"], ["456"]]
             assert [call.kwargs["timeout"] for call in mock_run.await_args_list] == [2.5, 2.5]
 
     @pytest.mark.asyncio
