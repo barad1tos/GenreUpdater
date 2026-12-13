@@ -769,6 +769,8 @@ class ExternalApiOrchestrator:
         artist: str,
         album: str,
         current_library_year: str | None = None,
+        *,
+        update_pending: bool = True,
     ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
@@ -779,6 +781,7 @@ class ExternalApiOrchestrator:
             artist: Artist name
             album: Album name
             current_library_year: Year currently stored in the library for this album
+            update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
             Tuple of (year, is_definitive, confidence_score, year_scores)
@@ -809,7 +812,7 @@ class ExternalApiOrchestrator:
             all_releases = await self._fetch_all_api_results(artist_norm, album_norm, artist_context, log_artist, log_album)
 
             if not all_releases:
-                return await self._handle_no_results(artist, album, log_artist=log_artist, log_album=log_album)
+                return await self._handle_no_results(artist, album, log_artist=log_artist, log_album=log_album, update_pending=update_pending)
 
             return await self._process_api_results(
                 all_releases,
@@ -818,6 +821,7 @@ class ExternalApiOrchestrator:
                 log_artist=log_artist,
                 log_album=log_album,
                 current_library_year=current_library_year,
+                update_pending=update_pending,
             )
 
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, RuntimeError) as error:
@@ -968,7 +972,9 @@ class ExternalApiOrchestrator:
         """Fetch scored releases from all API providers with script-aware logic."""
         return await self.year_search_coordinator.fetch_all_api_results(artist_norm, album_norm, artist_context, log_artist, log_album)
 
-    async def _handle_no_results(self, artist: str, album: str, *, log_artist: str, log_album: str) -> tuple[str | None, bool, int, dict[str, int]]:
+    async def _handle_no_results(
+        self, artist: str, album: str, *, log_artist: str, log_album: str, update_pending: bool = True
+    ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Mark an album no provider has data for and report no answer; the library year is a hint, never the verdict.
 
         Args:
@@ -976,12 +982,14 @@ class ExternalApiOrchestrator:
             album: Album name
             log_artist: Artist name formatted for logging
             log_album: Album name formatted for logging
+            update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
             Tuple of (year, is_definitive, confidence_score, year_scores), all empty
         """
         self.console_logger.warning("No release data found from any API for '%s - %s'", log_artist, log_album)
-        await self._safe_mark_for_verification(artist, album)
+        if update_pending:
+            await self._safe_mark_for_verification(artist, album)
         return None, False, 0, {}
 
     async def _process_api_results(
@@ -993,6 +1001,7 @@ class ExternalApiOrchestrator:
         log_artist: str,
         log_album: str,
         current_library_year: str | None,
+        update_pending: bool = True,
     ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Process API results and determine the best release year.
 
@@ -1003,6 +1012,7 @@ class ExternalApiOrchestrator:
             log_artist: Artist name formatted for logging
             log_album: Album name formatted for logging
             current_library_year: Year currently stored in the library for this album
+            update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
             Tuple of (year, is_definitive, confidence_score, year_scores)
@@ -1018,7 +1028,8 @@ class ExternalApiOrchestrator:
                 log_album,
                 len(all_releases) if all_releases else 0,
             )
-            await self._safe_mark_for_verification(artist, album)
+            if update_pending:
+                await self._safe_mark_for_verification(artist, album)
             return None, False, 0, {}
 
         # Determine the best year and definitive status using YearScoreResolver
@@ -1029,6 +1040,11 @@ class ExternalApiOrchestrator:
         )
 
         self.console_logger.info("Selected year: %s. Definitive? %s (confidence: %d%%)", best_year, is_definitive, confidence_score)
+
+        # Convert year_scores from list of scores to max score per year
+        max_year_scores: dict[str, int] = {year: max(scores) for year, scores in year_scores.items()}
+        if not update_pending:
+            return best_year, is_definitive, confidence_score, max_year_scores
 
         # Rule 1: Trust matching years - if API year matches existing year, skip verification
         # Even with low confidence, a match confirms the existing year is correct
@@ -1072,8 +1088,6 @@ class ExternalApiOrchestrator:
         else:
             await self._safe_remove_from_pending(artist, album)
 
-        # Convert year_scores from list of scores to max score per year
-        max_year_scores: dict[str, int] = {year: max(scores) for year, scores in year_scores.items()}
         return best_year, is_definitive, confidence_score, max_year_scores
 
     def _score_release_wrapper(

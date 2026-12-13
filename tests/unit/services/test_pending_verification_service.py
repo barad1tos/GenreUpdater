@@ -191,6 +191,38 @@ async def test_is_verification_needed_false_within_prerelease_window(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reason", "recheck_days", "age_days", "due"),
+    [
+        (VerificationReason.NO_YEAR_FOUND, None, 2, True),
+        (VerificationReason.PRERELEASE, None, 2, False),
+        (VerificationReason.PRERELEASE, 1, 2, True),
+        (VerificationReason.PRERELEASE, 14, 8, False),
+    ],
+)
+async def test_due_keys_follow_the_same_recheck_rule(
+    service: PendingVerificationService,
+    reason: VerificationReason,
+    recheck_days: int | None,
+    age_days: int,
+    due: bool,
+) -> None:
+    """Both due checks apply the same default and per-album prerelease intervals."""
+    await service.initialize()
+    key = service.generate_album_key("Artist", "Album")
+    service.pending_albums[key] = PendingAlbumEntry(
+        timestamp=datetime.now(UTC) - timedelta(days=age_days),
+        artist="Artist",
+        album="Album",
+        reason=reason,
+        metadata=json.dumps({"recheck_days": recheck_days}) if recheck_days is not None else "",
+    )
+
+    assert await service.is_verification_needed("Artist", "Album") is due
+    assert (key in await service.get_verified_album_keys()) is due
+
+
+@pytest.mark.asyncio
 async def test_remove_from_pending_removes_entry(service: PendingVerificationService) -> None:
     await service.initialize()
     await service.mark_for_verification("Artist", "Album")
@@ -235,33 +267,48 @@ async def test_initialize_loads_existing_csv(service: PendingVerificationService
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("min_attempts", "expected_counts"), [(0, [4, 2, 1, 0]), (2, [4, 2])])
 async def test_generate_problematic_albums_report_writes_file(
     service: PendingVerificationService,
+    min_attempts: int,
+    expected_counts: list[int],
 ) -> None:
+    """Report stored attempts and only the attempt dates known from the queue."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=5, hours=1)
+    recent = now.strftime("%Y-%m-%d %H:%M:%S")
+    older = old.strftime("%Y-%m-%d %H:%M:%S")
+    pending_path = Path(service.pending_file_path)
+    pending_path.write_text(
+        "artist,album,timestamp,reason,metadata,verification_attempts\n"
+        f"Artist,Old,{older},no_year_found,,1\n"
+        f"Artist,No recorded attempts,{older},no_year_found,,\n"
+        f"Artist,Recent,{recent},no_year_found,,4\n"
+        f"Artist,Two attempts,{recent},no_year_found,,2\n",
+        encoding="utf-8",
+    )
     await service.initialize()
-    await service.mark_for_verification("Artist", "Album")
 
-    key = service.generate_album_key("Artist", "Album")
-    entry = service.pending_albums[key]
-    service.pending_albums[key] = PendingAlbumEntry(
-        timestamp=entry.timestamp - timedelta(days=5),
-        artist=entry.artist,
-        album=entry.album,
-        reason=entry.reason,
-        metadata=entry.metadata,
-    )
+    report_path = pending_path.with_name("problematic.csv")
+    count = await service.generate_problematic_albums_report(min_attempts=min_attempts, report_path=str(report_path))
+    with report_path.open(encoding="utf-8", newline="") as report:
+        rows = list(csv.DictReader(report))
 
-    report_path = Path(service.pending_file_path).parent / "problematic.csv"
-    count = await service.generate_problematic_albums_report(
-        min_attempts=2,
-        report_path=str(report_path),
-    )
-
-    assert count == 1
-    assert report_path.exists()
-    report_content = report_path.read_text(encoding="utf-8")
-    assert "Artist" in report_content
-    assert "Album" in report_content
+    assert count == len(expected_counts)
+    assert [int(row["Total Attempts"]) for row in rows] == expected_counts
+    assert rows[0] == {
+        "Artist": "Artist",
+        "Album": "Recent",
+        "First Attempt": "",
+        "Last Attempt": now.strftime("%Y-%m-%d"),
+        "Total Attempts": "4",
+        "Days Since First Attempt": "",
+        "Status": "Pending verification",
+    }
+    if min_attempts == 0:
+        assert rows[2]["First Attempt"] == rows[2]["Last Attempt"] == old.strftime("%Y-%m-%d")
+        assert rows[2]["Days Since First Attempt"] == "5"
+        assert rows[3]["First Attempt"] == rows[3]["Last Attempt"] == rows[3]["Days Since First Attempt"] == ""
 
 
 @pytest.mark.asyncio
@@ -395,6 +442,30 @@ async def test_get_attempt_count_returns_zero_for_unknown_album(
 
     count = await service.get_attempt_count("Unknown Artist", "Unknown Album")
     assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_record_recheck_survives_reloading_the_queue(service: PendingVerificationService) -> None:
+    """Keep the early recheck's attempt, date, reason, and metadata across a reload."""
+    previous_check = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+    metadata = json.dumps({"recheck_days": 7, "expected_year": 2027})
+    pending_file = Path(service.pending_file_path)
+    with pending_file.open("w", encoding="utf-8", newline="") as stream:
+        rows = csv.writer(stream)
+        rows.writerow(["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"])
+        rows.writerow(["Artist", "Album", previous_check.strftime("%Y-%m-%d %H:%M:%S"), "prerelease", metadata, "3"])
+
+    await service.initialize()
+    assert not await service.is_verification_needed("Artist", "Album")
+    await service.record_recheck("Artist", "Album")
+    await service.initialize()
+
+    entry = await service.get_entry("Artist", "Album")
+    assert entry is not None
+    assert entry.attempt_count == 4
+    assert entry.timestamp > previous_check
+    assert entry.reason == VerificationReason.PRERELEASE
+    assert json.loads(entry.metadata) == json.loads(metadata)
 
 
 @pytest.mark.asyncio

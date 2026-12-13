@@ -6,6 +6,7 @@ These mocks properly implement the protocol interfaces defined in src.core.model
 from __future__ import annotations
 
 import contextlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -407,6 +408,7 @@ class MockExternalApiService:
         self.get_album_year_response: tuple[str | None, bool, int, dict[str, int]] = ("2020", True, 85, {"2020": 85})
         self.artist_activity_response: tuple[int | None, int | None] = (1990, None)
         self.get_album_year_calls: list[tuple[str, str, str | None]] = []
+        self.pending_update_flags: list[bool] = []
         self.artist_activity_requests: list[str] = []
         self.initialize_calls: list[bool] = []
         self.close_count = 0
@@ -424,6 +426,8 @@ class MockExternalApiService:
         artist: str,
         album: str,
         current_library_year: str | None = None,
+        *,
+        update_pending: bool = True,
     ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Get album year from external sources.
 
@@ -431,11 +435,13 @@ class MockExternalApiService:
             artist: Artist name
             album: Album name
             current_library_year: Current year in library
+            update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
             Tuple of (year, is_definitive, confidence_score, year_scores)
         """
         self.get_album_year_calls.append((artist, album, current_library_year))
+        self.pending_update_flags.append(update_pending)
         return self.get_album_year_response
 
     async def get_artist_activity_period(
@@ -548,6 +554,15 @@ class MockPendingVerificationService:
         """
         # In tests, assume all pending albums are due for verification
         return any(entry.artist == artist and entry.album == album for entry in self.pending_albums)
+
+    async def record_recheck(self, artist: str, album: str) -> None:
+        """Record a completed recheck for a matching pending album."""
+        self.pending_albums = [
+            replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
+            if entry.artist == artist and entry.album == album
+            else entry
+            for entry in self.pending_albums
+        ]
 
     async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.

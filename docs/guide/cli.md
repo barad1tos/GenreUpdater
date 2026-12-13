@@ -155,10 +155,11 @@ Aliases: `verify-db`
 
 ### verify_pending
 
-Re-verify albums that previously failed year fetching.
+Recheck pending albums whose scheduled recheck date has arrived. Use `--force` to recheck pending albums immediately. A completed recheck counts as an attempt if the album stays pending. Use `--dry-run` to preview the run without changing the pending queue.
 
 ```bash
 uv run python main.py verify_pending
+uv run python main.py --force verify_pending
 ```
 
 Aliases: `pending`

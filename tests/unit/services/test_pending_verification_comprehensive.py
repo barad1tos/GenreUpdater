@@ -275,6 +275,7 @@ async def test_generate_problematic_albums_report(
         album="Album",
         reason=VerificationReason.NO_YEAR_FOUND,
         metadata="",
+        attempt_count=2,
     )
 
     report_path = Path(service.pending_file_path).with_name("report.csv")

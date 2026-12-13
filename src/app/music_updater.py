@@ -366,7 +366,8 @@ class MusicUpdater:
         if not written and (not editable or any(year_text(track.year) != year for track in editable)):
             return None
 
-        await self.deps.pending_verification_service.remove_from_pending(artist, album)
+        if not self.deps.dry_run:
+            await self.deps.pending_verification_service.remove_from_pending(artist, album)
         self.console_logger.debug(
             "  %s %s - %s",
             LogFormat.success(year),
@@ -379,11 +380,12 @@ class MusicUpdater:
         """Re-verify albums that are pending year verification.
 
         Args:
-            _force: Force verification even if recently done (currently unused)
+            _force: Recheck pending albums before their scheduled date
 
         """
         start_time = time.time()
-        pending_albums = await self.deps.pending_verification_service.get_all_pending_albums()
+        pending_verification = self.deps.pending_verification_service
+        pending_albums = await pending_verification.get_all_pending_albums()
 
         if not pending_albums:
             self.console_logger.info(
@@ -393,9 +395,9 @@ class MusicUpdater:
             )
             return
 
-        # Filter albums that need verification (interval elapsed)
+        # A forced run also includes albums whose recheck date is in the future.
         albums_to_verify: list[PendingAlbumEntry] = [
-            entry for entry in pending_albums if await self.deps.pending_verification_service.is_verification_needed(entry.artist, entry.album)
+            entry for entry in pending_albums if _force or await pending_verification.is_verification_needed(entry.artist, entry.album)
         ]
         skipped_count = len(pending_albums) - len(albums_to_verify)
 
@@ -408,10 +410,12 @@ class MusicUpdater:
             )
             return
 
+        selection_label = "forced" if _force else "due"
         self.console_logger.info(
-            "%s %s | due: %s (skipped: %s)",
+            "%s %s | %s: %s (skipped: %s)",
             LogFormat.label("PENDING"),
             LogFormat.success("START"),
+            selection_label,
             LogFormat.number(len(albums_to_verify)),
             LogFormat.dim(str(skipped_count)),
         )
@@ -423,7 +427,7 @@ class MusicUpdater:
         try:
             for entry in albums_to_verify:
                 try:
-                    year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album)
+                    year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
                 except YearLookupFailedError:
                     # The lookup failed: a failed check, logged by the orchestrator; the entry waits for its next turn
                     failed_count += 1
@@ -432,13 +436,11 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                if not year_str:
-                    failed_count += 1
-                    continue
-
-                album_written = await self._verify_single_pending_album(entry.artist, entry.album, year_str)
+                album_written = await self._verify_single_pending_album(entry.artist, entry.album, year_str) if year_str else None
                 if album_written is None:
                     failed_count += 1
+                    if not self.deps.dry_run:
+                        await pending_verification.record_recheck(entry.artist, entry.album)
                 else:
                     verified_count += 1
                     written.extend(album_written)
@@ -448,9 +450,9 @@ class MusicUpdater:
             if written and not self.deps.dry_run:
                 await self.snapshot_manager.persist_updates(written)
 
-        # A run that could not check every due album must not postpone the next one
-        if unavailable_count == 0:
-            await self.deps.pending_verification_service.update_verification_timestamp()
+        # A run that could not check every selected album must not postpone the next one
+        if unavailable_count == 0 and not self.deps.dry_run:
+            await pending_verification.update_verification_timestamp()
 
         duration = time.time() - start_time
         if verified_count > 0:
@@ -465,10 +467,11 @@ class MusicUpdater:
             )
         elif unavailable_count == len(albums_to_verify):
             self.console_logger.info(
-                "%s %s | providers unavailable, nothing verified (%s due) %s",
+                "%s %s | providers unavailable, nothing verified (%s %s) %s",
                 LogFormat.label("PENDING"),
                 LogFormat.warning("DONE"),
                 LogFormat.number(unavailable_count),
+                selection_label,
                 LogFormat.duration(duration),
             )
         else:
