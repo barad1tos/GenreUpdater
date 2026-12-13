@@ -2,7 +2,7 @@
     Optimized script for getting track parameters from the Music library.
 
     PERFORMANCE: Uses reference-based bulk property access instead of per-track iteration.
-    Batch offsets refer to the live track list. Each property is read in bulk before slicing its column.
+    Paged reads select live persistent IDs and fetch complete records for the requested page.
 
     KEY FEATURES:
     - Uses explicit separators (ASCII 30 for fields, ASCII 29 for lines)
@@ -45,8 +45,10 @@ on run argv
 
 	set fieldSeparator to ASCII character 30
 	set lineSeparator to ASCII character 29
+	if selectedArtist is "" and batchLimit > 0 then
+		return my fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
+	end if
 	set finalResult to {}
-	set isBatch to (selectedArtist is "" and batchLimit > 0)
 
 	tell application "Music"
 		-- Get a REFERENCE to tracks (not materialized list) for bulk property access
@@ -56,9 +58,6 @@ on run argv
 			else
 				set trackRef to a reference to (every track of library playlist 1 whose (artist is selectedArtist) or (album artist is selectedArtist))
 			end if
-		else if isBatch then
-			-- Music.app numeric track ranges can include deleted entries and fail with -1728.
-			set trackRef to a reference to (every track of library playlist 1)
 		else
 			if minDateAdded is not missing value then
 				set trackRef to a reference to (every track of library playlist 1 whose date added > minDateAdded)
@@ -67,29 +66,14 @@ on run argv
 			end if
 		end if
 
-		if isBatch then
-			try
-				set idList to persistent ID of trackRef
-			on error errMsg number errNum
-				if errNum is -1728 and (count of (every track of library playlist 1)) is 0 then
-					return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=0"
-				end if
-				error errMsg number errNum
-			end try
-			set liveCount to count of idList
-			if batchOffset < 1 or batchOffset > liveCount then
-				return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & liveCount
-			end if
-			set pageEnd to batchOffset + batchLimit - 1
-			if pageEnd > liveCount then set pageEnd to liveCount
-			set trackCount to pageEnd - batchOffset + 1
-		else
-			set trackCount to count of trackRef
-			if trackCount = 0 then return "NO_TRACKS_FOUND"
-			set idList to persistent ID of trackRef
+		-- Get track count
+		set trackCount to count of trackRef
+		if trackCount = 0 then
+			return "NO_TRACKS_FOUND"
 		end if
 
-		-- Fetch each column in one Apple Event rather than querying individual tracks.
+		-- Fetch each property column in one Apple Event.
+		set idList to persistent ID of trackRef
 		set nameList to name of trackRef
 		set artistList to artist of trackRef
 		set albumArtistList to album artist of trackRef
@@ -104,29 +88,6 @@ on run argv
 		on error
 			set releaseDateList to {}
 		end try
-
-		if isBatch then
-			-- Validate the original columns before slicing, including growth outside this page.
-			set columnLengths to {count of nameList, count of artistList, count of albumArtistList, count of albumList, count of genreList, count of dateAddedList, count of modificationDateList, count of statusList, count of yearList}
-			repeat with columnLength in columnLengths
-				if (contents of columnLength) is not liveCount then return "ERROR:INCONSISTENT_TRACK_COLUMNS"
-			end repeat
-			set releaseCount to count of releaseDateList
-			if releaseCount is not 0 and releaseCount is not liveCount then return "ERROR:INCONSISTENT_TRACK_COLUMNS"
-			if (persistent ID of trackRef) is not idList then return "ERROR:LIBRARY_CHANGED_DURING_READ"
-
-			set idList to items batchOffset thru pageEnd of idList
-			set nameList to items batchOffset thru pageEnd of nameList
-			set artistList to items batchOffset thru pageEnd of artistList
-			set albumArtistList to items batchOffset thru pageEnd of albumArtistList
-			set albumList to items batchOffset thru pageEnd of albumList
-			set genreList to items batchOffset thru pageEnd of genreList
-			set dateAddedList to items batchOffset thru pageEnd of dateAddedList
-			set modificationDateList to items batchOffset thru pageEnd of modificationDateList
-			set statusList to items batchOffset thru pageEnd of statusList
-			set yearList to items batchOffset thru pageEnd of yearList
-			if releaseCount is not 0 then set releaseDateList to items batchOffset thru pageEnd of releaseDateList
-		end if
 
 		-- Loop through each track index and filter by status
 		repeat with idx from 1 to trackCount
@@ -167,14 +128,11 @@ on run argv
 
 					set end of finalResult to trackLine
 				end if
-			on error errMsg number errNum
-				if isBatch then error errMsg number errNum
-				-- Keep partial results for non-paged reads.
+			on error
+				-- Skip problematic tracks while continuing processing
 			end try
 		end repeat
 	end tell
-
-	if isBatch and finalResult is {} then return "EMPTY_TRACK_PAGE"
 
 	-- Join all the track lines into a single string for output
 	set oldDelimiters to AppleScript's text item delimiters
@@ -184,6 +142,93 @@ on run argv
 
 	return resultString
 end run
+
+
+on fetchLivePage(batchOffset, batchLimit, fieldSeparator, lineSeparator)
+	-- Numeric ranges can include deleted tracks and fail with -1728.
+	tell application "Music"
+		try
+			set liveIDs to persistent ID of every track of library playlist 1
+		on error errMsg number errNum
+			if errNum is not -1728 then error errMsg number errNum
+			if (count of (every track of library playlist 1)) is not 0 then error errMsg number errNum
+			set liveIDs to {}
+		end try
+	end tell
+
+	set liveCount to count of liveIDs
+	if batchOffset < 1 or batchOffset > liveCount then
+		return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & liveCount
+	end if
+	set pageEnd to batchOffset + batchLimit - 1
+	if pageEnd > liveCount then set pageEnd to liveCount
+
+	set pageRows to {}
+	set queryLimit to 500
+	-- Bound the size of the predicate sent to Music.app, even for large page requests.
+	repeat with startPosition from batchOffset to pageEnd by queryLimit
+		set endPosition to startPosition + queryLimit - 1
+		if endPosition > pageEnd then set endPosition to pageEnd
+		set expectedIDs to items startPosition thru endPosition of liveIDs
+		set pageRecords to my readPageRecords(expectedIDs)
+		set returnedIDs to {}
+		repeat with trackReference in pageRecords
+			set trackRecord to contents of trackReference
+			tell application "Music" to set end of returnedIDs to persistent ID of trackRecord
+			set rowText to my serializePageRecord(trackRecord, fieldSeparator)
+			if rowText is not "" then set end of pageRows to rowText
+		end repeat
+		if returnedIDs is not expectedIDs then return "ERROR:LIBRARY_CHANGED_DURING_READ"
+	end repeat
+	if pageRows is {} then return "EMPTY_TRACK_PAGE"
+	return my joinValues(pageRows, lineSeparator)
+end fetchLivePage
+
+
+on readPageRecords(pageIDs)
+	-- Music.app accepts equality clauses joined by OR. Bind the IDs as data.
+	set bindings to {}
+	set conditions to {}
+	repeat with position from 1 to count of pageIDs
+		set variableName to "pageID" & position
+		set end of bindings to "set " & variableName & " to item " & position & " of requestedIDs"
+		set end of conditions to "(persistent ID is " & variableName & ")"
+	end repeat
+	set sourceCode to "on run {requestedIDs}" & linefeed & my joinValues(bindings, linefeed) & linefeed & ¬
+		"tell application " & quote & "Music" & quote & " to return properties of (every track of library playlist 1 whose " & ¬
+		my joinValues(conditions, " or ") & ")" & linefeed & "end run"
+	return run script sourceCode with parameters {pageIDs}
+end readPageRecords
+
+
+on serializePageRecord(trackRecord, fieldSeparator)
+	tell application "Music"
+		set statusText to my normalize_cloud_status(cloud status of trackRecord)
+		if not my is_valid_cloud_status(statusText) then return ""
+		set releaseDate to missing value
+		try
+			set releaseDate to release date of trackRecord
+		on error errMsg number errNum
+			-- Some record classes omit this optional property.
+			if errNum is not -1728 then error errMsg number errNum
+		end try
+		set trackFields to {my text_or_empty(persistent ID of trackRecord), my text_or_empty(name of trackRecord), ¬
+			my text_or_empty(artist of trackRecord), my text_or_empty(album artist of trackRecord), ¬
+			my text_or_empty(album of trackRecord), my text_or_empty(genre of trackRecord), ¬
+			my formatDate(date added of trackRecord), my formatDate(modification date of trackRecord), ¬
+			statusText, my normalize_year(year of trackRecord), my extractYearFromDate(releaseDate), ""}
+	end tell
+	return my joinValues(trackFields, fieldSeparator)
+end serializePageRecord
+
+
+on joinValues(valuesList, separator)
+	set oldDelimiters to AppleScript's text item delimiters
+	set AppleScript's text item delimiters to separator
+	set joinedText to valuesList as text
+	set AppleScript's text item delimiters to oldDelimiters
+	return joinedText
+end joinValues
 
 
 on normalize_cloud_status(statusValue)

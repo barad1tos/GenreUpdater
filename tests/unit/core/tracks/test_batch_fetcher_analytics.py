@@ -161,6 +161,29 @@ class TestMissedTracks:
         assert tracks == [batched]
         missed_fetcher.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_reconciles_pages_after_live_library_changes(
+        self,
+        mock_ap_client: MagicMock,
+        mock_cache_service: MagicMock,
+        loggers: tuple[logging.Logger, logging.Logger],
+        config: AppConfig,
+    ) -> None:
+        """Keep the latest live rows in index order and fetch a track skipped between pages."""
+        missed = TrackDict(id="3", name="Missed", artist="Artist", album="Album")
+        missed_fetcher = AsyncMock(return_value=[missed])
+        fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config, missed_track_fetcher=missed_fetcher)
+        mock_ap_client.fetch_all_track_ids = AsyncMock(return_value=["2", "1", missed.id])
+        first_page = "1\x1eOriginal\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1d2\x1eOther\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01"
+        second_page = "1\x1eUpdated\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01\x1d4\x1eGone\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01"
+        mock_ap_client.run_script = AsyncMock(side_effect=[first_page, second_page, "ERROR:OFFSET_OUT_OF_BOUNDS:offset=5:total=3"])
+
+        tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        assert [(track.id, track.name) for track in tracks] == [("2", "Other"), ("1", "Updated"), ("3", "Missed")]
+        missed_fetcher.assert_awaited_once_with([missed.id])
+        mock_cache_service.set_async.assert_awaited_once_with("tracks_all", tracks)
+
 
 class TestRejectedTracks:
     """A track the scripts return but validation rejects is read; re-reading it by id cannot change that."""

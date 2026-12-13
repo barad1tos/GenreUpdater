@@ -117,15 +117,20 @@ class BatchTrackFetcher:
         # Snapshot not available - proceed with batch processing
         self.rejected_ids = set()
         all_tracks = await self._fetch_tracks_in_batches(batch_size)
-        missed_tracks, whole_library = await self._fetch_missed_tracks(all_tracks)
+        library_ids = await self.ap_client.fetch_all_track_ids()
+        missed_tracks, whole_library = await self._fetch_missed_tracks(all_tracks, library_ids)
         all_tracks += missed_tracks
+        if library_ids:
+            # Pages span separate reads. Keep one current row per ID in live order.
+            tracks_by_id = {str(track.id): track for track in all_tracks}
+            all_tracks = [tracks_by_id[track_id] for track_id in library_ids if track_id in tracks_by_id]
 
         # Cache and persist results
         await self._cache_and_persist_results(all_tracks, full_scan=whole_library)
 
         return all_tracks
 
-    async def _fetch_missed_tracks(self, batched_tracks: list[TrackDict]) -> tuple[list[TrackDict], bool]:
+    async def _fetch_missed_tracks(self, batched_tracks: list[TrackDict], library_ids: list[str]) -> tuple[list[TrackDict], bool]:
         """Fetch the tracks Music.app lists that no batch returned.
 
         The library can change between pages, and a failed page can leave tracks unread.
@@ -133,11 +138,11 @@ class BatchTrackFetcher:
 
         Args:
             batched_tracks: Tracks the batches returned
+            library_ids: Current library IDs in native order
 
         Returns:
             The missed tracks, and whether every track Music.app lists was read
         """
-        library_ids = await self.ap_client.fetch_all_track_ids()
         if not library_ids:
             self.error_logger.warning(
                 "Music.app listed no track ids, so the library read cannot be checked; its snapshot does not count as a full scan"

@@ -215,7 +215,7 @@ async def test_music_app_pages_match_live_track_order(error_logger: logging.Logg
     states = await client.fetch_all_track_states(timeout=30)
     assert states
 
-    for offset, count in ((1, 500), (max(1, len(live_ids) - 8), 30)):
+    for offset, count in ((1, 507), (max(1, len(live_ids) - 8), 30)):
         output = await client.run_script(FETCH_TRACKS, ["", str(offset), str(count)], timeout=30)
         assert output
         expected = [track_id for track_id in live_ids[offset - 1 : offset - 1 + count] if track_id in states]
@@ -279,7 +279,18 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
         page_output = await applescript_client.run_script(FETCH_TRACKS, ["", str(page_offset), "1"], timeout=30)
         assert page_output
         paged_tracks = parse_tracks(page_output, error_logger)
-        assert [track.id for track in paged_tracks if is_prerelease_status(track.track_status)] == [track_id]
+        assert [track.id for track in paged_tracks] == [track_id]
+        paged_track = paged_tracks[0]
+        by_id_track = tracks[0]
+        assert is_prerelease_status(paged_track.track_status)
+        assert (paged_track.name, paged_track.artist, paged_track.album_artist, paged_track.album, paged_track.genre, paged_track.release_year) == (
+            by_id_track.name,
+            by_id_track.artist,
+            by_id_track.album_artist,
+            by_id_track.album,
+            by_id_track.genre,
+            by_id_track.release_year,
+        )
 
         artist = tracks[0].artist or tracks[0].album_artist
         assert artist
