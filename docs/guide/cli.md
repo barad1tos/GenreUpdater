@@ -155,7 +155,7 @@ Aliases: `verify-db`
 
 ### verify_pending
 
-Recheck pending albums whose scheduled recheck date has arrived. Use `--force` to recheck pending albums immediately.
+Recheck pending albums whose scheduled recheck date has arrived. Use `--force` to recheck pending albums immediately. A completed recheck counts as an attempt if the album stays pending. Use `--dry-run` to preview the run without changing the pending queue.
 
 ```bash
 uv run python main.py verify_pending

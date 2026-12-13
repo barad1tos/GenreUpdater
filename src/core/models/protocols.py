@@ -294,6 +294,8 @@ class ExternalApiServiceProtocol(Protocol):
         artist: str,
         album: str,
         current_library_year: str | None = None,
+        *,
+        update_pending: bool = True,
     ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
@@ -305,6 +307,7 @@ class ExternalApiServiceProtocol(Protocol):
             artist: Artist name
             album: Album name
             current_library_year: Current year in library (optional)
+            update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
             Tuple of (year_string, is_definitive, confidence_score, year_scores) where:
@@ -476,6 +479,16 @@ class PendingVerificationServiceProtocol(Protocol):
         album: str,
     ) -> None:
         """Remove an album from pending verification.
+
+        Args:
+            artist: Artist name
+            album: Album name
+
+        """
+        ...
+
+    async def record_recheck(self, artist: str, album: str) -> None:
+        """Record a completed recheck for an album that is still pending.
 
         Args:
             artist: Artist name

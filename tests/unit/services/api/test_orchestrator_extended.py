@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from core.models.protocols import YearLookupUnavailableError
+from services.api.api_base import ScoredRelease
 from services.api.orchestrator import ExternalApiOrchestrator
 from tests.factories import create_test_app_config
 
@@ -507,6 +508,38 @@ class TestNoAnswerStaysNoAnswer:
         )
 
         assert result == (None, False, 0, {})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("found_year", [False, True])
+    async def test_pending_caller_owns_queue_updates(
+        self, orchestrator: ExternalApiOrchestrator, mock_services: tuple[MagicMock, MagicMock, MagicMock], found_year: bool
+    ) -> None:
+        """Return the provider result without marking or clearing the caller's pending entry."""
+        _, _, pending = mock_services
+        release = ScoredRelease(
+            title="Album",
+            year="2004",
+            artist="Artist",
+            album_type="album",
+            country=None,
+            status="official",
+            format="CD",
+            label=None,
+            source="musicbrainz",
+            score=95,
+        )
+        releases = [release] if found_year else []
+        context = ("artist", "album", "Artist", "Album", MagicMock())
+        with (
+            patch.object(orchestrator, "_initialize_year_search", new=AsyncMock(return_value=context)),
+            patch.object(orchestrator, "_fetch_all_api_results", new=AsyncMock(return_value=releases)),
+        ):
+            year, is_definitive, _, _ = await orchestrator.get_album_year("Artist", "Album", update_pending=False)
+
+        assert year == ("2004" if found_year else None)
+        assert is_definitive is found_year
+        pending.mark_for_verification.assert_not_awaited()
+        pending.remove_from_pending.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_search_error_leaves_the_lookup_unavailable(self, orchestrator: ExternalApiOrchestrator) -> None:

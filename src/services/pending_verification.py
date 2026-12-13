@@ -38,6 +38,7 @@ import csv
 import json
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -497,6 +498,23 @@ class PendingVerificationService:
             )
 
         # Save asynchronously after modifying the cache
+        await self._save_pending_albums()
+
+    async def record_recheck(self, artist: str, album: str) -> None:
+        """Record a completed recheck for an album that is still pending.
+
+        Args:
+            artist: Artist name
+            album: Album name
+
+        """
+        key = self._generate_album_key(artist, album)
+        async with self._lock:
+            entry = self.pending_albums.get(key)
+            if entry is None:
+                return
+            self.pending_albums[key] = replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
+
         await self._save_pending_albums()
 
     async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
