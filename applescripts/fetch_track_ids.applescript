@@ -24,6 +24,11 @@ on run argv
 			if (count of o's statuses) is not trackCount or (count of o's years) is not trackCount then
 				return "ERROR:Music.app track index columns have different lengths"
 			end if
+			-- Verify the ID order still matches after reading the other columns.
+			set observedIDs to persistent ID of every track of library playlist 1
+			if o's ids is not observedIDs then
+				return "ERROR:Music.app track IDs changed while reading the index"
+			end if
 			set fieldSeparator to ASCII character 30
 			set lineSeparator to ASCII character 29
 

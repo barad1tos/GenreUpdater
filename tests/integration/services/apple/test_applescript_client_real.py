@@ -219,6 +219,13 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
         assert len(tracks) == 1
         assert tracks[0].id == track_id
 
+        artist = tracks[0].artist or tracks[0].album_artist
+        assert artist
+        artist_output = await applescript_client.run_script(FETCH_TRACKS, [artist], timeout=20)
+        assert artist_output
+        artist_tracks = parse_tracks(artist_output, error_logger)
+        assert track_id in {track.id for track in artist_tracks if is_prerelease_status(track.track_status)}
+
         pending = MockPendingVerificationService()
         handler = PrereleaseHandler(
             console_logger=console_logger,

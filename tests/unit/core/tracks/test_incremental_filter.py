@@ -196,6 +196,17 @@ class TestIncrementalFilterService:
         assert mock_loader.load_called
         assert mock_get_full_log_path.get_called
 
+    def test_legacy_track_becoming_prerelease_is_selected(self) -> None:
+        """A status-only refresh opens the incremental gate even for old rows without a saved status."""
+        legacy = _create_track(track_id="1", genre="Jazz", date_added="2023-12-31 12:00:00").copy(track_status=None)
+        prerelease = legacy.copy(track_status="prerelease")
+        service = TestIncrementalFilterService.create_service(track_list_loader=_MockLoadTrackList([legacy]))
+
+        with patch("core.tracks.incremental_filter.get_full_log_path", _MockGetFullLogPath()):
+            tracks = service.filter_tracks_for_incremental_update(tracks=[prerelease], last_run_time=datetime(2024, 1, 1, tzinfo=UTC))
+
+        assert tracks == [prerelease]
+
     def test_track_synced_in_with_an_older_date_added_is_new(self) -> None:
         """A track that arrives through library sync keeps the date it was added elsewhere, so its new id marks it."""
         known = _create_track(track_id="1", genre="Metal", date_added="2023-12-31 12:00:00")
@@ -280,7 +291,7 @@ class TestIncrementalFilterService:
             # Use raw dict to bypass Pydantic type validation
             raw_track: Any = {"id": "1", "name": "Test", "artist": "Artist", "album": "Album", "date_added": value}
             result = parse_track_date_added(raw_track)
-            assert result is None, f"Expected None for date_added={value!r}"
+            assert result is None, f"Expected None for date_added type {type(value).__name__}"
 
     def test_is_missing_or_unknown_genre(self) -> None:
         """Test genre validation logic."""
@@ -319,7 +330,7 @@ class TestIncrementalFilterService:
             # Use raw dict to bypass Pydantic type validation
             raw_track: Any = {"id": "1", "name": "Test", "artist": "Artist", "album": "Album", "genre": value}
             result = is_missing_or_unknown_genre(raw_track)
-            assert result is True, f"Expected True for genre={value!r}"
+            assert result is True, f"Expected True for genre type {type(value).__name__}"
 
     def test_status_change_detection_handles_loader_error(self) -> None:
         """Should return empty list when track loader raises OSError."""

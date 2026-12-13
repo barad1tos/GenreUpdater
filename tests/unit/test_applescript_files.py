@@ -22,6 +22,7 @@ from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
 
 SCRIPTS = Path(__file__).resolve().parents[2] / "applescripts"
 OSACOMPILE = shutil.which("osacompile")
+OSASCRIPT = shutil.which("osascript")
 
 
 @pytest.mark.parametrize("name", [ASK_YEAR_DRIFT, NOTIFY_YEAR_CHANGES])
@@ -74,3 +75,79 @@ def test_scripts_compile(name: str, tmp_path: Path) -> None:
     subprocess.run([OSACOMPILE, "-o", str(compiled), str(SCRIPTS / name)], check=True)
 
     assert compiled.is_file()
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+def test_index_rejects_reordered_ids() -> None:
+    """A library reorder can leave the same number of tracks with different row identities."""
+    source = (SCRIPTS / FETCH_TRACK_IDS).read_text(encoding="utf-8")
+    source = source.replace("persistent ID of every track of library playlist 1", "my readIDs()")
+    source = source.replace("cloud status of every track of library playlist 1", '{"subscription", "prerelease"}')
+    source = source.replace("year of every track of library playlist 1", "{2024, 2025}")
+    source += """
+property reads : 0
+
+on readIDs()
+    set reads to reads + 1
+    if reads = 1 then return {"FIRST", "SECOND"}
+    return {"SECOND", "FIRST"}
+end readIDs
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    assert result.stdout.startswith("ERROR:Music.app track IDs changed")
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(("name", "reference"), [(UPDATE_PROPERTY, "trackRef"), (BATCH_UPDATE_TRACKS, "the_track")])
+def test_reports_track_becoming_prerelease_on_write_failure(name: str, reference: str) -> None:
+    """Exercise the real error handling with all Music.app writes replaced by a synthetic failure."""
+    source = (SCRIPTS / name).read_text(encoding="utf-8")
+    source = re.sub(r"\(first track of library playlist 1 whose persistent ID is \w+\)", '"fixture track"', source)
+    source = source.replace(f"cloud status of {reference}", "my readStatus()")
+    source = source.replace("set currentValue to genre of trackRef", 'set currentValue to "Old Genre"')
+    pattern = rf"(?m)^( +)set (?:name|album|artist|album artist|genre|year) of {reference} to propValue(?:Int)?$"
+    source, replaced = re.subn(pattern, r'\1error "fixture write failed" number -10006', source)
+    assert replaced == 6
+    assert "(first track of library playlist 1" not in source
+    source += """
+property reads : 0
+
+on readStatus()
+    set reads to reads + 1
+    using terms from application "Music"
+        if reads = 1 then return subscription
+        return prerelease
+    end using terms from
+end readStatus
+"""
+    arguments = ["0123456789ABCDEF", "genre", "New Genre"]
+    if name == BATCH_UPDATE_TRACKS:
+        arguments = [FIELD_SEPARATOR.join(arguments)]
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-", *arguments], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    diagnostic = result.stdout if name == UPDATE_PROPERTY else result.stderr
+    assert "became prerelease (read-only)" in diagnostic
+    assert "fixture write failed" in diagnostic
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+def test_track_reader_accepts_prerelease_enum() -> None:
+    """Exercise the full reader's filter even when the live library has no prereleases."""
+    source = (SCRIPTS / FETCH_TRACKS).read_text(encoding="utf-8")
+    handlers = []
+    for name in ("normalize_cloud_status", "is_valid_cloud_status"):
+        start = source.index(f"on {name}(")
+        end = source.index(f"end {name}", start) + len(f"end {name}")
+        handlers.append(source[start:end])
+
+    query = """
+set statusText to normalize_cloud_status("«constant ****kPrR»")
+return statusText & ":" & (is_valid_cloud_status(statusText) as text)
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-"], input=query + "\n\n".join(handlers), check=True, capture_output=True, text=True, timeout=10)
+
+    assert result.stdout.strip() == "prerelease:true"
