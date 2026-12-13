@@ -205,7 +205,10 @@ jobs:
         run: uv run mkdocs build --strict
 
       - name: Validate code examples
-        run: uv run pytest tests/test_docs.py -v -p no:xdist --override-ini="addopts="
+        run: |
+          uv run pytest tests/test_docs.py -v -p no:xdist --override-ini="addopts=" \
+            -W error::RuntimeWarning \
+            -W error::pytest.PytestUnraisableExceptionWarning
 
   gate:
     # Only the pull_request run is "Gate": a dev push run of the same head SHA skips dependency
