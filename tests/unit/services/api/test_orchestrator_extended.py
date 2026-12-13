@@ -510,15 +510,20 @@ class TestNoAnswerStaysNoAnswer:
         assert result == (None, False, 0, {})
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("found_year", [False, True])
+    @pytest.mark.parametrize(("year_offset", "valid_year"), [(None, False), (-1, True), (1, False)])
     async def test_pending_caller_owns_queue_updates(
-        self, orchestrator: ExternalApiOrchestrator, mock_services: tuple[MagicMock, MagicMock, MagicMock], found_year: bool
+        self,
+        orchestrator: ExternalApiOrchestrator,
+        mock_services: tuple[MagicMock, MagicMock, MagicMock],
+        year_offset: int | None,
+        valid_year: bool,
     ) -> None:
         """Return the provider result without marking or clearing the caller's pending entry."""
         _, _, pending = mock_services
+        release_year = str(orchestrator.current_year + year_offset) if year_offset is not None else None
         release = ScoredRelease(
             title="Album",
-            year="2004",
+            year=release_year,
             artist="Artist",
             album_type="album",
             country=None,
@@ -528,7 +533,7 @@ class TestNoAnswerStaysNoAnswer:
             source="musicbrainz",
             score=95,
         )
-        releases = [release] if found_year else []
+        releases = [release] if release_year is not None else []
         context = ("artist", "album", "Artist", "Album", MagicMock())
         with (
             patch.object(orchestrator, "_initialize_year_search", new=AsyncMock(return_value=context)),
@@ -536,8 +541,8 @@ class TestNoAnswerStaysNoAnswer:
         ):
             year, is_definitive, _, _ = await orchestrator.get_album_year("Artist", "Album", update_pending=False)
 
-        assert year == ("2004" if found_year else None)
-        assert is_definitive is found_year
+        assert year == (release_year if valid_year else None)
+        assert is_definitive is valid_year
         pending.mark_for_verification.assert_not_awaited()
         pending.remove_from_pending.assert_not_awaited()
 
