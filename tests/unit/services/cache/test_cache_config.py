@@ -24,7 +24,7 @@ class TestSmartCacheConfig:
         policy = self.config.get_policy(CacheContentType.TRACK_METADATA)
 
         assert policy.ttl_seconds == self.config.INFINITE_TTL
-        assert policy.invalidation_strategy == InvalidationStrategy.EVENT_DRIVEN
+        assert policy.invalidation_strategy == InvalidationStrategy.HYBRID
         assert policy.max_size_mb == 100
 
     def test_successful_api_metadata_policy(self) -> None:
@@ -55,8 +55,7 @@ class TestSmartCacheConfig:
 
     def test_should_use_fingerprint_validation(self) -> None:
         """Test fingerprint validation detection."""
-        # Track metadata uses event-driven (no fingerprint by default)
-        assert not self.config.should_use_fingerprint_validation(CacheContentType.TRACK_METADATA)
+        assert self.config.should_use_fingerprint_validation(CacheContentType.TRACK_METADATA)
 
         # Album year uses hybrid (includes fingerprint)
         assert self.config.should_use_fingerprint_validation(CacheContentType.ALBUM_YEAR)

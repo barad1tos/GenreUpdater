@@ -9,16 +9,24 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
+from core.apple_script_names import FETCH_TRACK_LOCATIONS, FETCH_TRACKS
+from core.models.metadata_utils import parse_tracks
 from core.models.track_models import TrackDict
 from core.models.validators import SecurityValidationError, SecurityValidator
 from core.tracks.track_delta import TrackState
 from core.tracks.track_processor import TrackProcessor
+from metrics.analytics import Analytics, LoggerContainer
+from services.cache.cache_config import CacheEventType
+from services.cache.fingerprint import FingerprintGenerator
+from services.cache.orchestrator import CacheOrchestrator
 from tests.factories import create_test_app_config
 from tests.mocks.csv_mock import MockAnalytics
 
 if TYPE_CHECKING:
+    from core.models.cache_types import LibraryCacheMetadata
     from core.models.protocols import AppleScriptClientProtocol, CacheServiceProtocol, LibrarySnapshotServiceProtocol
     from core.models.track_models import AppConfig
+    from services.cache.cache_config import CacheEvent
 
 
 @pytest.fixture
@@ -44,6 +52,7 @@ def mock_cache_service() -> AsyncMock:
 def mock_snapshot_service() -> AsyncMock:
     """Create a mock snapshot service."""
     service = AsyncMock()
+    service.is_enabled = MagicMock(return_value=True)
     service.load_snapshot = AsyncMock(return_value=None)
     service.is_snapshot_valid = AsyncMock(return_value=True)
     service.is_delta_enabled = MagicMock(return_value=False)
@@ -476,6 +485,97 @@ class TestUpdateSnapshot:
         await processor._update_snapshot([sample_track], ["123"], full_scan=True)
 
         processor.cache_manager.update_snapshot.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "output",
+    ["A1\x1e/Music/a.mp3\x1dA1\x1e/Music/b.mp3", "A1\x1eMusic/a.mp3", "ERROR:FILE_TRACKS_CHANGED_DURING_READ\n", "A1\x1e/Music/a\x1e.mp3"],
+)
+async def test_invalid_file_locations_are_unavailable(processor: TrackProcessor, mock_ap_client: AsyncMock, output: str) -> None:
+    """An invalid projection must not publish a location for the wrong persistent ID."""
+    mock_ap_client.run_script.return_value = output
+
+    assert await processor._fetch_file_track_locations() is None
+
+
+@pytest.mark.parametrize("bulk_read", [True, False], ids=["bulk", "pages"])
+@pytest.mark.asyncio
+async def test_full_scan_invalidates_a_moved_file_before_saving_snapshot(
+    config: AppConfig, logger: logging.Logger, mock_ap_client: AsyncMock, mock_snapshot_service: AsyncMock, bulk_read: bool
+) -> None:
+    """Seed the first location, retain it through missed reads, and emit only for a changed location."""
+    cache = CacheOrchestrator(config, logger)
+    processor = TrackProcessor(
+        ap_client=cast("AppleScriptClientProtocol", cast(object, mock_ap_client)),
+        cache_service=cache,
+        library_snapshot_service=mock_snapshot_service,
+        console_logger=logger,
+        error_logger=logger,
+        config=config,
+        analytics=Analytics(config, LoggerContainer(logger, logger, logger)),
+    )
+    track_row = "00000000000000A1\x1eSong\x1eArtist\x1eAlbum Artist\x1eAlbum\x1e\x1e\x1e\x1epurchased\x1e\x1e\x1e"
+    [track] = parse_tracks(track_row, logger)
+    seen_events: list[CacheEvent] = []
+    cache.api_service.event_manager.register_event_handler(CacheEventType.FINGERPRINT_CHANGED, seen_events.append)
+    mock_ap_client.fetch_all_track_ids.return_value = [track.id]
+    mock_ap_client.fetch_all_track_states.return_value = {track.id: TrackState("", "purchased")}
+    old_location = "/Music/Song.mp3"
+    new_location = "/Music/Song.mp3 "
+    location_rows = iter(
+        (
+            f"{track.id}\x1e{old_location}\n",
+            "",
+            f"{track.id}\x1e{new_location}\n",
+            f"{track.id}\x1e{new_location}\n",
+        )
+    )
+
+    def music_response(script_name: str, *, timeout: float) -> str | None:
+        """Return independent payloads for metadata and the file location projection."""
+        assert timeout > 0
+        if script_name == FETCH_TRACK_LOCATIONS:
+            return next(location_rows)
+        assert script_name == FETCH_TRACKS
+        return track_row if bulk_read else None
+
+    mock_ap_client.run_script.side_effect = music_response
+    cache.set("tracks_Artist", [track])
+    cache.set("tracks_Album Artist", [track])
+    cache.set("tracks_Other", [track])
+
+    async def persist_metadata(metadata: LibraryCacheMetadata) -> None:
+        """Make the next scan read the metadata this scan saved."""
+        mock_snapshot_service.get_snapshot_metadata.return_value = metadata
+
+    async def fetch_and_save() -> None:
+        """Run the real batch orchestration with one Music.app result."""
+        with patch.object(processor.batch_fetcher, "_fetch_tracks_in_batches", AsyncMock(return_value=[track])) as fetch_pages:
+            await processor.fetch_tracks_in_batches(skip_snapshot_check=True)
+        assert fetch_pages.await_count == (0 if bulk_read else 1)
+
+    mock_snapshot_service.update_snapshot_metadata.side_effect = persist_metadata
+    await fetch_and_save()
+    await processor.cache_manager.update_snapshot([track])
+    await fetch_and_save()
+    assert not seen_events
+    assert await cache.get_async("tracks_Artist") == [track]
+    assert await cache.get_async("tracks_Album Artist") == [track]
+
+    async def save_after_invalidation(_tracks: list[TrackDict]) -> str:
+        """Check that consumers have handled the event before storage starts."""
+        assert [event.track_id for event in seen_events] == [track.id]
+        assert seen_events[0].fingerprint == FingerprintGenerator().generate_track_fingerprint({"persistent_id": track.id, "location": new_location})
+        assert await cache.get_async("tracks_Artist") is None
+        assert await cache.get_async("tracks_Album Artist") is None
+        return "snapshot-hash"
+
+    mock_snapshot_service.save_snapshot.side_effect = save_after_invalidation
+    await fetch_and_save()
+    await fetch_and_save()
+    assert await cache.get_async("tracks_Other") == [track]
+    assert await cache.get_async("tracks_all") == [track]
 
 
 class TestValidateTracksSecurity:

@@ -9,6 +9,7 @@ from __future__ import annotations
 # Script file names (must match files in applescripts/)
 FETCH_TRACKS: str = "fetch_tracks.applescript"
 FETCH_TRACK_IDS: str = "fetch_track_ids.applescript"
+FETCH_TRACK_LOCATIONS: str = "fetch_track_locations.applescript"
 FETCH_TRACKS_BY_IDS: str = "fetch_tracks_by_ids.applescript"
 UPDATE_PROPERTY: str = "update_property.applescript"
 BATCH_UPDATE_TRACKS: str = "batch_update_tracks.applescript"

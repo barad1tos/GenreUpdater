@@ -10,6 +10,7 @@ Run with: pytest tests/integration/services/apple/ -v --tb=short
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import platform
 import subprocess
@@ -19,10 +20,12 @@ from typing import TYPE_CHECKING
 import pytest
 
 from app.app_config import Config
-from core.apple_script_names import FETCH_TRACKS, FETCH_TRACKS_BY_IDS, NO_TRACKS_FOUND
+from core.apple_script_names import FETCH_TRACK_LOCATIONS, FETCH_TRACKS, FETCH_TRACKS_BY_IDS, NO_TRACKS_FOUND
 from core.models.metadata_utils import parse_tracks
+from core.tracks.track_delta import LINE_SEPARATOR
 from core.models.track_status import is_prerelease_status
 from core.tracks.prerelease_handler import PrereleaseHandler
+from core.tracks.track_processor import parse_track_locations
 from metrics.analytics import Analytics, LoggerContainer
 from services.apple.applescript_client import AppleScriptClient
 from tests.factories import create_test_app_config
@@ -180,6 +183,47 @@ class TestRunScriptFile:
 
         assert result is not None
         assert result.strip() == NO_TRACKS_FOUND
+
+    @pytest.mark.asyncio
+    async def test_file_locations_reference_live_tracks(self) -> None:
+        """Check sampled POSIX paths through independent exact-ID file track queries."""
+        scripts_dir = Path(__file__).resolve().parents[4] / "applescripts"
+        client = AppleScriptClient(config=create_test_app_config(apple_scripts_dir=str(scripts_dir)), analytics=MockAnalytics())
+        await client.initialize()
+
+        for _ in range(2):
+            raw = await client.run_script(FETCH_TRACK_LOCATIONS, timeout=30)
+            assert raw is not None, "Music.app did not return a file location projection"
+            locations = parse_track_locations(raw)
+            track_ids = sorted(locations)
+            sample_ids = sorted({track_ids[0], track_ids[len(track_ids) // 2], track_ids[-1]}) if track_ids else []
+            lookup = """
+                on run sampleIDs
+                    set paths to {}
+                    repeat with sampleID in sampleIDs
+                        set expectedID to contents of sampleID
+                        tell application "Music" to set fileLocation to location of (first file track of library playlist 1 whose persistent ID is expectedID)
+                        set end of paths to POSIX path of fileLocation
+                    end repeat
+                    set AppleScript's text item delimiters to ASCII character 29
+                    return paths as text
+                end run
+            """
+            try:
+                sample = subprocess.run(
+                    ["/usr/bin/osascript", "-", *sample_ids], input=lookup, capture_output=True, text=True, timeout=15, check=True
+                )
+            except subprocess.CalledProcessError as error:
+                if await client.run_script(FETCH_TRACK_LOCATIONS, timeout=30) != raw:
+                    continue
+                pytest.fail(f"Music.app could not resolve sampled file tracks by persistent ID (exit {error.returncode})", pytrace=False)
+            if await client.run_script(FETCH_TRACK_LOCATIONS, timeout=30) != raw:
+                continue
+            expected = LINE_SEPARATOR.join(locations[track_id] for track_id in sample_ids)
+            assert hashlib.sha256(sample.stdout.removesuffix("\n").encode()).digest() == hashlib.sha256(expected.encode()).digest()
+            return
+
+        pytest.fail("Music.app file locations changed during both sampling attempts")
 
 
 def _music_track_ids() -> list[str]:

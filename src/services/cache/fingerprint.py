@@ -234,12 +234,15 @@ class FingerprintGenerator:
         """
         numeric_fields = {"file_size", "duration"}
 
-        return {
+        normalized = {
             key: (
                 FingerprintGenerator._normalize_numeric_value(value) if key in numeric_fields else FingerprintGenerator._normalize_string_value(value)
             )
             for key, value in fingerprint_data.items()
         }
+        if isinstance(location := fingerprint_data.get("location"), str):
+            normalized["location"] = location
+        return normalized
 
     @staticmethod
     def _create_canonical_representation(fingerprint_data: dict[str, Any]) -> str:

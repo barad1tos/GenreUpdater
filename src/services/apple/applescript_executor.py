@@ -13,7 +13,7 @@ import asyncio.subprocess
 from typing import TYPE_CHECKING
 
 from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
-from core.apple_script_names import FETCH_TRACK_IDS, TRACK_DATA_SCRIPTS, UPDATE_PROPERTY
+from core.apple_script_names import FETCH_TRACK_IDS, FETCH_TRACK_LOCATIONS, TRACK_DATA_SCRIPTS, UPDATE_PROPERTY
 
 if TYPE_CHECKING:
     import logging
@@ -116,8 +116,8 @@ class AppleScriptExecutor:
             script_result: Script output
             elapsed: Execution time in seconds
         """
-        # Skip verbose logging for update_property - higher-level logs are more informative
-        if label.startswith(UPDATE_PROPERTY):
+        # Location output contains private file paths; updates have their own higher-level logs.
+        if label.startswith((UPDATE_PROPERTY, FETCH_TRACK_LOCATIONS)):
             self.console_logger.debug("◁ %s completed in %.1fs", label, elapsed)
             return
 

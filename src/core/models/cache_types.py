@@ -151,6 +151,7 @@ class LibraryCacheMetadata:
     snapshot_hash: str
     version: str = SNAPSHOT_VERSION
     last_force_scan_time: str | None = None  # ISO format datetime
+    track_fingerprints: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize metadata to a JSON-friendly dict."""
@@ -161,11 +162,18 @@ class LibraryCacheMetadata:
             "track_count": self.track_count,
             "snapshot_hash": self.snapshot_hash,
             "last_force_scan_time": self.last_force_scan_time,
+            "track_fingerprints": self.track_fingerprints,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LibraryCacheMetadata:
         """Create metadata from stored json."""
+        track_fingerprints = data.get("track_fingerprints", {})
+        if not isinstance(track_fingerprints, dict) or not all(
+            isinstance(track_id, str) and isinstance(fingerprint, str) for track_id, fingerprint in track_fingerprints.items()
+        ):
+            msg = "Invalid track fingerprints in snapshot metadata"
+            raise ValueError(msg)
         return cls(
             version=data.get("version", SNAPSHOT_VERSION),
             last_full_scan=datetime.fromisoformat(data["last_full_scan"]),
@@ -173,6 +181,7 @@ class LibraryCacheMetadata:
             track_count=int(data["track_count"]),
             snapshot_hash=str(data["snapshot_hash"]),
             last_force_scan_time=data.get("last_force_scan_time"),
+            track_fingerprints=track_fingerprints,
         )
 
 

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from core.analytics_decorator import track_instance_method
 from core.apple_script_names import (
     FETCH_TRACK_IDS,
+    FETCH_TRACK_LOCATIONS,
     FETCH_TRACKS,
     FETCH_TRACKS_BY_IDS,
     NO_TRACKS_FOUND,
@@ -231,16 +232,17 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
         return cmd
 
-    def _log_script_result(self, result: str | None) -> None:
+    def _log_script_result(self, result: str | None, *, preview: bool = True) -> None:
         """Log script execution result.
 
         Args:
             result: Script execution result
+            preview: Whether to include raw output in debug logs
 
         """
         if result is not None:
             self.console_logger.debug("AppleScript execution completed. Result length: %d characters", len(result))
-            if result.strip():
+            if preview and result.strip():
                 self.console_logger.debug("Script output: %s%s", result[:LOG_PREVIEW_LENGTH], "..." if len(result) > LOG_PREVIEW_LENGTH else "")
         else:
             self.console_logger.warning("AppleScript execution returned None")
@@ -338,7 +340,7 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
         try:
             result = await self.executor.run_osascript(cmd, label or script_name, timeout_float)
-            self._log_script_result(result)
+            self._log_script_result(result, preview=script_name != FETCH_TRACK_LOCATIONS)
             return result
         except TimeoutError:
             error_msg = f"AppleScript execution timed out after {timeout_float} seconds"
