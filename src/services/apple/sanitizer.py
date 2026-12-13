@@ -110,10 +110,11 @@ class AppleScriptSanitizer:
 
         # Log any escaping changes for audit purposes
         if value != sanitized:
+            # Each escape adds exactly one backslash.
             self.logger.debug(
                 "Escaped AppleScript string: %d characters processed, %d changes made",
                 len(value),
-                len([c for c, s in zip(value, sanitized, strict=False) if c != s]),
+                len(sanitized) - len(value),
             )
 
         return sanitized
