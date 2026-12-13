@@ -27,6 +27,15 @@ def loads_json(data: bytes) -> Any:
         raise ValueError(message) from cause
 
 
+def loads_json_object(data: bytes) -> dict[str, Any]:
+    """Deserialize a cache record or raise TypeError for a non-object root."""
+    payload = loads_json(data)
+    if not isinstance(payload, dict):
+        message = f"Expected a JSON object, got {type(payload).__name__}"
+        raise TypeError(message)
+    return payload
+
+
 def _reject_constant(constant: str) -> Never:
     message = f"Invalid JSON constant: {constant}"
     raise ValueError(message)
