@@ -1070,11 +1070,13 @@ class TestRequestFailurePropagation:
 class TestSharedRecordShape:
     """iTunes records carry the same release fields as the MusicBrainz and Discogs records."""
 
-    @pytest.mark.parametrize("genre_present", [True, False], ids=["genre", "missing-genre"])
+    @pytest.mark.parametrize("cached_genre", ["Rock", "", None], ids=["genre", "empty-genre", "missing-genre"])
     @pytest.mark.asyncio
-    async def test_records_have_the_shared_release_fields(self, sample_itunes_result: dict[str, Any], genre_present: bool, tmp_path: Path) -> None:
-        """Preserve provider records even when a stored record omits the genre key."""
-        if not genre_present:
+    async def test_records_have_the_shared_release_fields(
+        self, sample_itunes_result: dict[str, Any], cached_genre: str | None, tmp_path: Path
+    ) -> None:
+        """Preserve provider records with a populated, empty, or absent genre in the cache."""
+        if not cached_genre:
             sample_itunes_result.pop("primaryGenreName")
         client = AppleMusicClient(
             console_logger=logging.getLogger("test.itunes.console"),
@@ -1086,8 +1088,8 @@ class TestSharedRecordShape:
 
         [record] = await client.fetch_release_records("pink floyd", "the dark side of the moon")
 
-        assert (record["label"], record["source"], record["genre"]) == ("℗ 1973 Pink Floyd Records", "itunes", "Rock" if genre_present else "")
-        if not genre_present:
+        assert (record["label"], record["source"], record["genre"]) == ("℗ 1973 Pink Floyd Records", "itunes", cached_genre or "")
+        if cached_genre is None:
             record.pop("genre")
 
         config = create_test_app_config(logs_base_dir=str(tmp_path))
