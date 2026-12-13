@@ -120,6 +120,8 @@ class BatchTrackFetcher:
         library_ids = await self.ap_client.fetch_all_track_ids()
         missed_tracks, whole_library = await self._fetch_missed_tracks(all_tracks, library_ids)
         all_tracks += missed_tracks
+        if self.rejected_ids:
+            all_tracks = [track for track in all_tracks if str(track.id) not in self.rejected_ids]
         if library_ids:
             # Pages span separate reads. Keep one current row per ID in live order.
             tracks_by_id = {str(track.id): track for track in all_tracks}
@@ -166,9 +168,10 @@ class BatchTrackFetcher:
         return missed_tracks, not unread_ids
 
     async def _validate_and_process(self, tracks: list[TrackDict]) -> list[TrackDict]:
-        """Validate parsed tracks, record the ids validation rejects, and apply artist renames to the rest."""
+        """Validate tracks, remember each ID's latest validation result, and process accepted rows."""
         validated_tracks = self._track_validator(tracks)
-        self.rejected_ids |= {str(track.id) for track in tracks} - {str(track.id) for track in validated_tracks}
+        self.rejected_ids.update(str(track.id) for track in tracks)
+        self.rejected_ids.difference_update(str(track.id) for track in validated_tracks)
         await self._artist_processor(validated_tracks)
         return validated_tracks
 
