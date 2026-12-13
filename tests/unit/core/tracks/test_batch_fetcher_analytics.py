@@ -192,7 +192,21 @@ class TestCompleteLibraryRead:
         fallback.assert_not_awaited()
 
     @pytest.mark.parametrize(
-        "defect", ["missing", "duplicate", "order", "year", "status", "malformed", "missing-status", "index", "timeout", "script-error", "empty"]
+        "defect",
+        [
+            "missing",
+            "duplicate",
+            "order",
+            "year",
+            "status",
+            "malformed",
+            "missing-status",
+            "index",
+            "index-timeout",
+            "timeout",
+            "script-error",
+            "empty",
+        ],
     )
     @pytest.mark.asyncio
     async def test_unverified_bulk_read_falls_back_without_processing_candidate(
@@ -204,6 +218,8 @@ class TestCompleteLibraryRead:
         mock_ap_client.fetch_all_track_ids.return_value = [safe_track.id]
         if defect == "index":
             mock_ap_client.fetch_all_track_states.return_value = {}
+        elif defect == "index-timeout":
+            mock_ap_client.fetch_all_track_states.side_effect = TimeoutError("Music.app index not responding")
         elif defect == "missing-status":
             mock_ap_client.fetch_all_track_states.return_value["A2"] = TrackState("2020")
         elif defect == "timeout":

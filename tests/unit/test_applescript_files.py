@@ -209,6 +209,40 @@ end recordFixture
 
 
 @pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(("missing_count", "expected"), [(500, "NO_TRACKS_FOUND"), (501, "ERROR:LIBRARY_CHANGED_DURING_READ")])
+def test_full_scan_caps_exact_id_recovery(missing_count: int, expected: str) -> None:
+    """One exact lookup may recover 500 IDs, while larger gaps go to the paged reader."""
+    source = (SCRIPTS / FETCH_TRACKS).read_text(encoding="utf-8")
+    source = source.replace("persistent ID of every track of library playlist 1", "my fixtureIDs()")
+    source = source.replace("properties of (every track of library playlist 1 whose persistent ID begins with prefixText)", "{}")
+    source = source.replace("return run script sourceCode with parameters {pageIDs}", "return my fixtureRecords(pageIDs)")
+    source += f"""
+on fixtureIDs()
+    set trackIDs to {{}}
+    repeat with trackPosition from 1 to {missing_count}
+        set end of trackIDs to "A" & trackPosition
+    end repeat
+    return trackIDs
+end fixtureIDs
+
+on fixtureRecords(pageIDs)
+    if (count of pageIDs) is not 500 then error "Exact lookup exceeded its limit"
+    set filteredRecords to {{}}
+    using terms from application "Music"
+        repeat with trackID in pageIDs
+            set end of filteredRecords to {{persistent ID:contents of trackID, cloud status:"ineligible"}}
+        end repeat
+    end using terms from
+    return filteredRecords
+end fixtureRecords
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    assert result.stdout.rstrip("\r\n") == expected
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
 @pytest.mark.parametrize(
     ("position_list", "expected"),
     [
