@@ -92,7 +92,7 @@ on normalize_cloud_status(statusValue)
             if statusText contains "constant" then
                 -- Map 4-char codes to status strings
                 if statusText contains "kSub" then return "subscription"
-                if statusText contains "kPre" then return "prerelease"
+                if statusText contains "kPrR" or statusText contains "kPre" then return "prerelease"
                 if statusText contains "kLoc" then return "local only"
                 if statusText contains "kPur" then return "purchased"
                 if statusText contains "kMat" then return "matched"

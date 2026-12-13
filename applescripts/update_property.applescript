@@ -70,7 +70,21 @@ on normalizePropertyName(propName)
 	return lowered
 end normalizePropertyName
 
+on explainWriteError(trackRef, trackID, failure)
+    tell application "Music"
+        try
+            if cloud status of trackRef is prerelease then
+                return "Track " & trackID & " became prerelease (read-only): " & failure
+            end if
+        on error statusError
+            return failure & ". Could not re-read cloud status for track " & trackID & ": " & statusError
+        end try
+    end tell
+    return failure
+end explainWriteError
+
 on run argv
+    set trackRef to missing value
     try
         -- Validate arguments
         if (count of argv) < 3 then
@@ -121,6 +135,10 @@ on run argv
             end try
 
             if trackExists then
+                if cloud status of trackRef is prerelease then
+                    return "Error: Track " & tID & " is prerelease (read-only)"
+                end if
+
                 -- Combined read-compare-write logic for each property
                 set currentValue to ""
 
@@ -166,7 +184,7 @@ on run argv
                             end if
                             set year of trackRef to propValueInt
                         on error yearErr
-                            return "Error: Failed to set year '" & propValue & "': " & yearErr
+                            return "Error: Failed to set year '" & propValue & "': " & my explainWriteError(trackRef, tID, yearErr)
                         end try
                     end if
                 end if
@@ -179,6 +197,9 @@ on run argv
             end if
         end tell
     on error errMsg
+        if trackRef is not missing value then
+            return "Error: " & my explainWriteError(trackRef, tID, errMsg)
+        end if
         return "Error: " & errMsg
     end try
 end run

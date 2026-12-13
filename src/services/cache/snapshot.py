@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 from core.logger import ensure_directory
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, LibraryDeltaCache
 from core.models.track_models import TrackDict
-from core.tracks.track_delta import TrackDelta, find_changed_years
+from core.tracks.track_delta import TrackDelta, find_changed_years, has_status_changed
 from services.cache.json_utils import dumps_json, loads_json
 
 JSON_SUFFIX: str = ".json"
@@ -243,8 +243,8 @@ class LibrarySnapshotService:
             force: CLI --force flag
 
         Returns:
-            TrackDelta with new and removed track IDs, and in updated_ids the tracks whose library year differs from the
-            snapshot (changed_years holds the snapshot's year), or None when a full scan is due or no snapshot or ids are available
+            Tracks added, removed or changed in year or cloud status, with the previous years in changed_years.
+            None when a full scan is due or the snapshot or track index is unavailable.
 
         """
         is_force, reason = await self.should_force_scan(force)
@@ -268,21 +268,26 @@ class LibrarySnapshotService:
             len(snapshot_ids),
         )
 
-        # One bulk read gives every editable track's id and year (about 2 s)
-        current_years = await applescript_client.fetch_all_track_years()
-        if not current_years:
-            self.logger.warning("Failed to fetch track IDs from Music.app")
+        current_tracks = await applescript_client.fetch_all_track_states()
+        if not current_tracks:
+            self.logger.warning("Failed to fetch the track index from Music.app")
             return None
 
-        current_ids = set(current_years)
+        current_ids = set(current_tracks)
         new_ids = sorted(current_ids - snapshot_ids)
         removed_ids = sorted(snapshot_ids - current_ids)
-        changed_years = find_changed_years({track_id: track.year for track_id, track in snapshot_map.items()}, current_years)
-        updated_ids = sorted(changed_years)
-
-        self.logger.info(
-            "Smart Delta (fast): %d new, %d removed, %d with another year than the snapshot", len(new_ids), len(removed_ids), len(updated_ids)
+        changed_years = find_changed_years(
+            {track_id: track.year for track_id, track in snapshot_map.items()},
+            {track_id: state.year for track_id, state in current_tracks.items()},
         )
+        status_changes = {
+            track_id
+            for track_id in current_ids & snapshot_ids
+            if has_status_changed(current_tracks[track_id].status, snapshot_map[track_id].track_status)
+        }
+        updated_ids = sorted(changed_years.keys() | status_changes)
+
+        self.logger.info("Smart Delta (fast): %d new, %d removed, %d with a changed year or status", len(new_ids), len(removed_ids), len(updated_ids))
         return TrackDelta(new_ids=new_ids, updated_ids=updated_ids, removed_ids=removed_ids, changed_years=changed_years)
 
     def is_enabled(self) -> bool:

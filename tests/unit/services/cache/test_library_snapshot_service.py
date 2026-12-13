@@ -7,7 +7,7 @@ import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -18,12 +18,15 @@ from core.models.cache_types import (
     LibraryDeltaCache,
 )
 from core.models.track_models import TrackDict
+from core.tracks.track_delta import TrackState
+from services.apple.applescript_client import AppleScriptClient
 from services.cache.snapshot import (
     GZIP_SUFFIX,
     JSON_SUFFIX,
     LibrarySnapshotService,
 )
 from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
 
 if TYPE_CHECKING:
     from core.models.track_models import AppConfig, LibrarySnapshotConfig
@@ -90,6 +93,11 @@ class MockAppleScriptClient:
         """Fetch every editable track's id and year mock."""
         _ = timeout
         return self._fetch_all_track_years_result
+
+    async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
+        """Build index entries from the test library years."""
+        years = await self.fetch_all_track_years(timeout=timeout)
+        return {track_id: TrackState(year) for track_id, year in years.items()}
 
     def set_run_script_result(self, result: str | None) -> None:
         """Set result for run_script."""
@@ -781,6 +789,44 @@ class TestComputeSmartDelta:
         assert result is not None
         assert result.updated_ids == ["1"]
         assert result.changed_years == {"1": "2016"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored_status", "index_status", "updated_ids"),
+        [
+            ("subscription", "«constant ****kPrR»", ["1"]),
+            ("prerelease", "subscription", ["1"]),
+            (None, "prerelease", ["1"]),
+            (None, "subscription", []),
+            ("prerelease", "", []),
+            ("«constant ****kPre»", "prerelease", []),
+        ],
+        ids=["becomes-read-only", "becomes-editable", "legacy-read-only", "legacy-editable", "legacy-index", "same-status"],
+    )
+    async def test_detects_status_changes_with_the_same_id_and_year(
+        self,
+        tmp_path_factory: pytest.TempPathFactory,
+        stored_status: str | None,
+        index_status: str,
+        updated_ids: list[str],
+    ) -> None:
+        """The live index refreshes status changes without recording year drift."""
+        config = _make_config(tmp_path_factory)
+        service = LibrarySnapshotService(config, logging.getLogger("test"))
+        await service.initialize()
+        await service.save_snapshot([TrackDict(id="1", name="Alpha", artist="A", album="B", year="2016", track_status=stored_status)])
+        client = AppleScriptClient(config, analytics=MockAnalytics())
+        index_row = f"1\x1e2016\x1e{index_status}" if index_status else "1\x1e2016"
+
+        with patch.object(client, "run_script", new_callable=AsyncMock, return_value=index_row) as run_script:
+            result = await service.compute_smart_delta(client)
+
+        run_script.assert_awaited_once()
+        assert result is not None
+        assert result.updated_ids == updated_ids
+        assert result.new_ids == []
+        assert result.removed_ids == []
+        assert result.changed_years == {}
 
     @pytest.mark.asyncio
     async def test_due_full_scan_hands_over_to_the_bulk_fetch(self, tmp_path_factory: pytest.TempPathFactory) -> None:

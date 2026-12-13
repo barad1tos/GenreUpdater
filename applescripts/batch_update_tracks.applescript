@@ -56,12 +56,16 @@ on run argv
                     -- No decoding needed - ASCII separators don't appear in metadata
                     set propValue to item 3 of commandParts
 
+                    set the_track to missing value
                     try
                         -- Find track by ID
                         set the_track to (first track of library playlist 1 whose persistent ID is trackID)
 
                         -- Perform update based on property name
-                        if propName is "genre" then
+                        if cloud status of the_track is prerelease then
+                            log "Track " & trackID & " is prerelease (read-only)"
+                            set failedCount to failedCount + 1
+                        else if propName is "genre" then
                             set genre of the_track to propValue
                         else if propName is "year" then
                             set propValueInt to propValue as integer
@@ -82,9 +86,18 @@ on run argv
                             set album artist of the_track to propValue
                         end if
 
-                    on error errMsg number errNum
-                        -- If track not found or other error, log it
-                        log "Error updating track ID " & trackID & ": " & errMsg
+                    on error errMsg
+                        set failure to "Error updating track ID " & trackID & ": " & errMsg
+                        if the_track is not missing value then
+                            try
+                                if cloud status of the_track is prerelease then
+                                    set failure to "Track " & trackID & " became prerelease (read-only): " & errMsg
+                                end if
+                            on error statusError
+                                set failure to failure & ". Could not re-read cloud status: " & statusError
+                            end try
+                        end if
+                        log failure
                         set failedCount to failedCount + 1
                     end try
                 end if

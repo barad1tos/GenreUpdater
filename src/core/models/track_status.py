@@ -30,6 +30,7 @@ AVAILABLE_STATUSES: frozenset[str] = frozenset(
 APPLESCRIPT_CONSTANT_MAP: dict[str, str] = {
     "ksub": "subscription",
     "kpre": "prerelease",
+    "kprr": "prerelease",
     "kloc": "local only",
     "kpur": "purchased",
     "kmat": "matched",

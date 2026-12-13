@@ -26,6 +26,7 @@ def test_normalize_applescript_raw_constants() -> None:
     # AppleScript sometimes returns raw constants like «constant ****kSub»
     assert normalize_track_status("«constant ****kSub»") == "subscription"
     assert normalize_track_status("«constant ****kPre»") == "prerelease"
+    assert normalize_track_status("«constant ****kPrR»") == "prerelease"
     assert normalize_track_status("«constant ****kLoc»") == "local only"
     assert normalize_track_status("«constant ****kPur»") == "purchased"
     assert normalize_track_status("«constant ****kMat»") == "matched"
@@ -46,7 +47,7 @@ def test_status_classification_helpers() -> None:
 def test_filter_available_tracks() -> None:
     """Filtering should include only tracks with supported statuses."""
 
-    available_track = DummyTrackData.create(track_id="1", track_status="subscription")
+    available_track = DummyTrackData.create(track_id="1")
     unavailable_track = DummyTrackData.create(track_id="2", track_status="prerelease")
     unknown_track = DummyTrackData.create(track_id="3", track_status="unsupported")
 
