@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call as expected_call, patch
 
 import pytest
 
@@ -176,6 +176,8 @@ class TestCompleteLibraryRead:
     ) -> None:
         """A verified scan preserves the prerelease and saves exactly one full snapshot."""
         fetcher = bulk_fetcher
+        fetcher.config.applescript_timeouts.default = 5
+        fetcher.config.applescript_timeouts.full_library_fetch = 60
         with patch.object(fetcher, "_fetch_tracks_in_batches", AsyncMock()) as fallback:
             tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
 
@@ -187,8 +189,8 @@ class TestCompleteLibraryRead:
         assert isinstance(snapshot_persister, AsyncMock)
         assert [len(call.args[0]) for call in artist_processor.await_args_list] == [2, 1]
         mock_ap_client.run_script.assert_awaited_once_with("fetch_tracks.applescript", timeout=fetcher.config.applescript_timeouts.full_library_fetch)
-        mock_ap_client.fetch_all_track_states.assert_awaited_once_with()
-        snapshot_persister.assert_awaited_once_with(tracks, ["A1", "A2", "A3"], full_scan=True)
+        assert mock_ap_client.fetch_all_track_states.await_args_list == [expected_call(timeout=60), expected_call(timeout=60)]
+        snapshot_persister.assert_awaited_once_with(tracks, ["A1", "A2", "A3"], full_scan=True, library_mtime_override=None)
         fallback.assert_not_awaited()
 
     @pytest.mark.parametrize(
@@ -249,7 +251,7 @@ class TestCompleteLibraryRead:
         assert isinstance(artist_processor, AsyncMock)
         assert isinstance(snapshot_persister, AsyncMock)
         artist_processor.assert_not_awaited()
-        snapshot_persister.assert_awaited_once_with([safe_track], ["B1"], full_scan=False)
+        snapshot_persister.assert_awaited_once_with([safe_track], ["B1"], full_scan=False, library_mtime_override=None)
 
     @pytest.mark.asyncio
     async def test_cancelled_bulk_read_stops_without_fallback(self, bulk_fetcher: BatchTrackFetcher, mock_ap_client: MagicMock) -> None:
@@ -292,8 +294,30 @@ class TestCompleteLibraryRead:
         assert fetcher.rejected_ids == {"A2"}
         snapshot_persister = fetcher._snapshot_persister
         assert isinstance(snapshot_persister, AsyncMock)
-        snapshot_persister.assert_awaited_once_with(tracks, ["A1", "A3"], full_scan=True)
+        snapshot_persister.assert_awaited_once_with(tracks, ["A1", "A3"], full_scan=True, library_mtime_override=None)
         recover.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_library_changes_during_processing_retry_with_pages(self, bulk_fetcher: BatchTrackFetcher, mock_ap_client: MagicMock) -> None:
+        """Recheck before saving and use fresh paged results if the index changed during processing."""
+        fetcher = bulk_fetcher
+        initial_index = mock_ap_client.fetch_all_track_states.return_value
+        current_index = {**initial_index, "A2": TrackState("2020", "subscription")}
+        mock_ap_client.fetch_all_track_states.side_effect = [initial_index, current_index]
+        mock_ap_client.fetch_all_track_ids.return_value = list(current_index)
+        fetcher._track_validator = lambda rows: [row for row in rows if row.track_status != "prerelease"]
+        fresh_tracks = [
+            TrackDict(id=track_id, name="Song", artist="Artist", album="Album", track_status=state.status)
+            for track_id, state in current_index.items()
+        ]
+        persister = fetcher._snapshot_persister
+        assert isinstance(persister, AsyncMock)
+        with patch.object(fetcher, "_fetch_tracks_in_batches", AsyncMock(return_value=fresh_tracks)) as fallback:
+            tracks = await fetcher.fetch_all_tracks(2, skip_snapshot_check=True)
+
+        fallback.assert_awaited_once_with(2)
+        assert tracks == fresh_tracks
+        persister.assert_awaited_once_with(fresh_tracks, list(current_index), full_scan=True, library_mtime_override=None)
 
 
 class TestMissedTracks:
@@ -415,7 +439,7 @@ class TestRejectedTracks:
         assert tracks == [kept]
         assert fetcher.rejected_ids == {rejected.id}
         missed_fetcher.assert_not_awaited()
-        persister.assert_awaited_once_with([kept], [kept.id], full_scan=True)
+        persister.assert_awaited_once_with([kept], [kept.id], full_scan=True, library_mtime_override=None)
 
 
 class TestRejectedMissedTracks:
@@ -443,7 +467,7 @@ class TestRejectedMissedTracks:
 
         assert tracks == [kept]
         assert fetcher.rejected_ids == {rejected.id}
-        persister.assert_awaited_once_with([kept], [kept.id], full_scan=True)
+        persister.assert_awaited_once_with([kept], [kept.id], full_scan=True, library_mtime_override=None)
 
 
 class TestFetchTracksInBatchesRouting:

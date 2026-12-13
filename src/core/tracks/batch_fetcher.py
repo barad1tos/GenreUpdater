@@ -19,6 +19,7 @@ from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR, year_text
 if TYPE_CHECKING:
     import logging
     from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from datetime import datetime
 
     from core.models.protocols import AnalyticsProtocol, AppleScriptClientProtocol, CacheServiceProtocol
     from core.models.track_models import AppConfig, TrackDict
@@ -28,7 +29,14 @@ if TYPE_CHECKING:
 class SnapshotPersister(Protocol):
     """Saves fetched tracks as the library snapshot; a full scan also stamps the snapshot's scan times."""
 
-    async def __call__(self, tracks: list[TrackDict], processed_track_ids: Sequence[str] | None = None, *, full_scan: bool) -> None:
+    async def __call__(
+        self,
+        tracks: list[TrackDict],
+        processed_track_ids: Sequence[str] | None = None,
+        *,
+        full_scan: bool,
+        library_mtime_override: datetime | None = None,
+    ) -> None:
         """Persist the tracks."""
 
 
@@ -116,12 +124,14 @@ class BatchTrackFetcher:
         batch_size: int = 500,
         *,
         skip_snapshot_check: bool = False,
+        library_mtime_override: datetime | None = None,
     ) -> list[TrackDict]:
         """Fetch all tracks from Music.app and process them in batches.
 
         Args:
             batch_size: Number of tracks to fetch per batch
             skip_snapshot_check: Skip snapshot validation (used when already validated upstream)
+            library_mtime_override: Library modification time observed before the read
 
         Returns:
             List of all track dictionaries
@@ -140,15 +150,17 @@ class BatchTrackFetcher:
         all_tracks = await self._try_full_scan(batch_size)
         whole_library = all_tracks is not None
         if all_tracks is None:
+            self.rejected_ids.clear()
             all_tracks, whole_library = await self._scan_pages(batch_size)
 
-        await self._cache_and_persist_results(all_tracks, full_scan=whole_library)
+        await self._cache_and_persist_results(all_tracks, full_scan=whole_library, library_mtime_override=library_mtime_override)
         return all_tracks
 
     async def _try_full_scan(self, batch_size: int) -> list[TrackDict] | None:
-        """Verify the full read against the live index before processing any rows."""
+        """Verify the full read before processing and check that the index stayed current."""
+        timeout = self.config.applescript_timeouts.full_library_fetch
         try:
-            output = await self.ap_client.run_script(FETCH_TRACKS, timeout=self.config.applescript_timeouts.full_library_fetch)
+            output = await self.ap_client.run_script(FETCH_TRACKS, timeout=timeout)
             if not output or output.startswith("ERROR:") or output.rstrip("\r\n") == NO_TRACKS_FOUND:
                 self.console_logger.warning("Music.app returned no complete library response. Reading pages.")
                 return None
@@ -158,22 +170,31 @@ class BatchTrackFetcher:
                 self.error_logger.warning("Music.app returned malformed full library rows. Reading pages.")
                 return None
             tracks = parse_tracks(output, self.error_logger)
-            index = await self.ap_client.fetch_all_track_states()
         except (OSError, SubprocessError, ValueError) as error:
             self.error_logger.warning("Unable to read the complete Music.app library. Reading pages. %s", error)
             return None
 
-        if not matches_track_index(tracks, index):
-            self.console_logger.warning(
-                "Full library IDs, years or statuses could not be verified (%d rows, %d indexed). Reading pages.", len(tracks), len(index)
-            )
+        if not await self._check_live_index(tracks, timeout):
+            self.console_logger.warning("Full library IDs, years or statuses could not be verified (%d rows). Reading pages.", len(tracks))
             return None
 
         validated_tracks: list[TrackDict] = []
         for batch in batched(tracks, batch_size, strict=False):
             validated_tracks.extend(await self._validate_and_process(list(batch)))
+        if not await self._check_live_index(tracks, timeout):
+            self.console_logger.warning("The Music.app index could not confirm the processed full scan. Reading pages.")
+            return None
         self.console_logger.info("Read the complete Music.app library (%d tracks, %d validated)", len(tracks), len(validated_tracks))
         return validated_tracks
+
+    async def _check_live_index(self, tracks: list[TrackDict], timeout: int) -> bool:
+        """Compare the detailed rows with an independently fetched live index."""
+        try:
+            index = await self.ap_client.fetch_all_track_states(timeout=timeout)
+        except (OSError, SubprocessError, ValueError) as error:
+            self.error_logger.warning("Unable to read the Music.app index for full scan verification: %s", error)
+            return False
+        return matches_track_index(tracks, index)
 
     async def _scan_pages(self, batch_size: int) -> tuple[list[TrackDict], bool]:
         """Read pages and reconcile their rows against the latest library index."""
@@ -503,22 +524,26 @@ class BatchTrackFetcher:
 
         return updated_failures, True
 
-    async def _cache_and_persist_results(self, tracks: list[TrackDict], *, full_scan: bool) -> None:
+    async def _cache_and_persist_results(self, tracks: list[TrackDict], *, full_scan: bool, library_mtime_override: datetime | None = None) -> None:
         """Cache fetched tracks in memory and persist to snapshot on disk.
 
         Args:
             tracks: List of fetched tracks to cache and persist
             full_scan: Whether the tracks are the whole library, which stamps the snapshot's scan times
+            library_mtime_override: Library modification time observed before the read
         """
+        if not tracks:
+            return
+
         await self.cache_service.set_async("tracks_all", tracks)
         self.console_logger.info("Cached %d tracks for key: tracks_all", len(tracks))
 
-        should_persist = tracks and self._can_use_snapshot(None) and not self.dry_run
+        should_persist = self._can_use_snapshot(None) and not self.dry_run
         if not should_persist:
             return
 
         try:
             track_ids = [track.id for track in tracks]
-            await self._snapshot_persister(tracks, track_ids, full_scan=full_scan)
+            await self._snapshot_persister(tracks, track_ids, full_scan=full_scan, library_mtime_override=library_mtime_override)
         except (OSError, TypeError, ValueError) as error:
             self.error_logger.warning("Failed to persist library snapshot after batch fetch: %s", error)
