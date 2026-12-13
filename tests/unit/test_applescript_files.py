@@ -126,9 +126,16 @@ end readStatus
     if name == BATCH_UPDATE_TRACKS:
         arguments = [FIELD_SEPARATOR.join(arguments)]
     assert OSASCRIPT is not None
-    result = subprocess.run([OSASCRIPT, "-", *arguments], input=source, check=True, capture_output=True, text=True, timeout=10)
+    result: subprocess.CompletedProcess[str] = subprocess.run(
+        [OSASCRIPT, "-", *arguments], input=source, check=True, capture_output=True, text=True, timeout=10
+    )
 
-    diagnostic = result.stdout if name == UPDATE_PROPERTY else result.stderr
+    if name == BATCH_UPDATE_TRACKS:
+        assert result.stdout.strip() == "Error: 1 of 1 batch commands failed"
+        diagnostic = result.stderr
+    else:
+        assert result.stdout.startswith("Error:")
+        diagnostic = result.stdout
     assert "became prerelease (read-only)" in diagnostic
     assert "fixture write failed" in diagnostic
 
