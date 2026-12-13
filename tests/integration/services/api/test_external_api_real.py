@@ -40,6 +40,7 @@ pytestmark = [
     pytest.mark.skipif(not is_internet_available(), reason="Requires internet connection"),
     pytest.mark.integration,
     pytest.mark.asyncio(loop_scope="module"),
+    pytest.mark.xdist_group("live_external_api"),
     pytest.mark.slow,  # API tests are inherently slow
 ]
 
