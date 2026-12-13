@@ -1,3 +1,5 @@
+"""Lint the Python and shell examples in the published documentation."""
+
 from __future__ import annotations
 
 import re
@@ -7,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from markdown import Markdown
+from mkdocs.config import load_config
 from pytest_examples import CodeExample, EvalExample, find_examples
 
 DOCS_DIR = Path(__file__).parent.parent / "docs"
@@ -23,7 +27,7 @@ def _is_excluded(example: CodeExample) -> bool:
 
 
 # Python code block validation via pytest-examples
-@pytest.mark.parametrize("example", find_examples("docs/"), ids=str)
+@pytest.mark.parametrize("example", list(find_examples("docs/")), ids=str)
 def test_docs_python_examples(example: CodeExample, eval_example: EvalExample) -> None:
     """Validate Python code blocks in documentation."""
     if _is_excluded(example):
@@ -31,6 +35,20 @@ def test_docs_python_examples(example: CodeExample, eval_example: EvalExample) -
     if example.prefix_settings().get("test") == "skip":
         pytest.skip("Marked as illustrative")
     eval_example.lint(example)
+
+
+def test_illustrative_examples_render_as_code() -> None:
+    """Render marked examples with the same Markdown extensions as the site."""
+    config = load_config(str(DOCS_DIR.parent / "mkdocs.yml"))
+    renderer = Markdown(extensions=config.markdown_extensions, extension_configs=config.mdx_configs)
+    marked_fence = re.compile(r"""^```[\w+-]+[^\n]*test=(["'])skip\1[^\n]*\n.*?^```[ \t]*$""", re.MULTILINE | re.DOTALL)
+    for path in sorted(DOCS_DIR.rglob("*.md")):
+        relative_path = path.relative_to(DOCS_DIR)
+        if any(part in _EXCLUDED_DIRS for part in relative_path.parts):
+            continue
+        for example in marked_fence.finditer(path.read_text(encoding="utf-8")):
+            rendered = renderer.reset().convert(example[0])
+            assert "<pre" in rendered, f"{relative_path} example did not render as a code block: {example[0].splitlines()[0]}"
 
 
 # Bash code block validation via shellcheck
@@ -97,12 +115,14 @@ def test_docs_bash_examples(block: BashBlock) -> None:
         pytest.skip("Empty block")
     if not _SHELLCHECK_PATH:
         pytest.skip("shellcheck not installed")
-    result = subprocess.run(
-        [_SHELLCHECK_PATH, "--shell=bash", "-"],
-        input=block.source,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    assert result.returncode == 0, f"shellcheck errors in {block.file}:{block.line}:\n{result.stdout}\n{result.stderr}"
+    try:
+        subprocess.run(
+            [_SHELLCHECK_PATH, "--shell=bash", "-"],
+            input=block.source,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+    except subprocess.CalledProcessError as error:
+        pytest.fail(f"shellcheck errors in {block.file}:{block.line}:\n{error.stdout}\n{error.stderr}")

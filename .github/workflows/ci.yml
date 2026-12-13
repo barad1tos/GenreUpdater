@@ -155,8 +155,9 @@ jobs:
             --cov=src \
             --cov-report=term-missing \
             --cov-report=xml \
-            --reruns 2 --reruns-delay 5 \
+            --reruns 2 --reruns-delay 15 \
             --only-rerun "ConnectionError|ClientConnectorError|Connection reset" \
+            --only-rerun 'ApiRequestError: \[musicbrainz\] failed after [0-9]+ attempts \(HTTP 503\):' \
             -x
 
       - name: Upload coverage
@@ -199,7 +200,7 @@ jobs:
         run: sudo apt-get install -y shellcheck
 
       - name: MkDocs build
-        run: uv run mkdocs build
+        run: uv run mkdocs build --strict
 
       - name: Validate code examples
         run: uv run pytest tests/test_docs.py -v -p no:xdist --override-ini="addopts="
