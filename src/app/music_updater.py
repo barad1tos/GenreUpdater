@@ -287,13 +287,13 @@ class MusicUpdater:
         """
         await self.year_service.run_restore_release_years(artist, album, threshold)
 
-    async def run_lock_year(self, artist: str, album: str, year: str) -> None:
-        """Write a year to an album and lock it (lock_year command)."""
-        await self.year_service.run_lock_year(artist, album, year)
+    async def run_lock_year(self, artist: str, album: str, year: str) -> bool:
+        """Return whether the album's year was locked."""
+        return await self.year_service.run_lock_year(artist, album, year)
 
-    async def run_unlock_year(self, artist: str, album: str) -> None:
-        """Remove an album's year lock (unlock_year command)."""
-        await self.year_service.run_unlock_year(artist, album)
+    async def run_unlock_year(self, artist: str, album: str) -> bool:
+        """Return whether an existing album year lock was removed."""
+        return await self.year_service.run_unlock_year(artist, album)
 
     async def _save_clean_results(self, changes_log: list[ChangeLogEntry]) -> None:
         """Save cleaning results to CSV and changes report.
@@ -500,7 +500,6 @@ class MusicUpdater:
             removed_count,
         )
 
-    # noinspection PyUnusedLocal
     async def run_main_pipeline(self, force: bool = False, fresh: bool = False) -> None:
         """Run the main update pipeline: clean names, update genres, update years.
 

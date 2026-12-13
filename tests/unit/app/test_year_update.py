@@ -11,7 +11,7 @@ import pytest
 from app.year_update import YearUpdateService
 from core.models.cache_types import LockSource
 from core.models.track_models import ChangeLogEntry, TrackDict
-from core.models.year_repair import _build_year_change_entry
+from core.models.year_repair import RevertTarget
 from tests.factories import create_test_app_config
 
 if TYPE_CHECKING:
@@ -912,7 +912,7 @@ class TestLockYear:
         mock_track_processor.fetch_tracks_async = AsyncMock(return_value=tracks)
         mock_year_retriever.write_album_year = AsyncMock(return_value=([], []))
 
-        await service.run_lock_year("In Flames", "Battles", "2019")
+        assert await service.run_lock_year("In Flames", "Battles", "2019") is True
 
         call = mock_year_retriever.write_album_year.await_args
         assert call is not None
@@ -925,7 +925,7 @@ class TestLockYear:
     async def test_a_bad_year_writes_nothing(self, service: YearUpdateService, mock_year_retriever: MagicMock, mock_year_locks: MagicMock) -> None:
         mock_year_retriever.write_album_year = AsyncMock()
 
-        await service.run_lock_year("A", "B", "19x")
+        assert await service.run_lock_year("A", "B", "19x") is False
 
         mock_year_retriever.write_album_year.assert_not_awaited()
         mock_year_locks.lock.assert_not_awaited()
@@ -936,7 +936,7 @@ class TestLockYear:
     ) -> None:
         mock_track_processor.fetch_tracks_async = AsyncMock(return_value=[])
 
-        await service.run_lock_year("A", "B", "2001")
+        assert await service.run_lock_year("A", "B", "2001") is False
 
         mock_year_locks.lock.assert_not_awaited()
 
@@ -948,8 +948,16 @@ class TestUnlockYear:
     async def test_unlock_reports_the_outcome(self, service: YearUpdateService, mock_year_locks: MagicMock, caplog: pytest.LogCaptureFixture) -> None:
         mock_year_locks.unlock = AsyncMock(return_value=False)
         with caplog.at_level(logging.WARNING):
-            await service.run_unlock_year("A", "B")
+            assert await service.run_unlock_year("A", "B") is False
         assert any("not locked" in record.message for record in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_unlock_returns_success(self, service: YearUpdateService, mock_year_locks: MagicMock) -> None:
+        mock_year_locks.unlock = AsyncMock(return_value=True)
+
+        assert await service.run_unlock_year("A", "B") is True
+
+        mock_year_locks.unlock.assert_awaited_once_with("A", "B")
 
 
 class TestCommandsLockWhatTheyWrite:
@@ -1137,12 +1145,15 @@ class TestLocksFollowTheYearStepsKey:
     """A lock is only useful under the key the year step reads: the album artist, not the track artist."""
 
     @pytest.mark.asyncio
-    async def test_revert_locks_the_album_artist_of_a_collaboration_track(self, service: YearUpdateService, mock_year_locks: MagicMock) -> None:
+    async def test_revert_locks_the_album_artist_of_a_collaboration_track(
+        self, service: YearUpdateService, mock_track_processor: MagicMock, mock_year_locks: MagicMock
+    ) -> None:
         track = TrackDict(id="1", name="T", artist="In Flames feat. Someone", album="Battles", year="2019", album_artist="In Flames")
-        entries = [_build_year_change_entry(track, "2016")]
+        mock_track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
+        mock_track_processor.update_track_async = AsyncMock(return_value=True)
+        target = RevertTarget(track_id="1", track_name="T", album="Battles", year_before_mgu="2016")
         with (
-            patch("app.year_update.repair_utils.build_revert_targets", return_value=[object()]),
-            patch("app.year_update.repair_utils.apply_year_reverts", AsyncMock(return_value=(1, 0, entries))),
+            patch("app.year_update.repair_utils.build_revert_targets", return_value=[target]),
             patch("app.year_update.save_changes_report"),
         ):
             await service.run_revert_years("In Flames feat. Someone", "Battles")
@@ -1289,6 +1300,6 @@ class TestUnlockYearFindsTheLock:
         )
 
         with caplog.at_level(logging.WARNING):
-            await service.run_unlock_year("In Flames feat. Someone", "Battles")
+            assert await service.run_unlock_year("In Flames feat. Someone", "Battles") is False
 
         assert any("locked under 'In Flames - Battles'" in record.message for record in caplog.records)

@@ -4,19 +4,11 @@ from __future__ import annotations
 
 import argparse
 
-# argparse has no public name for the subparsers action, and the runtime class is not generic
-# (only typeshed declares a type parameter), so the alias stays unsubscripted
-type _SubParsersAction = argparse._SubParsersAction
+from core.models.cache_types import is_lock_year
 
 
-def _add_clean_artist_command(subparsers: _SubParsersAction) -> None:
-    """Add a clean artist command."""
-    parser = subparsers.add_parser(
-        "clean_artist",
-        aliases=["clean"],
-        help="Clean track and album names for a specific artist",
-        description="Remove promotional text and clean metadata for all tracks by an artist",
-    )
+def _add_clean_artist_args(parser: argparse.ArgumentParser) -> None:
+    """Add arguments for the clean_artist command."""
     parser.add_argument(
         "--artist",
         required=True,
@@ -24,44 +16,24 @@ def _add_clean_artist_command(subparsers: _SubParsersAction) -> None:
     )
 
 
-def _add_update_years_command(subparsers: _SubParsersAction) -> None:
-    """Add update years command."""
-    parser = subparsers.add_parser(
-        "update_years",
-        aliases=["years"],
-        help="Update album years from external APIs",
-        description="Fetch missing album years from MusicBrainz and Discogs",
-    )
+def _add_update_years_args(parser: argparse.ArgumentParser) -> None:
+    """Add update years arguments."""
     parser.add_argument(
         "--artist",
         help="Artist name (optional, processes all if not specified)",
     )
 
 
-def _add_update_genres_command(subparsers: _SubParsersAction) -> None:
-    """Add update genres command."""
-    parser = subparsers.add_parser(
-        "update_genres",
-        aliases=["genres"],
-        help="Update genres for tracks",
-        description="Fetch and update genres from external APIs",
-    )
+def _add_update_genres_args(parser: argparse.ArgumentParser) -> None:
+    """Add update genres arguments."""
     parser.add_argument(
         "--artist",
         help="Update only specific artist's genres (optional, processes all if not specified)",
     )
 
 
-def _add_revert_years_command(subparsers: _SubParsersAction) -> None:
-    """Add revert years command."""
-    parser = subparsers.add_parser(
-        "revert_years",
-        aliases=["revert"],
-        help="Revert year changes for an artist (optionally per album)",
-        description=(
-            "Revert previously applied year updates. By default uses the latest changes_report.csv; you can also provide a backup CSV path."
-        ),
-    )
+def _add_revert_years_args(parser: argparse.ArgumentParser) -> None:
+    """Add revert years arguments."""
     parser.add_argument(
         "--artist",
         required=True,
@@ -79,43 +51,30 @@ def _add_revert_years_command(subparsers: _SubParsersAction) -> None:
     )
 
 
-def _add_lock_year_command(subparsers: _SubParsersAction) -> None:
-    """Add lock year command."""
-    parser = subparsers.add_parser(
-        "lock_year",
-        help="Write a year to an album and keep it: the year step never changes it again",
-        description=(
-            "Writes the year to every track of the album in Music.app and records the lock in csv/year_locks.csv. "
-            "Album artist or track artist; the lock is recorded under the album artist. unlock_year removes the lock."
-        ),
-    )
+def _parse_lock_year(value: str) -> str:
+    """Return a validated four-digit year from the command line."""
+    year = value.strip()
+    if not is_lock_year(year):
+        message = "expected a four-digit year"
+        raise argparse.ArgumentTypeError(message)
+    return year
+
+
+def _add_lock_year_args(parser: argparse.ArgumentParser) -> None:
+    """Add lock year arguments."""
     parser.add_argument("--artist", required=True, help="Album artist")
     parser.add_argument("--album", required=True, help="Album name")
-    parser.add_argument("--year", required=True, help="Year to write and keep (four digits)")
+    parser.add_argument("--year", required=True, type=_parse_lock_year, help="Year to write and keep (four digits)")
 
 
-def _add_unlock_year_command(subparsers: _SubParsersAction) -> None:
-    """Add unlock year command."""
-    parser = subparsers.add_parser(
-        "unlock_year",
-        help="Remove an album's year lock; the year step may change its year again",
-        description="Removes the album's row from csv/year_locks.csv. Music.app is not touched.",
-    )
+def _add_unlock_year_args(parser: argparse.ArgumentParser) -> None:
+    """Add unlock year arguments."""
     parser.add_argument("--artist", required=True, help="Album artist")
     parser.add_argument("--album", required=True, help="Album name")
 
 
-def _add_restore_release_years_command(subparsers: _SubParsersAction) -> None:
-    """Add restore release years command."""
-    parser = subparsers.add_parser(
-        "restore_release_years",
-        aliases=["restore"],
-        help="Restore year from Apple Music's release_year field",
-        description=(
-            "Find albums where 'year' differs dramatically from 'release_year' (Apple Music's read-only field) "
-            "and restore year to match release_year. Useful for fixing albums that received wrong reissue years."
-        ),
-    )
+def _add_restore_release_years_args(parser: argparse.ArgumentParser) -> None:
+    """Add restore release years arguments."""
     parser.add_argument(
         "--artist",
         required=False,
@@ -216,41 +175,73 @@ Examples:
         )
 
         # Clean artist command
-        _add_clean_artist_command(subparsers)
+        command_parser = subparsers.add_parser(
+            "clean_artist",
+            aliases=["clean"],
+            help="Clean track and album names for a specific artist",
+            description="Remove promotional text and clean metadata for all tracks by an artist",
+        )
+        _add_clean_artist_args(command_parser)
 
         # Update years command
-        _add_update_years_command(subparsers)
+        command_parser = subparsers.add_parser(
+            "update_years",
+            aliases=["years"],
+            help="Update album years from external APIs",
+            description="Fetch missing album years from MusicBrainz and Discogs",
+        )
+        _add_update_years_args(command_parser)
 
         # Update genres command
-        _add_update_genres_command(subparsers)
+        command_parser = subparsers.add_parser(
+            "update_genres",
+            aliases=["genres"],
+            help="Update genres for tracks",
+            description="Fetch and update genres from external APIs",
+        )
+        _add_update_genres_args(command_parser)
 
         # Revert years command
-        _add_revert_years_command(subparsers)
+        command_parser = subparsers.add_parser(
+            "revert_years",
+            aliases=["revert"],
+            help="Revert year changes for an artist (optionally per album)",
+            description=(
+                "Revert previously applied year updates. By default uses the latest changes_report.csv; you can also provide a backup CSV path."
+            ),
+        )
+        _add_revert_years_args(command_parser)
 
         # Restore release years command
-        _add_restore_release_years_command(subparsers)
+        command_parser = subparsers.add_parser(
+            "restore_release_years",
+            aliases=["restore"],
+            help="Restore year from Apple Music's release_year field",
+            description=(
+                "Find albums where 'year' differs dramatically from 'release_year' (Apple Music's read-only field) "
+                "and restore year to match release_year. Useful for fixing albums that received wrong reissue years."
+            ),
+        )
+        _add_restore_release_years_args(command_parser)
 
         # Year locks
-        _add_lock_year_command(subparsers)
-        _add_unlock_year_command(subparsers)
+        command_parser = subparsers.add_parser(
+            "lock_year",
+            help="Write a year to an album and keep it: the year step never changes it again",
+            description=(
+                "Writes the year to every track of the album in Music.app and records the lock in csv/year_locks.csv. "
+                "Album artist or track artist; the lock is recorded under the album artist. unlock_year removes the lock."
+            ),
+        )
+        _add_lock_year_args(command_parser)
+        command_parser = subparsers.add_parser(
+            "unlock_year",
+            help="Remove an album's year lock; the year step may change its year again",
+            description="Removes the album's row from csv/year_locks.csv. Music.app is not touched.",
+        )
+        _add_unlock_year_args(command_parser)
 
         # Verify database command
-        CLI._add_verify_database_command(subparsers)
-
-        # Verify pending command
-        CLI._add_verify_pending_command(subparsers)
-
-        # Batch commands
-        CLI._add_batch_command(subparsers)
-
-        # Rotate encryption keys command
-        CLI._add_rotate_keys_command(subparsers)
-
-        return parser
-
-    @staticmethod
-    def _add_verify_database_command(subparsers: _SubParsersAction) -> None:
-        """Add verify database command."""
         subparsers.add_parser(
             "verify_database",
             aliases=["verify-db"],
@@ -258,9 +249,7 @@ Examples:
             description="Check that all tracks in the database still exist in Music.app",
         )
 
-    @staticmethod
-    def _add_verify_pending_command(subparsers: _SubParsersAction) -> None:
-        """Add verify pending command."""
+        # Verify pending command
         subparsers.add_parser(
             "verify_pending",
             aliases=["pending"],
@@ -268,14 +257,28 @@ Examples:
             description="Retry fetching years for albums that previously failed",
         )
 
-    @staticmethod
-    def _add_batch_command(subparsers: _SubParsersAction) -> None:
-        """Add batch processing command."""
-        parser = subparsers.add_parser(
+        # Batch commands
+        command_parser = subparsers.add_parser(
             "batch",
             help="Process multiple artists from a file",
             description="Read artist names from a file and process them",
         )
+        CLI._add_batch_args(command_parser)
+
+        # Rotate encryption keys command
+        command_parser = subparsers.add_parser(
+            "rotate_keys",
+            aliases=["rotate-keys"],
+            help="Rotate encryption keys and re-encrypt all tokens",
+            description="Rotate the encryption key used for API tokens and re-encrypt all stored tokens",
+        )
+        CLI._add_rotate_keys_args(command_parser)
+
+        return parser
+
+    @staticmethod
+    def _add_batch_args(parser: argparse.ArgumentParser) -> None:
+        """Add batch processing arguments."""
         parser.add_argument(
             "--file",
             required=True,
@@ -289,14 +292,8 @@ Examples:
         )
 
     @staticmethod
-    def _add_rotate_keys_command(subparsers: _SubParsersAction) -> None:
-        """Add rotate encryption keys command."""
-        parser = subparsers.add_parser(
-            "rotate_keys",
-            aliases=["rotate-keys"],
-            help="Rotate encryption keys and re-encrypt all tokens",
-            description="Rotate the encryption key used for API tokens and re-encrypt all stored tokens",
-        )
+    def _add_rotate_keys_args(parser: argparse.ArgumentParser) -> None:
+        """Add rotate encryption keys arguments."""
         parser.add_argument(
             "--new-password",
             help="New password for key derivation (optional, will generate if not provided)",

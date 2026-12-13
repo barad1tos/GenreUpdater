@@ -440,7 +440,7 @@ class YearUpdateService:
             )
             self._console_logger.info("Restore changes report saved to %s", restore_path)
 
-    async def run_lock_year(self, artist: str, album: str, year: str) -> None:
+    async def run_lock_year(self, artist: str, album: str, year: str) -> bool:
         """Write `year` to the album's tracks and lock the album so the year step defends it.
 
         Args:
@@ -448,17 +448,20 @@ class YearUpdateService:
             album: Album name (its cleaned form is matched too)
             year: Four-digit year
 
+        Returns:
+            Whether the album's year was locked.
+
         Raises:
             OSError: The lock file could not be written; nothing was written to Music.app
         """
         year = year.strip()
         if not is_lock_year(year):
             self._console_logger.error("lock_year needs a four-digit year, got '%s'", year, extra=PLAIN_TEXT)
-            return
+            return False
         album_tracks = await self._album_tracks(artist, album)
         if not album_tracks:
             self._console_logger.warning("No tracks found for '%s - %s'; nothing locked", artist, album, extra=PLAIN_TEXT)
-            return
+            return False
         # The lock goes first: a write that fails after it is repaired by the next run's lock restore, and a lock that fails writes nothing.
         # It is read under the key the year step groups by: the album artist and the album's name in the library
         for group_artist, group_album in sorted({(album_group_artist(track), (track.album or "").strip()) for track in album_tracks}):
@@ -480,18 +483,27 @@ class YearUpdateService:
         if changes:
             lock_report_path = get_full_log_path(self._config, "changes_lock_file", "csv/changes_lock.csv")
             save_changes_report(changes=changes, file_path=lock_report_path, console_logger=self._console_logger, error_logger=self._error_logger)
+        return True
 
-    async def run_unlock_year(self, artist: str, album: str) -> None:
+    async def run_unlock_year(self, artist: str, album: str) -> bool:
         """Remove the album's lock; Music.app is not touched.
 
         The typed name is tried as given and cleaned; when neither is locked, the locks on an album of that name under
         another artist are named, since locks are keyed by the album artist.
+
+        Args:
+            artist: Album artist.
+            album: Album name.
+
+        Returns:
+            Whether an existing lock was removed.
+
         """
         _, cleaned_album = clean_names(artist, "", album, config=self._config, console_logger=self._console_logger, error_logger=self._error_logger)
         for candidate in dict.fromkeys((album, cleaned_album)):
             if await self._year_locks.unlock(artist, candidate):
                 self._console_logger.info("'%s - %s' unlocked; the year step may change it again", artist, candidate, extra=PLAIN_TEXT)
-                return
+                return True
         wanted = {album.strip().casefold(), cleaned_album.strip().casefold()}
         elsewhere = [lock for lock in self._year_locks.all_locks() if lock.album.casefold() in wanted]
         for lock in elsewhere:
@@ -505,6 +517,7 @@ class YearUpdateService:
             )
         if not elsewhere:
             self._console_logger.warning("'%s - %s' is not locked", artist, album, extra=PLAIN_TEXT)
+        return False
 
     async def _album_tracks(self, artist: str, album: str) -> list[TrackDict]:
         """Return the artist's tracks whose album is `album`, by its given or cleaned name."""
