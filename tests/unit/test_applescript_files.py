@@ -13,6 +13,7 @@ from core.apple_script_names import (
     ASK_YEAR_DRIFT,
     BATCH_UPDATE_TRACKS,
     FETCH_TRACK_IDS,
+    FETCH_TRACK_LOCATIONS,
     FETCH_TRACKS,
     FETCH_TRACKS_BY_IDS,
     NOTIFY_YEAR_CHANGES,
@@ -67,7 +68,17 @@ def test_the_id_read_uses_the_separators_the_parser_splits_on() -> None:
 
 @pytest.mark.skipif(OSACOMPILE is None, reason="osacompile is macOS only")
 @pytest.mark.parametrize(
-    "name", [ASK_YEAR_DRIFT, NOTIFY_YEAR_CHANGES, FETCH_TRACK_IDS, FETCH_TRACKS, FETCH_TRACKS_BY_IDS, UPDATE_PROPERTY, BATCH_UPDATE_TRACKS]
+    "name",
+    [
+        ASK_YEAR_DRIFT,
+        NOTIFY_YEAR_CHANGES,
+        FETCH_TRACK_IDS,
+        FETCH_TRACK_LOCATIONS,
+        FETCH_TRACKS,
+        FETCH_TRACKS_BY_IDS,
+        UPDATE_PROPERTY,
+        BATCH_UPDATE_TRACKS,
+    ],
 )
 def test_scripts_compile(name: str, tmp_path: Path) -> None:
     assert OSACOMPILE is not None
@@ -97,6 +108,29 @@ end readIDs
     result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
 
     assert result.stdout.startswith("ERROR:Music.app track IDs changed")
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize("observed_ids", ['{"FIRST", "SECOND"}', '{"SECOND", "FIRST"}'], ids=["stable", "reordered"])
+def test_file_location_read_checks_id_order(observed_ids: str) -> None:
+    """Preserve exact paths and reject identities that changed at the same column length."""
+    source = (SCRIPTS / FETCH_TRACK_LOCATIONS).read_text(encoding="utf-8")
+    fixtures = {
+        "a reference to (every file track of library playlist 1)": "{}",
+        "{persistent ID, location} of fileTracks": (
+            '{{"FIRST", "SECOND"}, {"/Music/a%1D" & (ASCII character 29) & (ASCII character 30) & ".mp3 ", missing value}}'
+        ),
+        "persistent ID of fileTracks": observed_ids,
+        "POSIX path of fileLocation": "fileLocation",
+    }
+    for native_read, fixture in fixtures.items():
+        assert native_read in source
+        source = source.replace(native_read, fixture)
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    expected = f"FIRST{FIELD_SEPARATOR}/Music/a%251D%1D%1E.mp3 " if observed_ids.startswith('{"FIRST"') else "ERROR:FILE_TRACKS_CHANGED_DURING_READ"
+    assert result.stdout.removesuffix("\n") == expected
 
 
 @pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")

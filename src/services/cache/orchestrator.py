@@ -22,12 +22,14 @@ from core.models.protocols import CacheableKey, CacheableValue, CacheServiceProt
 from core.run_tracking import IncrementalRunTracker
 from services.cache.album_cache import AlbumCacheService
 from services.cache.api_cache import ApiCacheService
+from services.cache.cache_config import CacheContentType, CacheEvent, CacheEventType
+from services.cache.fingerprint import FingerprintGenerator
 from services.cache.generic_cache import GenericCacheService
 from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from core.models.cache_types import AlbumCacheEntry
     from core.models.track_models import AppConfig, CachedApiResult, TrackDict
@@ -53,6 +55,8 @@ class CacheOrchestrator(CacheServiceProtocol):
         self.album_service: AlbumCacheService = AlbumCacheService(config, logger)
         self.api_service: ApiCacheService = ApiCacheService(config, logger)
         self.generic_service: GenericCacheService = GenericCacheService(config, logger)
+        self._fingerprint_generator = FingerprintGenerator(self.logger)
+        self.api_service.event_manager.register_event_handler(CacheEventType.FINGERPRINT_CHANGED, self._handle_fingerprint_changed)
 
         # Service mapping for routing
         self._services = {
@@ -170,6 +174,54 @@ class CacheOrchestrator(CacheServiceProtocol):
         return self.generic_service.get(key_data)
 
     # Unified Cache Operations
+
+    def refresh_track_fingerprints(
+        self, tracks: Sequence[TrackDict], locations: dict[str, str], previous_fingerprints: dict[str, str]
+    ) -> dict[str, str]:
+        """Publish new and changed local path fingerprints to the track metadata cache.
+
+        Args:
+            tracks: Tracks from the completed scan
+            locations: POSIX paths returned by Music.app, keyed by persistent ID
+            previous_fingerprints: Last observed local fingerprints, keyed by persistent ID
+
+        Returns:
+            Fingerprints to persist, including prior values for tracks with an unavailable path
+        """
+        if not self.api_service.cache_config.should_use_fingerprint_validation(CacheContentType.TRACK_METADATA):
+            return previous_fingerprints
+
+        fingerprints: dict[str, str] = {}
+        for track in tracks:
+            previous = previous_fingerprints.get(track.id, "")
+            if previous and not self._fingerprint_generator.validate_fingerprint(previous):
+                self.logger.warning("Invalid fingerprint in snapshot metadata for track %s", track.id)
+                previous = ""
+            location = locations.get(track.id)
+            if not location:
+                if previous:
+                    fingerprints[track.id] = previous
+                continue
+            fingerprint = self._fingerprint_generator.generate_track_fingerprint({"persistent_id": track.id, "location": location})
+            fingerprints[track.id] = fingerprint
+            if fingerprint != previous:
+                self.api_service.event_manager.emit_event(
+                    CacheEvent(
+                        CacheEventType.FINGERPRINT_CHANGED,
+                        track_id=track.id,
+                        fingerprint=fingerprint,
+                        metadata={"artist": track.artist, "original_artist": track.original_artist, "album_artist": track.album_artist},
+                    )
+                )
+        return fingerprints
+
+    def _handle_fingerprint_changed(self, event: CacheEvent) -> None:
+        """Invalidate artist views of a moved file; the current scan supplies the full-library view."""
+        if not event.metadata or not self.api_service.event_manager.should_invalidate_for_event(CacheContentType.TRACK_METADATA, event):
+            return
+        artists = {artist for key in ("artist", "original_artist", "album_artist") if isinstance(artist := event.metadata.get(key), str) and artist}
+        for artist in artists:
+            self.generic_service.invalidate(f"tracks_{artist}")
 
     async def invalidate_for_track(self, track: TrackDict) -> None:
         """Invalidate all cache entries related to a track.

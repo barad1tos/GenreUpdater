@@ -121,7 +121,7 @@ class SmartCacheConfig:
             CacheContentType.TRACK_METADATA: CachePolicy(
                 content_type=CacheContentType.TRACK_METADATA,
                 ttl_seconds=self.INFINITE_TTL,
-                invalidation_strategy=InvalidationStrategy.EVENT_DRIVEN,
+                invalidation_strategy=InvalidationStrategy.HYBRID,
                 max_size_mb=100,
                 description="Media library tracks - persistent until track is removed or modified",
             ),

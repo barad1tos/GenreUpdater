@@ -8,6 +8,7 @@ This module handles track caching operations including:
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -48,6 +49,7 @@ class TrackCacheManager:
         self.snapshot_service = snapshot_service
         self.console_logger = console_logger
         self._current_time_func = current_time_func or (lambda: datetime.now(UTC))
+        self._snapshot_write_lock = asyncio.Lock()
 
     def _current_time(self) -> datetime:
         """Get current UTC time."""
@@ -148,6 +150,7 @@ class TrackCacheManager:
         *,
         library_mtime_override: datetime | None = None,
         full_scan: bool = False,
+        file_locations: dict[str, str] | None = None,
     ) -> None:
         """Persist the latest snapshot, metadata, and delta state.
 
@@ -156,6 +159,9 @@ class TrackCacheManager:
         max_age_hours can expire a snapshot that only incremental runs have touched, and the weekly scan is measured
         from the last full one.
 
+        A full scan compares local file fingerprints and invalidates changed track metadata before the snapshot write.
+        Incremental writes preserve the last observed fingerprints in snapshot metadata.
+
         Args:
             tracks: Full list of tracks to save
             processed_track_ids: Optional list of track IDs that were processed in this delta
@@ -163,16 +169,42 @@ class TrackCacheManager:
                 instead of the current mtime. This should be captured BEFORE fetching tracks
                 to prevent race conditions where new tracks are added during the fetch.
             full_scan: True when the tracks come from a full read of the library
+            file_locations: Local paths by persistent ID from a full scan, or None when unavailable
         """
         if self.snapshot_service is None or not self.snapshot_service.is_enabled():
             return
 
-        snapshot_hash = await self.snapshot_service.save_snapshot(tracks)
+        async with self._snapshot_write_lock:
+            await self._write_snapshot_state(
+                self.snapshot_service,
+                tracks,
+                processed_track_ids,
+                library_mtime_override=library_mtime_override,
+                full_scan=full_scan,
+                file_locations=file_locations,
+            )
+
+    async def _write_snapshot_state(
+        self,
+        snapshot_service: LibrarySnapshotServiceProtocol,
+        tracks: list[TrackDict],
+        processed_track_ids: Sequence[str] | None,
+        *,
+        library_mtime_override: datetime | None,
+        full_scan: bool,
+        file_locations: dict[str, str] | None,
+    ) -> None:
+        """Compare fingerprints, then persist the snapshot and its metadata and delta."""
+        existing_metadata = await snapshot_service.get_snapshot_metadata()
+        fingerprints = existing_metadata.track_fingerprints if existing_metadata is not None else {}
+        if full_scan and file_locations is not None:
+            fingerprints = self.cache_service.refresh_track_fingerprints(tracks, file_locations, fingerprints)
+
+        snapshot_hash = await snapshot_service.save_snapshot(tracks)
         current_time = self._current_time()
         # Use override if provided (captured before fetch), otherwise get current mtime
-        library_mtime = library_mtime_override or await self.snapshot_service.get_library_mtime()
+        library_mtime = library_mtime_override or await snapshot_service.get_library_mtime()
 
-        existing_metadata = await self.snapshot_service.get_snapshot_metadata()
         if full_scan or existing_metadata is None:
             last_full_scan = current_time
             last_force_scan_time = current_time.isoformat() if full_scan else None
@@ -186,13 +218,14 @@ class TrackCacheManager:
             track_count=len(tracks),
             snapshot_hash=snapshot_hash,
             last_force_scan_time=last_force_scan_time,
+            track_fingerprints=fingerprints,
         )
-        await self.snapshot_service.update_snapshot_metadata(metadata)
+        await snapshot_service.update_snapshot_metadata(metadata)
 
-        if not self.snapshot_service.is_delta_enabled():
+        if not snapshot_service.is_delta_enabled():
             return
 
-        delta_cache = await self.snapshot_service.load_delta()
+        delta_cache = await snapshot_service.load_delta()
         if delta_cache is None:
             delta_cache = LibraryDeltaCache(last_run=current_time)
 
@@ -200,7 +233,7 @@ class TrackCacheManager:
         if processed_track_ids and (ids_as_str := [str(track_id) for track_id in processed_track_ids if str(track_id)]):
             delta_cache.add_processed_ids(ids_as_str)
 
-        await self.snapshot_service.save_delta(delta_cache)
+        await snapshot_service.save_delta(delta_cache)
 
     def can_use_snapshot(self) -> bool:
         """Check if snapshot service is available and enabled."""

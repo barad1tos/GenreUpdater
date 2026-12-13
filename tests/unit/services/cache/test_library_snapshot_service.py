@@ -241,8 +241,12 @@ def test_metadata_serialization_roundtrip() -> None:
         library_mtime=now - timedelta(minutes=1),
         track_count=42,
         snapshot_hash="deadbeef",
+        track_fingerprints={"00000000000000A1": "a" * 64},
     )
-    assert LibraryCacheMetadata.from_dict(metadata.to_dict()) == metadata
+    payload = metadata.to_dict()
+    assert LibraryCacheMetadata.from_dict(payload) == metadata
+    payload.pop("track_fingerprints")
+    assert LibraryCacheMetadata.from_dict(payload).track_fingerprints == {}
 
 
 @pytest.mark.asyncio

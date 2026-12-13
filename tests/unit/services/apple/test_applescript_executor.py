@@ -10,16 +10,19 @@ import asyncio
 import errno
 import logging
 import subprocess
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from core.apple_script_names import (
     FETCH_TRACK_IDS,
+    FETCH_TRACK_LOCATIONS,
     FETCH_TRACKS,
     UPDATE_PROPERTY,
 )
 from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
+from services.apple.applescript_client import AppleScriptClient
 from services.apple.applescript_executor import (
     ERRNO_CONNECTION_REFUSED,
     ERRNO_CONNECTION_TIMED_OUT,
@@ -28,6 +31,8 @@ from services.apple.applescript_executor import (
     AppleScriptExecutionError,
     AppleScriptExecutor,
 )
+from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
 
 
 # AppleScriptExecutionError
@@ -47,7 +52,7 @@ class TestAppleScriptExecutionError:
         assert err.errno == 110
 
     def test_no_errno_when_none(self) -> None:
-        err = AppleScriptExecutionError("fail", "script", errno_code=None)
+        err = AppleScriptExecutionError("fail", "script")
         assert err.errno is None
 
     def test_message_accessible(self) -> None:
@@ -94,6 +99,30 @@ class TestLogScriptSuccess:
     def test_update_property_logs_debug(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
         label = f"{UPDATE_PROPERTY} year=2020"
         executor.log_script_success(label, "OK", 0.5)
+        mock_console_logger.debug.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_client_returns_location_output_without_logging_the_path(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Exercise the client preview separately from the executor's log formatting."""
+        for script in (UPDATE_PROPERTY, FETCH_TRACKS, FETCH_TRACK_LOCATIONS):
+            (tmp_path / script).write_text("-- fixture", encoding="utf-8")
+        config = create_test_app_config(apple_scripts_dir=str(tmp_path))
+        client = AppleScriptClient(config=config, analytics=MockAnalytics())
+        await client.initialize()
+        output = "A1\x1e/Music/synthetic-private-path.mp3\n"
+
+        with caplog.at_level(logging.DEBUG), patch.object(AppleScriptExecutor, "run_osascript", AsyncMock(return_value=output)):
+            result = await client.run_script(FETCH_TRACK_LOCATIONS)
+
+        assert result == output
+        assert "Result length" in caplog.text
+        assert "synthetic-private-path" not in caplog.text
+
+    def test_location_output_stays_private_even_when_malformed(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
+        """The script label protects paths even if output no longer contains separators."""
+        executor.log_script_success(FETCH_TRACK_LOCATIONS, "/private/synthetic-test-path.mp3", 0.5)
+
+        assert "synthetic-test-path" not in str(mock_console_logger.mock_calls)
         mock_console_logger.debug.assert_called_once()
 
     def test_track_data_logs_track_count(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
@@ -184,7 +213,7 @@ class TestExecuteSubprocessSuccess:
     @pytest.mark.asyncio
     async def test_returns_stdout_on_success(self, executor: AppleScriptExecutor) -> None:
         """Successful execution returns decoded stdout."""
-        mock_proc = _make_mock_process(returncode=0, stdout=b"hello world")
+        mock_proc = _make_mock_process(stdout=b"hello world")
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             result = await executor._execute_subprocess(["osascript"], "test_label", 30.0)
@@ -194,7 +223,7 @@ class TestExecuteSubprocessSuccess:
     @pytest.mark.asyncio
     async def test_logs_success(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
         """Successful execution calls log_script_success."""
-        mock_proc = _make_mock_process(returncode=0, stdout=b"ok")
+        mock_proc = _make_mock_process(stdout=b"ok")
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             await executor._execute_subprocess(["osascript"], "simple_script", 30.0)
@@ -204,7 +233,7 @@ class TestExecuteSubprocessSuccess:
     @pytest.mark.asyncio
     async def test_calls_cleanup_on_success(self, executor: AppleScriptExecutor) -> None:
         """Finally block calls cleanup_process even on success."""
-        mock_proc = _make_mock_process(returncode=0, stdout=b"ok")
+        mock_proc = _make_mock_process(stdout=b"ok")
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             await executor._execute_subprocess(["osascript"], "test_label", 30.0)
@@ -219,7 +248,7 @@ class TestExecuteSubprocessStderr:
     @pytest.mark.asyncio
     async def test_stderr_logged_as_warning(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
         """Stderr output is logged as a warning."""
-        mock_proc = _make_mock_process(returncode=0, stdout=b"ok", stderr=b"some warning")
+        mock_proc = _make_mock_process(stdout=b"ok", stderr=b"some warning")
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             result = await executor._execute_subprocess(["osascript"], "test_label", 30.0)
@@ -252,7 +281,7 @@ class TestExecuteSubprocessNonZeroReturn:
     @pytest.mark.asyncio
     async def test_non_zero_without_stderr_uses_return_code(self, executor: AppleScriptExecutor) -> None:
         """Non-zero return code with empty stderr uses return code in message."""
-        mock_proc = _make_mock_process(returncode=2, stderr=b"")
+        mock_proc = _make_mock_process(returncode=2)
 
         with (
             patch("asyncio.create_subprocess_exec", return_value=mock_proc),

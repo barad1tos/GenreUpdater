@@ -15,7 +15,7 @@ from core.models.track_models import CachedApiResult, TrackDict
 from core.tracks.track_delta import TrackState
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Sequence
 
     from core.models.protocols import (
         AppleScriptClientProtocol,
@@ -391,6 +391,13 @@ class MockCacheService:
         """Record track invalidation event for assertions."""
         key = f"invalidate:{track.id}"
         self.storage[key] = track
+
+    @staticmethod
+    def refresh_track_fingerprints(
+        _tracks: Sequence[TrackDict], _locations: dict[str, str], previous_fingerprints: dict[str, str], /
+    ) -> dict[str, str]:
+        """Retain fingerprints in tests that use the cache double for other operations."""
+        return previous_fingerprints
 
     @staticmethod
     def generate_album_key(artist: str, album: str) -> str:

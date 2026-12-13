@@ -6,17 +6,21 @@ and updating track properties.
 
 from __future__ import annotations
 
+from asyncio import Lock
 from datetime import UTC, datetime
+from subprocess import SubprocessError
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 from core.models.cache_types import SNAPSHOT_VERSION
 from core.tracks.batch_fetcher import BatchTrackFetcher
 from core.tracks.cache_manager import TrackCacheManager
+from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
 from core.tracks.update_executor import TrackUpdateExecutor
 from core.utils.datetime_utils import datetime_to_applescript_timestamp
 from core.models.metadata_utils import parse_tracks
 from core.models.track_models import TrackDict
-from core.apple_script_names import FETCH_TRACKS, FETCH_TRACKS_BY_IDS, NO_TRACKS_FOUND
+from core.apple_script_names import FETCH_TRACK_LOCATIONS, FETCH_TRACKS, FETCH_TRACKS_BY_IDS, NO_TRACKS_FOUND
 from core.analytics_decorator import track_instance_method
 from core.models.validators import SecurityValidationError, SecurityValidator
 
@@ -27,6 +31,38 @@ if TYPE_CHECKING:
     from core.models.protocols import AnalyticsProtocol, AppleScriptClientProtocol, CacheServiceProtocol, LibrarySnapshotServiceProtocol
     from core.models.track_models import AppConfig
     from core.tracks.artist_renamer import ArtistRenamer
+
+
+def parse_track_locations(output: str) -> dict[str, str]:
+    """Parse Music.app's file-track projection without altering POSIX paths.
+
+    Args:
+        output: Script output with persistent IDs and escaped POSIX paths.
+
+    Returns:
+        Local paths keyed by persistent ID, or an empty mapping for an empty projection.
+
+    Raises:
+        ValueError: If the script reports a changed selection or sends malformed or repeated records.
+    """
+    payload = output.removesuffix("\n")
+    if not payload:
+        return {}
+    if payload == "ERROR:FILE_TRACKS_CHANGED_DURING_READ":
+        message = "Music.app file track selection changed during the read"
+        raise ValueError(message)
+
+    locations: dict[str, str] = {}
+    for record in payload.split(LINE_SEPARATOR):
+        track_id, separator, location = record.partition(FIELD_SEPARATOR)
+        if not track_id or not separator or not location.startswith("/") or FIELD_SEPARATOR in location:
+            message = "Malformed file location record from Music.app"
+            raise ValueError(message)
+        if track_id in locations:
+            message = "Repeated persistent ID in file locations from Music.app"
+            raise ValueError(message)
+        locations[track_id] = unquote(location, errors="strict")
+    return locations
 
 
 class TrackProcessor:
@@ -72,6 +108,7 @@ class TrackProcessor:
         self.dry_run_mode: str = ""
         self.dry_run_test_artists: set[str] = set()
         self.artist_renamer: ArtistRenamer | None = None
+        self._full_scan_lock = Lock()
 
         # Initialize cache manager for snapshot/cache operations
         self.cache_manager: TrackCacheManager = TrackCacheManager(
@@ -297,7 +334,19 @@ class TrackProcessor:
         library_mtime_override: datetime | None = None,
     ) -> None:
         """Persist the latest snapshot, metadata, and delta state; a full scan also stamps the scan times."""
-        await self.cache_manager.update_snapshot(tracks, processed_track_ids, full_scan=full_scan, library_mtime_override=library_mtime_override)
+        locations = await self._fetch_file_track_locations() if full_scan else None
+        await self.cache_manager.update_snapshot(
+            tracks, processed_track_ids, full_scan=full_scan, file_locations=locations, library_mtime_override=library_mtime_override
+        )
+
+    async def _fetch_file_track_locations(self) -> dict[str, str] | None:
+        """Read Music.app's local POSIX paths by persistent ID, or return None when the read failed."""
+        try:
+            output = await self.ap_client.run_script(FETCH_TRACK_LOCATIONS, timeout=self.config.applescript_timeouts.full_library_fetch)
+            return None if output is None else parse_track_locations(output)
+        except (OSError, SubprocessError, ValueError) as error:
+            self.error_logger.warning("Could not read file track locations for fingerprint validation: %s", error)
+            return None
 
     @staticmethod
     def _merge_tracks(existing: list[TrackDict], updates: list[TrackDict]) -> list[TrackDict]:
@@ -546,18 +595,20 @@ class TrackProcessor:
         Returns:
             List of all track dictionaries
         """
-        library_mtime = None
-        if self.snapshot_service is not None and self._can_use_snapshot(None) and not self.dry_run:
-            try:
-                library_mtime = await self.snapshot_service.get_library_mtime()
-            except FileNotFoundError as error:
-                self.console_logger.debug("Music library mtime unavailable before the scan: %s", error)
+        # Keep later full scans from persisting ahead of an earlier read on the same processor.
+        async with self._full_scan_lock:
+            library_mtime = None
+            if self.snapshot_service is not None and self._can_use_snapshot(None) and not self.dry_run:
+                try:
+                    library_mtime = await self.snapshot_service.get_library_mtime()
+                except FileNotFoundError as error:
+                    self.console_logger.debug("Music library mtime unavailable before the scan: %s", error)
 
-        return await self.batch_fetcher.fetch_all_tracks(
-            batch_size,
-            skip_snapshot_check=skip_snapshot_check,
-            library_mtime_override=library_mtime,
-        )
+            return await self.batch_fetcher.fetch_all_tracks(
+                batch_size,
+                skip_snapshot_check=skip_snapshot_check,
+                library_mtime_override=library_mtime,
+            )
 
     # Update Operations (delegated to TrackUpdateExecutor)
 

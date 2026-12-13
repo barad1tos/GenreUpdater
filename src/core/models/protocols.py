@@ -254,6 +254,12 @@ class CacheServiceProtocol(Protocol):
         """Invalidate caches impacted by a specific track update."""
         ...
 
+    def refresh_track_fingerprints(
+        self, tracks: Sequence[TrackDict], locations: dict[str, str], previous_fingerprints: dict[str, str], /
+    ) -> dict[str, str]:
+        """Compare local track locations and invalidate cached metadata before returning the new fingerprints."""
+        ...
+
     @staticmethod
     def generate_album_key(artist: str, album: str) -> str:
         """Generate a unique key for an artist/album pair.
