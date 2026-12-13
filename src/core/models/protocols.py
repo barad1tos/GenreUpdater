@@ -66,7 +66,6 @@ class YearLookupFailedError(YearLookupUnavailableError):
     """
 
 
-# noinspection PyMissingOrEmptyDocstring
 @runtime_checkable
 class CacheServiceProtocol(Protocol):
     """Protocol defining the interface for cache services.

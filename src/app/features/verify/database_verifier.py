@@ -37,7 +37,6 @@ if TYPE_CHECKING:
     from metrics import Analytics
 
 
-# noinspection PyTypeChecker
 class DatabaseVerifier:
     """Manages database verification and incremental run tracking.
 
