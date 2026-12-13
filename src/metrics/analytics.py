@@ -17,10 +17,12 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 from core.logger import get_shared_console
+from core.models.protocols import AnalyticsProtocol
 from metrics.change_reports import save_html_report
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
+    from contextlib import AbstractAsyncContextManager
 
     from core.models.track_models import AppConfig
     from rich.console import Console
@@ -65,7 +67,7 @@ class LoggerContainer:
         self.analytics = analytics_logger
 
 
-class Analytics:
+class Analytics(AnalyticsProtocol):
     """Tracks function performance, success rates, and execution patterns.
 
     Attributes:
@@ -206,23 +208,21 @@ class Analytics:
         Returns:
             Function result
 
-        Raises:
-            RuntimeError: If asyncio.run() fails for a reason other than being called from a running event loop
-
         Note:
-            Cannot be called from within an active event loop. If you need to call
-            a sync function from async context, call it directly or use an async wrapper.
+            Inside an active event loop, the function runs directly without tracking.
 
         """
         try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is None:
             return asyncio.run(self._wrapped_call(func, event_type, False, *args, **kwargs))
-        except RuntimeError as e:
-            if "cannot be called from a running event loop" in str(e):
-                func_name = _get_func_name(func)
-                self.console_logger.warning("Cannot track %s with asyncio.run() from within event loop; executing without tracking", func_name)
-                # Execute function directly without tracking to avoid blocking
-                return func(*args, **kwargs)
-            raise
+
+        func_name = _get_func_name(func)
+        self.console_logger.warning("Cannot track %s with asyncio.run() from within event loop; executing without tracking", func_name)
+        return func(*args, **kwargs)
 
     async def execute_wrapped_call(
         self,
@@ -359,12 +359,11 @@ class Analytics:
             self.console_logger.warning(msg)
 
     # Batch mode context manager
-    @asynccontextmanager
-    async def batch_mode(
+    def batch_mode(
         self,
         message: str = "Processing...",
         console: Console | None = None,
-    ) -> AsyncGenerator[Status]:
+    ) -> AbstractAsyncContextManager[Status]:
         """Context manager that suppresses console logging and shows a spinner instead.
 
         Use this when executing many tracked operations in a loop to avoid
@@ -374,8 +373,8 @@ class Analytics:
             message: Message to display next to the spinner
             console: Optional Rich Console instance
 
-        Yields:
-            Status: Rich object that can be updated with progress info
+        Returns:
+            Async context manager yielding a Rich Status object for progress updates
 
         Example:
             async with analytics.batch_mode("Fetching tracks...") as status:
@@ -383,6 +382,10 @@ class Analytics:
                     status.update(f"[cyan]Fetching batch {i+1}/{len(batches)}...[/cyan]")
                     await fetch_batch(batch)
         """
+        return self._track_batch(message, console)
+
+    @asynccontextmanager
+    async def _track_batch(self, message: str, console: Console | None) -> AsyncGenerator[Status]:
         _console = console or self._console
         self._suppress_console_logging = True
         self._batch_call_count = 0
