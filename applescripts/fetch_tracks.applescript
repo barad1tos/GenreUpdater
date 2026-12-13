@@ -2,7 +2,7 @@
     Optimized script for getting track parameters from the Music library.
 
     PERFORMANCE: Uses reference-based bulk property access instead of per-track iteration.
-    This provides ~2000x speedup for large libraries (37k tracks: 3 seconds vs ~2 hours).
+    Batch offsets refer to the live track list. Each property is read in bulk before slicing its column.
 
     KEY FEATURES:
     - Uses explicit separators (ASCII 30 for fields, ASCII 29 for lines)
@@ -46,6 +46,7 @@ on run argv
 	set fieldSeparator to ASCII character 30
 	set lineSeparator to ASCII character 29
 	set finalResult to {}
+	set isBatch to (selectedArtist is "" and batchLimit > 0)
 
 	tell application "Music"
 		-- Get a REFERENCE to tracks (not materialized list) for bulk property access
@@ -55,20 +56,9 @@ on run argv
 			else
 				set trackRef to a reference to (every track of library playlist 1 whose (artist is selectedArtist) or (album artist is selectedArtist))
 			end if
-		else if batchLimit > 0 then
-			-- Batch mode: get tracks from offset to offset+limit-1
-			set totalTracks to (count of tracks of library playlist 1)
-
-			if batchOffset > totalTracks then
-				return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & totalTracks
-			end if
-
-			set endIndex to batchOffset + batchLimit - 1
-			if endIndex > totalTracks then
-				set endIndex to totalTracks
-			end if
-
-			set trackRef to a reference to (tracks batchOffset thru endIndex of library playlist 1)
+		else if isBatch then
+			-- Music.app numeric track ranges can include deleted entries and fail with -1728.
+			set trackRef to a reference to (every track of library playlist 1)
 		else
 			if minDateAdded is not missing value then
 				set trackRef to a reference to (every track of library playlist 1 whose date added > minDateAdded)
@@ -77,15 +67,29 @@ on run argv
 			end if
 		end if
 
-		-- Get track count
-		set trackCount to count of trackRef
-		if trackCount = 0 then
-			return "NO_TRACKS_FOUND"
+		if isBatch then
+			try
+				set idList to persistent ID of trackRef
+			on error errMsg number errNum
+				if errNum is -1728 and (count of (every track of library playlist 1)) is 0 then
+					return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=0"
+				end if
+				error errMsg number errNum
+			end try
+			set liveCount to count of idList
+			if batchOffset < 1 or batchOffset > liveCount then
+				return "ERROR:OFFSET_OUT_OF_BOUNDS:offset=" & batchOffset & ":total=" & liveCount
+			end if
+			set pageEnd to batchOffset + batchLimit - 1
+			if pageEnd > liveCount then set pageEnd to liveCount
+			set trackCount to pageEnd - batchOffset + 1
+		else
+			set trackCount to count of trackRef
+			if trackCount = 0 then return "NO_TRACKS_FOUND"
+			set idList to persistent ID of trackRef
 		end if
 
-		-- BULK FETCH all properties at once (this is the major optimization)
-		-- Using reference allows fetching all N tracks' properties in a single Apple Event
-		set idList to persistent ID of trackRef
+		-- Fetch each column in one Apple Event rather than querying individual tracks.
 		set nameList to name of trackRef
 		set artistList to artist of trackRef
 		set albumArtistList to album artist of trackRef
@@ -100,6 +104,29 @@ on run argv
 		on error
 			set releaseDateList to {}
 		end try
+
+		if isBatch then
+			-- Validate the original columns before slicing, including growth outside this page.
+			set columnLengths to {count of nameList, count of artistList, count of albumArtistList, count of albumList, count of genreList, count of dateAddedList, count of modificationDateList, count of statusList, count of yearList}
+			repeat with columnLength in columnLengths
+				if (contents of columnLength) is not liveCount then return "ERROR:INCONSISTENT_TRACK_COLUMNS"
+			end repeat
+			set releaseCount to count of releaseDateList
+			if releaseCount is not 0 and releaseCount is not liveCount then return "ERROR:INCONSISTENT_TRACK_COLUMNS"
+			if (persistent ID of trackRef) is not idList then return "ERROR:LIBRARY_CHANGED_DURING_READ"
+
+			set idList to items batchOffset thru pageEnd of idList
+			set nameList to items batchOffset thru pageEnd of nameList
+			set artistList to items batchOffset thru pageEnd of artistList
+			set albumArtistList to items batchOffset thru pageEnd of albumArtistList
+			set albumList to items batchOffset thru pageEnd of albumList
+			set genreList to items batchOffset thru pageEnd of genreList
+			set dateAddedList to items batchOffset thru pageEnd of dateAddedList
+			set modificationDateList to items batchOffset thru pageEnd of modificationDateList
+			set statusList to items batchOffset thru pageEnd of statusList
+			set yearList to items batchOffset thru pageEnd of yearList
+			if releaseCount is not 0 then set releaseDateList to items batchOffset thru pageEnd of releaseDateList
+		end if
 
 		-- Loop through each track index and filter by status
 		repeat with idx from 1 to trackCount
@@ -140,11 +167,14 @@ on run argv
 
 					set end of finalResult to trackLine
 				end if
-			on error
-				-- Skip problematic tracks while continuing processing
+			on error errMsg number errNum
+				if isBatch then error errMsg number errNum
+				-- Keep partial results for non-paged reads.
 			end try
 		end repeat
 	end tell
+
+	if isBatch and finalResult is {} then return "EMPTY_TRACK_PAGE"
 
 	-- Join all the track lines into a single string for output
 	set oldDelimiters to AppleScript's text item delimiters

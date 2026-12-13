@@ -158,3 +158,47 @@ return statusText & ":" & (is_valid_cloud_status(statusText) as text)
     result = subprocess.run([OSASCRIPT, "-"], input=query + "\n\n".join(handlers), check=True, capture_output=True, text=True, timeout=10)
 
     assert result.stdout.strip() == "prerelease:true"
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(
+    ("names", "ending_ids", "expected"),
+    [
+        ('{"First", "Second", "Extra"}', '{"ONE", "TWO"}', "ERROR:INCONSISTENT_TRACK_COLUMNS"),
+        ('{"First", "Second"}', '{"TWO", "ONE"}', "ERROR:LIBRARY_CHANGED_DURING_READ"),
+    ],
+    ids=["extra-column-value-outside-page", "same-length-id-reorder"],
+)
+def test_batch_rejects_misaligned_live_columns(names: str, ending_ids: str, expected: str) -> None:
+    """Reject a changed library before page slicing can hide misaligned rows."""
+    source = (SCRIPTS / FETCH_TRACKS).read_text(encoding="utf-8")
+    source = source.replace("(a reference to (every track of library playlist 1))", '"fixture library"')
+    source = source.replace("a reference to (every track of library playlist 1)", '"fixture library"')
+    columns = {
+        "persistent ID": "my readIDs()",
+        "album artist": "{missing value, missing value}",
+        "modification date": "{missing value, missing value}",
+        "date added": "{missing value, missing value}",
+        "release date": "{}",
+        "cloud status": '{"subscription", "prerelease"}',
+        "name": names,
+        "artist": '{"Artist", "Artist"}',
+        "album": '{"Album", "Album"}',
+        "genre": '{"Rock", "Rock"}',
+        "year": "{2024, 2025}",
+    }
+    for name, values in columns.items():
+        source = source.replace(f"{name} of trackRef", values)
+    source += f"""
+property reads : 0
+
+on readIDs()
+    set reads to reads + 1
+    if reads = 1 then return {{"ONE", "TWO"}}
+    return {ending_ids}
+end readIDs
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-", "", "1", "1"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    assert result.stdout.strip() == expected

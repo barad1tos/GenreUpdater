@@ -19,4 +19,5 @@ NOTIFY_YEAR_CHANGES: str = "notify_year_changes.applescript"
 TRACK_DATA_SCRIPTS: tuple[str, ...] = (FETCH_TRACKS, FETCH_TRACKS_BY_IDS)
 
 # AppleScript output markers
+EMPTY_TRACK_PAGE: str = "EMPTY_TRACK_PAGE"
 NO_TRACKS_FOUND: str = "NO_TRACKS_FOUND"

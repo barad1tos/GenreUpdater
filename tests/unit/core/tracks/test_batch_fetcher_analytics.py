@@ -185,7 +185,7 @@ class TestRejectedTracks:
             console_logger=console_logger,
             error_logger=error_logger,
             config=config,
-            track_validator=lambda tracks: [track for track in tracks if track.id != rejected.id],
+            track_validator=lambda candidates: [track for track in candidates if track.id != rejected.id],
             artist_processor=AsyncMock(),
             snapshot_loader=AsyncMock(return_value=None),
             snapshot_persister=persister,
@@ -220,7 +220,7 @@ class TestRejectedMissedTracks:
         mock_ap_client.fetch_all_track_ids = AsyncMock(return_value=[kept.id, rejected.id])
         persister = AsyncMock()
         fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config, missed_track_fetcher=AsyncMock(return_value=[rejected]))
-        fetcher._track_validator = lambda tracks: [track for track in tracks if track.id != rejected.id]
+        fetcher._track_validator = lambda candidates: [track for track in candidates if track.id != rejected.id]
         fetcher._snapshot_persister = persister
         fetcher._can_use_snapshot = lambda _artist: True
 
@@ -397,6 +397,32 @@ class TestFetchTracksRawFallback:
             await fetcher._fetch_tracks_in_batches_raw(100)
 
             mock_console.status.assert_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("suffix", ["", "\n", "\r\n"])
+    async def test_continues_past_filtered_page(
+        self,
+        mock_ap_client: MagicMock,
+        mock_cache_service: MagicMock,
+        loggers: tuple[logging.Logger, logging.Logger],
+        config: AppConfig,
+        suffix: str,
+    ) -> None:
+        """A filtered page advances to the next live positions until the offset reaches the end."""
+        fetcher = create_batch_fetcher(mock_ap_client, mock_cache_service, loggers, config)
+        mock_ap_client.run_script = AsyncMock(
+            side_effect=[
+                *[f"EMPTY_TRACK_PAGE{suffix}"] * 5,
+                "501\x1eTrack\x1eArtist\x1e\x1eAlbum\x1eRock\x1e2024-01-01",
+                "ERROR:OFFSET_OUT_OF_BOUNDS:offset=601:total=501",
+            ],
+        )
+
+        tracks = await fetcher._fetch_tracks_in_batches_raw(100)
+
+        assert [track.id for track in tracks] == ["501"]
+        expected = [[str(offset), "100"] for offset in range(1, 602, 100)]
+        assert [call.args[1][1:] for call in mock_ap_client.run_script.await_args_list] == expected
 
 
 class TestProcessSingleBatch:

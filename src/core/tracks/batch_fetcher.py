@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 from core.logger import get_shared_console
 from core.models.metadata_utils import parse_tracks
 from core.tracks.track_delta import LINE_SEPARATOR
-from core.apple_script_names import FETCH_TRACKS, NO_TRACKS_FOUND
+from core.apple_script_names import EMPTY_TRACK_PAGE, FETCH_TRACKS, NO_TRACKS_FOUND
 
 if TYPE_CHECKING:
     import logging
@@ -128,9 +128,8 @@ class BatchTrackFetcher:
     async def _fetch_missed_tracks(self, batched_tracks: list[TrackDict]) -> tuple[list[TrackDict], bool]:
         """Fetch the tracks Music.app lists that no batch returned.
 
-        Index ranges also count deleted tracks, so they drift from the library's track order and the last tracks
-        of the library fall past the final batch; a batch that failed and stopped the loop leaves the rest of the
-        library unread as well. Missed tracks are read one persistent ID lookup at a time, so a large gap is slow.
+        The library can change between pages, and a failed page can leave tracks unread.
+        Reading those tracks by persistent ID recovers missing rows before saving the snapshot.
 
         Args:
             batched_tracks: Tracks the batches returned
@@ -340,9 +339,13 @@ class BatchTrackFetcher:
                 return None
             self.error_logger.error("Batch %d AppleScript error: %s", batch_number, raw_output)
             return None
-        if raw_output == NO_TRACKS_FOUND:
+        marker = raw_output.rstrip("\r\n")
+        if marker == NO_TRACKS_FOUND:
             self.console_logger.info("Batch %d: no tracks found", batch_number)
             return None
+        if marker == EMPTY_TRACK_PAGE:
+            self.console_logger.debug("Batch %d: page has no eligible tracks, continuing", batch_number)
+            return [], True, False
 
         # Parse the batch
         batch_tracks = parse_tracks(raw_output, self.error_logger)

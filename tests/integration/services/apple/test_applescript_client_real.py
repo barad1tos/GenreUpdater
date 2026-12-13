@@ -182,6 +182,62 @@ class TestRunScriptFile:
         assert result.strip() == NO_TRACKS_FOUND
 
 
+def _music_track_ids() -> list[str]:
+    """Read the live library order without using Music.app's numeric track ranges."""
+    result = subprocess.run(
+        [
+            "/usr/bin/osascript",
+            "-e",
+            """
+            tell application "Music"
+                set AppleScript's text item delimiters to linefeed
+                return (persistent ID of every track of library playlist 1) as text
+            end tell
+            """,
+        ],
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=15,
+    )
+    return result.stdout.split()
+
+
+@pytest.mark.asyncio
+async def test_music_app_pages_match_live_track_order(error_logger: logging.Logger) -> None:
+    """Page offsets match live entries, including filtered and trailing positions."""
+    live_ids = _music_track_ids()
+    assert live_ids, "This integration test needs a populated Music.app library"
+    scripts_dir = Path(__file__).resolve().parents[4] / "applescripts"
+    config = create_test_app_config(apple_scripts_dir=str(scripts_dir))
+    client = AppleScriptClient(config=config, analytics=MockAnalytics())
+    await client.initialize()
+    states = await client.fetch_all_track_states(timeout=30)
+    assert states
+
+    for offset, count in ((1, 500), (max(1, len(live_ids) - 8), 30)):
+        output = await client.run_script(FETCH_TRACKS, ["", str(offset), str(count)], timeout=30)
+        assert output
+        expected = [track_id for track_id in live_ids[offset - 1 : offset - 1 + count] if track_id in states]
+        if expected:
+            tracks = parse_tracks(output, error_logger)
+            assert [track.id for track in tracks] == expected
+            assert all((track.year or "", track.track_status) == (states[track.id].year, states[track.id].status) for track in tracks)
+        else:
+            assert output.strip() == "EMPTY_TRACK_PAGE"
+
+    for position, track_id in enumerate(live_ids, start=1):
+        if track_id not in states:
+            output = await client.run_script(FETCH_TRACKS, ["", str(position), "1"], timeout=30)
+            assert output is not None
+            assert output.strip() == "EMPTY_TRACK_PAGE"
+            break
+
+    end = await client.run_script(FETCH_TRACKS, ["", str(len(live_ids) + 1), "50"], timeout=30)
+    assert end is not None
+    assert end.startswith("ERROR:OFFSET_OUT_OF_BOUNDS:")
+
+
 @pytest.mark.asyncio
 async def test_music_app_prerelease_contract(console_logger: logging.Logger, error_logger: logging.Logger) -> None:
     """Read the native enum, refresh one track by ID and run its read-only prerelease policy."""
@@ -219,6 +275,12 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
         assert len(tracks) == 1
         assert tracks[0].id == track_id
 
+        page_offset = _music_track_ids().index(track_id) + 1
+        page_output = await applescript_client.run_script(FETCH_TRACKS, ["", str(page_offset), "1"], timeout=30)
+        assert page_output
+        paged_tracks = parse_tracks(page_output, error_logger)
+        assert [track.id for track in paged_tracks if is_prerelease_status(track.track_status)] == [track_id]
+
         artist = tracks[0].artist or tracks[0].album_artist
         assert artist
         artist_output = await applescript_client.run_script(FETCH_TRACKS, [artist], timeout=20)
@@ -233,6 +295,6 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
             pending_verification=pending,
             prerelease_recheck_days=7,
         )
-        assert await handler.handle_prerelease_tracks(tracks[0].artist, tracks[0].album, tracks) == (False, [])
+        assert await handler.handle_prerelease_tracks(paged_tracks[0].artist, paged_tracks[0].album, paged_tracks) == (False, [])
         assert len(pending.marked_albums) == 1
         assert pending.marked_albums[0][2] == "prerelease"
