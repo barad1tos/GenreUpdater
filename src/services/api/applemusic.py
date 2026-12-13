@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
-from services.api.api_base import BaseApiClient
+from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ if TYPE_CHECKING:
     import logging
 
     from metrics.analytics import Analytics
-    from services.api.api_base import ScoredRelease
     from services.api.year_scoring import ArtistContext
     from collections.abc import Callable, Coroutine
 
@@ -171,7 +170,7 @@ class AppleMusicClient(BaseApiClient):
                 )
                 continue
             self.console_logger.debug("Scored iTunes Release: '%s' (%s) Score: %.2f", record["title"], record["year"], score)
-            scored_releases.append({**record, "score": score})
+            scored_releases.append(ScoredRelease(**{**record, "score": score}))
         return scored_releases
 
     async def _try_lookup_fallback(

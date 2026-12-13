@@ -173,28 +173,26 @@ class TestEventDrivenCacheManager:
 
     def test_multiple_handlers(self) -> None:
         """Test multiple handlers for same event."""
-        call_count = 0
+        handler_calls: list[CacheEvent] = []
 
-        def handler1(_event: CacheEvent) -> None:
-            """First test handler that increments counter."""
-            nonlocal call_count
-            call_count += 1
+        def first_handler(first_event: CacheEvent) -> None:
+            """Record the first handler's delivery."""
+            handler_calls.append(first_event)
 
-        def handler2(_event: CacheEvent) -> None:
-            """Second test handler that increments counter."""
-            nonlocal call_count
-            call_count += 1
+        def second_handler(second_event: CacheEvent) -> None:
+            """Record the second handler's delivery."""
+            handler_calls.append(second_event)
 
         # Register multiple handlers
-        self.manager.register_event_handler(CacheEventType.TRACK_REMOVED, handler1)
-        self.manager.register_event_handler(CacheEventType.TRACK_REMOVED, handler2)
+        self.manager.register_event_handler(CacheEventType.TRACK_REMOVED, first_handler)
+        self.manager.register_event_handler(CacheEventType.TRACK_REMOVED, second_handler)
 
         # Emit event
         event = CacheEvent(event_type=CacheEventType.TRACK_REMOVED, track_id="track456")
         self.manager.emit_event(event)
 
         # Both handlers should be called
-        assert call_count == 2
+        assert handler_calls == [event, event]
 
     def test_should_invalidate_track_metadata(self) -> None:
         """Test invalidation logic for track metadata."""

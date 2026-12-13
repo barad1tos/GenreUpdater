@@ -495,14 +495,24 @@ class TestGetSnapshotMetadata:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_parse_error(self, tmp_path_factory: pytest.TempPathFactory) -> None:
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            "not valid json",
+            '{"last_full_scan":"2026-01-01","library_mtime":"2026-01-01","track_count":1e309,"snapshot_hash":"e1"}',
+            "[]",
+            "null",
+        ],
+        ids=["invalid-json", "numeric-overflow", "array-root", "null-root"],
+    )
+    async def test_returns_none_on_parse_error(self, tmp_path_factory: pytest.TempPathFactory, payload: str) -> None:
         """Should return None when metadata file is corrupted."""
         config = _make_config(tmp_path_factory)
         service = LibrarySnapshotService(config, logging.getLogger("test"))
         await service.initialize()
 
         service._metadata_path.parent.mkdir(parents=True, exist_ok=True)
-        service._metadata_path.write_text("not valid json", encoding="utf-8")
+        service._metadata_path.write_text(payload, encoding="utf-8")
 
         result = await service.get_snapshot_metadata()
         assert result is None
@@ -559,14 +569,15 @@ class TestLoadDeltaEdgeCases:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_returns_none_on_parse_error(self, tmp_path_factory: pytest.TempPathFactory) -> None:
+    @pytest.mark.parametrize("payload", ["not json", "[]"], ids=["invalid-json", "array-root"])
+    async def test_returns_none_on_parse_error(self, tmp_path_factory: pytest.TempPathFactory, payload: str) -> None:
         """Should return None when delta file is corrupted."""
         config = _make_config(tmp_path_factory)
         service = LibrarySnapshotService(config, logging.getLogger("test"))
         await service.initialize()
 
         service._delta_path.parent.mkdir(parents=True, exist_ok=True)
-        service._delta_path.write_text("not json", encoding="utf-8")
+        service._delta_path.write_text(payload, encoding="utf-8")
 
         result = await service.load_delta()
         assert result is None

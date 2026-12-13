@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from core.apple_script_names import FETCH_TRACK_IDS
+from core.apple_script_names import FETCH_TRACK_IDS, FETCH_TRACK_LOCATIONS
 from services.apple.applescript_client import AppleScriptClient
 from services.apple.applescript_executor import AppleScriptExecutor
 from services.apple.file_validator import AppleScriptFileValidator
@@ -216,6 +216,22 @@ class TestLogScriptResult:
 
 class TestRunScript:
     """Tests for run_script method."""
+
+    @pytest.mark.asyncio
+    async def test_location_result_is_returned_without_a_log_preview(self, client: AppleScriptClient, caplog: pytest.LogCaptureFixture) -> None:
+        """Returning the complete path projection must never preview it in client logs."""
+        scripts_dir = client.apple_scripts_dir
+        assert scripts_dir is not None
+        (Path(scripts_dir) / FETCH_TRACK_LOCATIONS).write_text("-- location fixture", encoding="utf-8")
+        await client.initialize()
+        output = "A1\x1e/Music/synthetic-private-path.mp3\n"
+
+        with caplog.at_level(logging.DEBUG), patch.object(AppleScriptExecutor, "run_osascript", AsyncMock(return_value=output)):
+            result = await client.run_script(FETCH_TRACK_LOCATIONS)
+
+        assert result == output
+        assert "Result length" in caplog.text
+        assert "synthetic-private-path" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_returns_none_when_scripts_dir_empty(

@@ -22,7 +22,7 @@ from core.logger import ensure_directory
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, LibraryDeltaCache
 from core.models.track_models import TrackDict
 from core.tracks.track_delta import TrackDelta, find_changed_years, has_status_changed
-from services.cache.json_utils import dumps_json, loads_json
+from services.cache.json_utils import dumps_json, loads_json, loads_json_object
 
 JSON_SUFFIX: str = ".json"
 GZIP_SUFFIX: str = ".json.gz"
@@ -165,9 +165,9 @@ class LibrarySnapshotService:
 
         try:
             raw_bytes = await asyncio.to_thread(self._metadata_path.read_bytes)
-            data = loads_json(raw_bytes)
+            data = loads_json_object(raw_bytes)
             return LibraryCacheMetadata.from_dict(data)
-        except (OSError, KeyError, ValueError) as metadata_error:
+        except (OSError, KeyError, TypeError, ValueError) as metadata_error:
             self.logger.warning("Failed to parse snapshot metadata: %s", metadata_error)
             return None
 
@@ -183,9 +183,9 @@ class LibrarySnapshotService:
 
         try:
             raw_bytes = await asyncio.to_thread(self._delta_path.read_bytes)
-            data = loads_json(raw_bytes)
+            data = loads_json_object(raw_bytes)
             delta = LibraryDeltaCache.from_dict(data)
-        except (OSError, KeyError, ValueError) as delta_error:
+        except (OSError, KeyError, TypeError, ValueError) as delta_error:
             self.logger.warning("Failed to load delta cache: %s", delta_error)
             return None
 

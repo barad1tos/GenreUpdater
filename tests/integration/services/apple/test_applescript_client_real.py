@@ -336,6 +336,7 @@ async def test_music_app_prerelease_contract(console_logger: logging.Logger, err
 
     assert states, "Music.app did not return a library index"
     assert actual_ids == expected_ids
+
     if expected_ids:
         track_id = min(expected_ids)
         raw = await applescript_client.run_script(FETCH_TRACKS_BY_IDS, [track_id], timeout=20)

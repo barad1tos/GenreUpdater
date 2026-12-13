@@ -10,6 +10,7 @@ import pytest
 
 from core.models.track_models import CachedApiResult, TrackDict
 from core.models.validators import SecurityValidator
+from core.tracks.track_delta import TrackState
 from core.tracks.track_processor import TrackProcessor
 from metrics import Analytics
 from metrics.analytics import LoggerContainer
@@ -42,30 +43,30 @@ class _MockLogger(logging.Logger):
         self.debug_messages: list[str] = []
 
     @staticmethod
-    def _format_message(message: str, *args: object) -> str:
+    def _format_message(message: object, *args: object) -> str:
         """Format message with args for logging."""
-        if args:
-            try:
-                return message % args
-            except (TypeError, ValueError):
-                return f"{message} {args}"
-        return message
+        record = logging.LogRecord("test", logging.NOTSET, "", 0, message, args, None)
+        try:
+            return record.getMessage()
+        except (TypeError, ValueError):
+            record.args = ()
+            return f"{record.getMessage()} {args}"
 
     def info(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Track info-level log messages."""
-        self.info_messages.append(self._format_message(str(msg), *args))
+        self.info_messages.append(self._format_message(msg, *args))
 
     def warning(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Track warning-level log messages."""
-        self.warning_messages.append(self._format_message(str(msg), *args))
+        self.warning_messages.append(self._format_message(msg, *args))
 
     def error(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Track error-level log messages."""
-        self.error_messages.append(self._format_message(str(msg), *args))
+        self.error_messages.append(self._format_message(msg, *args))
 
     def debug(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Track debug-level log messages."""
-        self.debug_messages.append(self._format_message(str(msg), *args))
+        self.debug_messages.append(self._format_message(msg, *args))
 
 
 class _MockAnalytics(Analytics):
@@ -157,6 +158,10 @@ class _MockAppleScriptClient:
         """Return the persistent IDs the library lists."""
         del timeout
         return self.library_track_ids
+
+    async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
+        """Project the test IDs, whose index has no year or cloud status."""
+        return dict.fromkeys(await self.fetch_all_track_ids(timeout), TrackState(""))
 
 
 class _MockCacheService:
@@ -363,7 +368,7 @@ class TestTrackProcessorAllure:
         )
         # Verify the processor was initialized with our mocks (compare by attribute)
         assert processor.ap_client.apple_scripts_dir == mock_ap_client.apple_scripts_dir
-        assert processor.cache_service is not None
+        assert processor.cache_service is mock_cache_service
         assert processor.dry_run is True
         assert processor.security_validator is mock_security_validator
         assert isinstance(processor._dry_run_actions, list)
@@ -515,7 +520,8 @@ class TestTrackProcessorAllure:
         # Create mock track data for 15 tracks (simulating 3 batches of 5)
         track_data = [f"{i}\x1eTrack {i}\x1eArtist {i}\x1eAlbum Artist {i}\x1eAlbum {i}\x1eGenre {i}\x1e2024-01-01 12:00:00" for i in range(15)]
         mock_raw_output = "\x1d".join(track_data)
+        mock_ap_client.library_track_ids = [str(i) for i in range(15)]
         mock_ap_client.set_response("fetch_tracks.applescript", mock_raw_output)
         processor = self.create_processor(ap_client=mock_ap_client)
         tracks = await processor.fetch_tracks_in_batches(batch_size=5)
-        assert isinstance(tracks, list)
+        assert [track.id for track in tracks] == mock_ap_client.library_track_ids

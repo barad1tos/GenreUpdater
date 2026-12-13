@@ -10,6 +10,10 @@ repo_name: barad1tos/GenreUpdater
 repo_url: https://github.com/barad1tos/GenreUpdater
 edit_uri: edit/main/docs/
 
+# Keep local agent instructions out of the published site.
+exclude_docs: |
+  /CLAUDE.md
+
 # Theme configuration
 theme:
   name: material

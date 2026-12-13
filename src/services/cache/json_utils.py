@@ -1,37 +1,49 @@
-"""Lightweight JSON helpers with optional orjson acceleration."""
+"""UTF-8 JSON helpers for the library snapshot cache."""
 
 from __future__ import annotations
 
 import json
-from typing import Any, cast
-
-_ORJSON: Any | None = None
-
-try:
-    import orjson as _imported_orjson
-except ModuleNotFoundError:
-    pass
-else:
-    _ORJSON = _imported_orjson
-    del _imported_orjson
+from math import isfinite
+from typing import Any, Never
 
 
 def dumps_json(data: Any, *, indent: bool = False) -> bytes:
-    """Serialize Python data to JSON bytes, preferring orjson when available."""
-    if _ORJSON is not None:
-        orjson_mod = cast(Any, _ORJSON)
-        option = orjson_mod.OPT_INDENT_2 if indent else 0
-        return cast(bytes, orjson_mod.dumps(data, option=option))
-
-    kwargs: dict[str, Any] = {"ensure_ascii": False}
-    if indent:
-        kwargs["indent"] = 2
-    return json.dumps(data, **kwargs).encode()
+    """Serialize JSON data as UTF-8 using compact or two-space formatting."""
+    return json.dumps(
+        data,
+        ensure_ascii=False,
+        allow_nan=False,
+        indent=2 if indent else None,
+        separators=None if indent else (",", ":"),
+    ).encode()
 
 
 def loads_json(data: bytes) -> Any:
-    """Deserialize JSON bytes into Python data."""
-    if _ORJSON is not None:
-        orjson_mod = cast(Any, _ORJSON)
-        return orjson_mod.loads(data)
-    return json.loads(data.decode())
+    """Deserialize UTF-8 JSON or raise ValueError for unreadable caches."""
+    try:
+        return json.loads(data.decode(), parse_constant=_reject_constant, parse_float=_parse_finite_float)
+    except RecursionError as cause:
+        message = "Snapshot JSON exceeds the parser nesting limit"
+        raise ValueError(message) from cause
+
+
+def loads_json_object(data: bytes) -> dict[str, Any]:
+    """Deserialize a cache record or raise TypeError for a non-object root."""
+    payload = loads_json(data)
+    if not isinstance(payload, dict):
+        message = f"Expected a JSON object, got {type(payload).__name__}"
+        raise TypeError(message)
+    return payload
+
+
+def _reject_constant(constant: str) -> Never:
+    message = f"Invalid JSON constant: {constant}"
+    raise ValueError(message)
+
+
+def _parse_finite_float(number: str) -> float:
+    value = float(number)
+    if not isfinite(value):
+        message = "JSON number must be finite"
+        raise ValueError(message)
+    return value

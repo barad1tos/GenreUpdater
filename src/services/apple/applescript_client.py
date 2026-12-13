@@ -45,6 +45,7 @@ LOG_PREVIEW_LENGTH: int = 200  # characters shown when previewing long outputs/s
 DEFAULT_SCRIPT_TIMEOUT_SECONDS: float = 3600.0
 DEFAULT_FETCH_IDS_TIMEOUT_SECONDS: float = 600.0
 
+
 # Minimum expected field count from AppleScript track output
 MIN_TRACK_OUTPUT_FIELDS: int = 10
 

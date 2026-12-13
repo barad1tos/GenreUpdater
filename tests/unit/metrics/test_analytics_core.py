@@ -760,7 +760,7 @@ class TestClearOldEventsUTCAware:
             },
         ]
 
-        removed = analytics.clear_old_events(days=7)
+        removed = analytics.clear_old_events()
         assert removed == 1
         assert len(analytics.events) == 1
         assert analytics.events[0]["Function"] == "recent_func"
@@ -799,6 +799,6 @@ class TestClearOldEventsUTCAware:
             },
         ]
 
-        removed = analytics.clear_old_events(days=7)
+        removed = analytics.clear_old_events()
         assert removed == 0
         assert len(analytics.events) == 2

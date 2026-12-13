@@ -2,14 +2,12 @@
 
 ![image](images/logo.png)
 
-<p align="center">
-  <img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License">
-  <img src="https://img.shields.io/badge/python-3.13%2B-blue.svg" alt="Python">
-  <img src="https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple" alt="macOS">
-  <a href="https://github.com/barad1tos/GenreUpdater/actions/workflows/ci.yml"><img src="https://github.com/barad1tos/GenreUpdater/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://codecov.io/gh/barad1tos/GenreUpdater"><img src="https://codecov.io/gh/barad1tos/GenreUpdater/graph/badge.svg" alt="codecov"></a>
-  <a href="https://github.com/astral-sh/ruff"><img src="https://img.shields.io/badge/linter-ruff-blue?logo=ruff" alt="Ruff"></a>
-</p>
+![License](https://img.shields.io/badge/license-MIT-blue.svg)
+![Python](https://img.shields.io/badge/python-3.13%2B-blue.svg)
+![macOS](https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple)
+[![CI](https://github.com/barad1tos/GenreUpdater/actions/workflows/ci.yml/badge.svg)](https://github.com/barad1tos/GenreUpdater/actions/workflows/ci.yml)
+[![Codecov](https://codecov.io/gh/barad1tos/GenreUpdater/graph/badge.svg)](https://codecov.io/gh/barad1tos/GenreUpdater)
+[![Ruff](https://img.shields.io/badge/linter-ruff-blue?logo=ruff)](https://github.com/astral-sh/ruff)
 
 Automatically updates **genres** and **release years** for your Apple Music tracks.
 Built for large libraries (30,000+ tracks) with async processing, multi-tier caching, and incremental delta updates.
@@ -150,7 +148,7 @@ See [Architecture Overview](https://barad1tos.github.io/GenreUpdater/architectur
 | Pydantic v2     | Data validation and settings          |
 | aiohttp         | Async HTTP for API queries            |
 | AppleScript     | Music.app integration (5 scripts)     |
-| orjson          | Fast JSON serialization for cache     |
+| Python `json`   | UTF-8 JSON serialization for cache    |
 | cryptography    | Fernet encryption for API keys        |
 | Rich            | Terminal output and progress bars     |
 | Ruff            | Linting and formatting                |
