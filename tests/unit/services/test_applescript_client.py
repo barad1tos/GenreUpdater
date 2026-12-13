@@ -43,6 +43,19 @@ class TestAppleScriptSanitizerAllure:
         return AppleScriptSanitizer(logger=test_logger)
 
     @pytest.mark.parametrize(
+        ("value", "escaped", "escape_count"),
+        [('"ab', '\\"ab', 1), ("\\ab", "\\\\ab", 1), ('"\\ab', '\\"\\\\ab', 2)],
+        ids=["quote", "backslash", "mixed"],
+    )
+    def test_sanitize_string_logs_escape_count(self, value: str, escaped: str, escape_count: int) -> None:
+        """Count each escape once even when it shifts later characters."""
+        logger = MockLogger()
+        sanitizer = self.create_sanitizer(logger)
+
+        assert sanitizer.sanitize_string(value) == escaped
+        assert logger.debug_messages == [f"Escaped AppleScript string: {len(value)} characters processed, {escape_count} changes made"]
+
+    @pytest.mark.parametrize(
         ("dangerous_code", "expected_pattern"),
         [
             ('do shell script "rm -rf /"', "do shell script"),
