@@ -55,11 +55,14 @@ class Orchestrator:
         self.console_logger = deps.console_logger
         self.error_logger = deps.error_logger
 
-    async def run_command(self, args: argparse.Namespace) -> None:
+    async def run_command(self, args: argparse.Namespace) -> int:
         """Execute the appropriate command based on arguments.
 
         Args:
             args: Parsed command-line arguments from argparse.
+
+        Returns:
+            Zero on success, or one when a year lock command had nothing to do.
 
         Raises:
             MusicAppNotRunningError: The command needs Music.app and it is not running.
@@ -119,15 +122,17 @@ class Orchestrator:
             case "verify_pending" | "pending":
                 await self._run_verify_pending(args)
             case "lock_year":
-                await self.music_updater.run_lock_year(args.artist, args.album, args.year)
+                return 0 if await self.music_updater.run_lock_year(args.artist, args.album, args.year) else 1
             case "unlock_year":
-                await self.music_updater.run_unlock_year(args.artist, args.album)
+                return 0 if await self.music_updater.run_unlock_year(args.artist, args.album) else 1
             case "batch":
                 await self._run_batch(args)
             case "rotate_keys" | "rotate-keys":
                 self._run_rotate_encryption_keys(args)
             case _:
                 await self._run_main_workflow(args)
+
+        return 0
 
     def _requires_music_app(self, command: str | None) -> bool:
         """Determine whether the given command depends on Music.app being available."""

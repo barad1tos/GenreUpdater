@@ -437,6 +437,16 @@ class TestLockYearCommands:
         with pytest.raises(SystemExit):
             cli.parse_args(["lock_year", "--artist", "A", "--album", "B"])
 
+    @pytest.mark.parametrize("year", ["19x0", "123", "12345", " "])
+    def test_lock_year_rejects_invalid_year(self, cli: CLI, year: str, capsys: pytest.CaptureFixture[str]) -> None:
+        with pytest.raises(SystemExit) as exit_info:
+            cli.parse_args(["lock_year", "--artist", "A", "--album", "B", "--year", year])
+
+        assert exit_info.value.code == 2
+        error = capsys.readouterr().err
+        assert "usage:" in error
+        assert "four-digit year" in error
+
     def test_unlock_year_needs_artist_and_album(self, cli: CLI) -> None:
         args = cli.parse_args(["unlock_year", "--artist", "A", "--album", "B"])
         assert (args.command, args.artist, args.album) == ("unlock_year", "A", "B")

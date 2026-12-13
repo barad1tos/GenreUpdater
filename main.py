@@ -158,7 +158,9 @@ async def main_async() -> None:
     try:
         # Create and run orchestrator
         orchestrator = Orchestrator(deps)
-        await orchestrator.run_command(args)
+        exit_status = await orchestrator.run_command(args)
+        if exit_status != 0:
+            sys.exit(exit_status)
 
     except KeyboardInterrupt:
         _handle_keyboard_interrupt(logger_console)

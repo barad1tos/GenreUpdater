@@ -10,6 +10,7 @@ import pytest
 from app.music_updater import MusicUpdater
 from app.id_migration import TrackListMigrationError
 from app.orchestrator import MusicAppNotRunningError, Orchestrator
+from app.year_update import YearUpdateService
 from tests.factories import create_test_app_config
 
 if TYPE_CHECKING:
@@ -524,26 +525,30 @@ class TestLockYearRouting:
     """lock_year writes through Music.app; unlock_year only edits the lock file."""
 
     @pytest.mark.asyncio
-    async def test_lock_year_routes_to_the_music_updater(self) -> None:
+    @pytest.mark.parametrize(("locked", "exit_status"), [(True, 0), (False, 1)])
+    async def test_lock_year_reports_the_outcome(self, locked: bool, exit_status: int) -> None:
         orchestrator = Orchestrator(TestOrchestratorAllure.create_mock_deps())
-        orchestrator.music_updater = Mock(spec=MusicUpdater)
-        orchestrator.music_updater.track_processor = Mock()
-        orchestrator.music_updater.run_lock_year = AsyncMock()
         args = TestOrchestratorAllure.create_mock_args(command="lock_year", artist="A", album="B", year="2001")
 
-        with patch("app.orchestrator.is_music_app_running", return_value=True):
-            await orchestrator.run_command(args)
+        with (
+            patch("app.orchestrator.is_music_app_running", return_value=True),
+            patch.object(YearUpdateService, "run_lock_year", AsyncMock(return_value=locked)) as lock,
+        ):
+            assert await orchestrator.run_command(args) == exit_status
 
-        orchestrator.music_updater.run_lock_year.assert_awaited_once_with("A", "B", "2001")
+        lock.assert_awaited_once_with("A", "B", "2001")
 
     @pytest.mark.asyncio
-    async def test_unlock_year_does_not_need_music_app(self) -> None:
+    @pytest.mark.parametrize(("unlocked", "exit_status"), [(True, 0), (False, 1)])
+    async def test_unlock_year_reports_the_outcome_without_music_app(self, unlocked: bool, exit_status: int) -> None:
         orchestrator = Orchestrator(TestOrchestratorAllure.create_mock_deps())
-        orchestrator.music_updater = Mock(spec=MusicUpdater)
-        orchestrator.music_updater.run_unlock_year = AsyncMock()
         args = TestOrchestratorAllure.create_mock_args(command="unlock_year", artist="A", album="B")
 
-        with patch("app.orchestrator.is_music_app_running", return_value=False):
-            await orchestrator.run_command(args)
+        with (
+            patch("app.orchestrator.is_music_app_running", return_value=False) as music_check,
+            patch.object(YearUpdateService, "run_unlock_year", AsyncMock(return_value=unlocked)) as unlock,
+        ):
+            assert await orchestrator.run_command(args) == exit_status
 
-        orchestrator.music_updater.run_unlock_year.assert_awaited_once_with("A", "B")
+        music_check.assert_not_called()
+        unlock.assert_awaited_once_with("A", "B")
