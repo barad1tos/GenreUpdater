@@ -525,20 +525,21 @@ class PendingVerificationServiceProtocol(Protocol):
         self,
         artist: str,
         album: str,
-        *,
-        refresh: bool = False,
     ) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
 
         Args:
             artist: Artist name
             album: Album name
-            refresh: Read the current CSV before looking up the album.
 
         Returns:
             PendingAlbumEntry if found, None otherwise.
 
         """
+        ...
+
+    def hold_current_entry(self, entry: PendingAlbumEntry) -> AbstractAsyncContextManager[bool]:
+        """Block queue writes while the selected entry is current."""
         ...
 
     async def get_attempt_count(

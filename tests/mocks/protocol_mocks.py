@@ -16,6 +16,7 @@ from core.tracks.track_delta import TrackState
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from core.models.protocols import (
         AppleScriptClientProtocol,
@@ -590,22 +591,24 @@ class MockPendingVerificationService:
             for entry in self.pending_albums
         ]
 
-    async def get_entry(self, artist: str, album: str, *, refresh: bool = False) -> PendingAlbumEntry | None:
+    async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
 
         Args:
             artist: Artist name
             album: Album name
-            refresh: Ignored by the in-memory mock.
 
         Returns:
             PendingAlbumEntry if found, None otherwise.
         """
-        del refresh
         return next(
             (entry for entry in self.pending_albums if entry.artist == artist and entry.album == album),
             None,
         )
+
+    def hold_current_entry(self, entry: PendingAlbumEntry) -> AbstractAsyncContextManager[bool]:
+        """Yield whether the selected entry matches the in-memory queue."""
+        return contextlib.nullcontext(entry in self.pending_albums)
 
     async def get_attempt_count(self, artist: str, album: str) -> int:
         """Get current verification attempt count for an album.

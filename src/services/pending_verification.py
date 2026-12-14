@@ -39,6 +39,7 @@ import fcntl
 import json
 import os
 from collections.abc import Callable
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -52,7 +53,8 @@ from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Iterator
+    from collections.abc import AsyncGenerator, Iterator
+    from contextlib import AbstractAsyncContextManager
 
     from core.models.track_models import AppConfig
 
@@ -101,6 +103,8 @@ class PendingVerificationService:
             "pending_verification_file",
             "csv/pending_year_verification.csv",
         )
+        # The CSV itself is atomically replaced, so its inode cannot carry the lock.
+        self._queue_lock_path = Path(f"{self.pending_file_path}.lock")
         # In-memory cache: key -> PendingAlbumEntry
         self.pending_albums: PendingQueue = {}
 
@@ -404,10 +408,7 @@ class PendingVerificationService:
 
         """
         self._ensure_pending_file_directory()
-        pending_path = Path(self.pending_file_path)
-        lock_path = pending_path.with_name(f"{pending_path.name}.lock")
-        # The CSV itself is atomically replaced, so its inode cannot carry the lock.
-        with lock_path.open("a+b") as lock_file:
+        with self._queue_lock_path.open("a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             entries = self._read_csv_data(for_update=True)
             changed = change(entries)
@@ -568,27 +569,58 @@ class PendingVerificationService:
 
         await self._apply_pending_change(recheck_album, strict=strict)
 
-    async def get_entry(self, artist: str, album: str, *, refresh: bool = False) -> PendingAlbumEntry | None:
+    async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
 
         Args:
             artist: Artist name
             album: Album name
-            refresh: Read the current CSV before looking up the album.
 
         Returns:
             PendingAlbumEntry if found, None otherwise.
 
         """
         async with self._lock:
-            if refresh:
-                try:
-                    self.pending_albums = await asyncio.to_thread(self._read_csv_data, for_update=True)
-                except (OSError, csv.Error, UnicodeDecodeError):
-                    self.error_logger.exception("Cannot read pending entry for '%s - %s' from %s", artist, album, self.pending_file_path)
-                    return None
             album_key = self._generate_album_key(artist, album)
             return self.pending_albums.get(album_key)
+
+    def hold_current_entry(self, entry: PendingAlbumEntry) -> AbstractAsyncContextManager[bool]:
+        """Keep a selected entry current for the duration of a Music.app write.
+
+        Args:
+            entry: The pending album selected before looking up its year.
+
+        Returns:
+            A context manager yielding whether the entry is current and queue updates are blocked.
+        """
+        return self._hold_entry(entry)
+
+    @asynccontextmanager
+    async def _hold_entry(self, entry: PendingAlbumEntry) -> AsyncGenerator[bool]:
+        """Acquire the queue lock and reload the entry before yielding.
+
+        Args:
+            entry: The pending album selected by the verification run.
+
+        Yields:
+            bool: Whether the persisted entry still matches the selection under the lock.
+        """
+        async with self._lock:
+            with ExitStack() as queue_lock:
+                is_current = False
+                try:
+                    self._ensure_pending_file_directory()
+                    lock_file = queue_lock.enter_context(self._queue_lock_path.open("a+b"))
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.pending_albums = await asyncio.to_thread(self._read_csv_data, for_update=True)
+                except BlockingIOError:
+                    self.console_logger.debug("Pending queue is busy at %s", self.pending_file_path)
+                except (OSError, csv.Error, UnicodeDecodeError):
+                    self.error_logger.exception("Cannot read pending entry for '%s - %s' from %s", entry.artist, entry.album, self.pending_file_path)
+                else:
+                    key = self._generate_album_key(entry.artist, entry.album)
+                    is_current = self.pending_albums.get(key) == entry
+                yield is_current
 
     async def get_attempt_count(self, artist: str, album: str) -> int:
         """Get current verification attempt count for an album.

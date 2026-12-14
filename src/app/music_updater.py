@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -390,14 +391,15 @@ class MusicUpdater:
         if not year or not album_tracks_by_id:
             return None
 
-        if journal is not None and await self.deps.pending_verification_service.get_entry(artist, album, refresh=True) != entry:
-            self.console_logger.info("Deferred year update for '%s - %s' after its pending queue entry changed", artist, album)
-            return "stale"
-
         album_tracks = list(album_tracks_by_id.values())
-        written, changes = await self.year_retriever.write_album_year(
-            artist, album, album_tracks=album_tracks, year=year, reason="pipeline", before_write=journal.prepare if journal is not None else None
-        )
+        queue_guard = self.deps.pending_verification_service.hold_current_entry(entry) if journal is not None else nullcontext(True)
+        async with queue_guard as is_current:
+            if not is_current:
+                self.console_logger.info("Deferred year update for '%s - %s' because its pending entry could not be held current", artist, album)
+                return "stale"
+            written, changes = await self.year_retriever.write_album_year(
+                artist, album, album_tracks=album_tracks, year=year, reason="pipeline", before_write=journal.prepare if journal is not None else None
+            )
         if journal is not None:
             journal.confirm(changes)
         # Wait for at least one editable track and include confirmed writes returned as copies.

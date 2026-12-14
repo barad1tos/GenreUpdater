@@ -416,6 +416,7 @@ class TestMusicUpdaterAllure:
         await other.initialize()
 
         async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+            """Commit concurrent queue changes while looking up the first album."""
             assert not update_pending
             if album == "First album":
                 await other.mark_for_verification(artist, "Refreshed album", reason=VerificationReason.PRERELEASE)
@@ -436,8 +437,9 @@ class TestMusicUpdaterAllure:
         assert await other.get_attempt_count("Artist", "First album") == (0 if completed else 2)
 
     @pytest.mark.asyncio
-    async def test_pending_verification_defers_album_refreshed_during_lookup(self) -> None:
-        """A provider result for a superseded entry must never reach the year writer."""
+    @pytest.mark.parametrize("refresh_at", ["lookup", "write"])
+    async def test_pending_verification_coordinates_refresh_and_write(self, refresh_at: str) -> None:
+        """A refresh wins during lookup and waits when a year write has started."""
         deps = self.create_mock_dependencies()
         pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
         other = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
@@ -447,21 +449,33 @@ class TestMusicUpdaterAllure:
         await other.initialize()
 
         async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+            """Refresh the selected album during lookup when requested."""
             assert not update_pending
-            await other.mark_for_verification(artist, album, reason=VerificationReason.PRERELEASE)
+            if refresh_at == "lookup":
+                await other.mark_for_verification(artist, album, reason=VerificationReason.PRERELEASE)
             return "2004", True, 90, {"2004": 90}
 
         deps.external_api_service.get_album_year = lookup
         updater = MusicUpdater(deps)
         track = TrackDict(id="1", name="Song", artist="Artist", album="Album", year="1999")
         updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
-        write = AsyncMock(return_value=([], []))
-        updater.year_retriever.write_album_year = write
 
-        await updater.run_verify_pending(_force=True)
+        async with asyncio.TaskGroup() as writers:
 
-        write.assert_not_awaited()
-        refreshed = await pending.get_entry("Artist", "Album")
+            async def write_while_refreshing(*_args: object, **_kwargs: object) -> tuple[list[TrackDict], list[ChangeLogEntry]]:
+                """Try to refresh the queue while Music.app is writing."""
+                refresh = writers.create_task(other.mark_for_verification("Artist", "Album", reason=VerificationReason.PRERELEASE))
+                done, _ = await asyncio.wait({refresh}, timeout=0.1)
+                assert not done
+                return [track.model_copy(update={"year": "2004"})], []
+
+            write = AsyncMock(side_effect=write_while_refreshing)
+            updater.year_retriever.write_album_year = write
+            await updater.run_verify_pending(_force=True)
+
+        assert write.await_count == (0 if refresh_at == "lookup" else 1)
+        await other.initialize()
+        refreshed = await other.get_entry("Artist", "Album")
         assert refreshed is not None
         assert refreshed.reason == VerificationReason.PRERELEASE
         assert refreshed.attempt_count == 1
@@ -1079,7 +1093,7 @@ class TestPendingVerificationWrites:
         ]
         entry_lookup = MockPendingVerificationService()
         entry_lookup.pending_albums = entries
-        pending.get_entry = AsyncMock(side_effect=entry_lookup.get_entry)
+        pending.hold_current_entry = entry_lookup.hold_current_entry
         pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.record_recheck = AsyncMock()
         pending.update_verification_timestamp = AsyncMock()
@@ -1232,8 +1246,8 @@ class TestPendingVerificationWrites:
             (tmp_path / "csv").touch()
 
         async def check_report(*album_key: str, expected_entry: PendingAlbumEntry) -> None:
-            assert album_key == (expected_entry.artist, expected_entry.album)
             """Require the CSV file before acknowledging the album."""
+            assert album_key == (expected_entry.artist, expected_entry.album)
             assert list((tmp_path / "csv").glob("changes_pending_*.csv"))
 
         remove.side_effect = check_report
