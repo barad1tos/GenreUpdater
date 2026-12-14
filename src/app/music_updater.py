@@ -359,24 +359,24 @@ class MusicUpdater:
         )
         return True
 
-    async def _verify_single_pending_album(self, artist: str, album: str, year: str) -> list[TrackDict] | Literal["locked"] | None:
+    async def _verify_single_pending_album(self, artist: str, album: str, year: str | None) -> list[TrackDict] | Literal["locked"] | None:
         """Write the providers' year to a pending album and take it off the pending list.
 
         Args:
             artist: Artist name
             album: Album name
-            year: Year string found from API
+            year: Year found by providers, if available
 
         Returns:
             The tracks written, an empty list if the year was already set, "locked" if a lock prevents the write,
             or None if verification failed.
 
         """
-        tracks = await self.track_processor.fetch_tracks_async(artist=artist)
+        tracks = await self.track_processor.fetch_tracks_async(artist=artist) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
         album_tracks = [track for track in tracks if track.album == album and album_group_artist(track) == artist]
-        if not album_tracks:
+        if not year or not album_tracks:
             return None
 
         written, _ = await self.year_retriever.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason="pipeline")
@@ -459,7 +459,7 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                album_written = await self._verify_single_pending_album(entry.artist, entry.album, year_str) if year_str else None
+                album_written = await self._verify_single_pending_album(entry.artist, entry.album, year_str)
                 if album_written == "locked":
                     locked_count += 1
                     continue

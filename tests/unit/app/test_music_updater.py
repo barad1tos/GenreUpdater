@@ -969,20 +969,26 @@ class TestPendingVerificationWrites:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("force", "lock_before_write"), [(False, False), (True, False), (False, True)], ids=["due", "forced", "locked-during-lookup"]
+        ("force", "lock_during_lookup", "provider_year"),
+        [(False, False, "2004"), (True, False, "2004"), (False, True, "2004"), (False, True, None)],
+        ids=["due", "forced", "locked-during-lookup", "locked-with-no-year"],
     )
-    async def test_locked_pending_album_keeps_its_year_and_queue_entry(self, force: bool, lock_before_write: bool) -> None:
+    async def test_locked_pending_album_keeps_its_year_and_queue_entry(
+        self, force: bool, lock_during_lookup: bool, provider_year: str | None
+    ) -> None:
         deps = TestMusicUpdaterAllure.create_mock_dependencies()
         pending = self._due(("A", "B"))
         pending.is_verification_needed = AsyncMock(return_value=not force)
         pending.record_recheck = AsyncMock()
         deps.pending_verification_service = pending
-        lookup = AsyncMock(return_value=("2004", True, 90, {"2004": 90}))
+        year_result = (provider_year, True, 90, {provider_year: 90}) if provider_year else (None, False, 0, {})
+        lookup = AsyncMock(return_value=year_result)
         deps.external_api_service.get_album_year = lookup
-        deps.year_lock_service.get_locked_year = MagicMock(return_value="1999", side_effect=[None, "1999"] if lock_before_write else None)
+        deps.year_lock_service.get_locked_year = MagicMock(return_value="1999", side_effect=[None, "1999"] if lock_during_lookup else None)
         updater = MusicUpdater(deps)
         track = TrackDict(id="1", name="T", artist="A", album="B", year="1999")
-        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
+        fetch = AsyncMock(return_value=[track])
+        updater.track_processor.fetch_tracks_async = fetch
         write = AsyncMock(return_value=([track.copy(year="2004")], []))
         persist = AsyncMock()
         updater.year_retriever.write_album_year = write
@@ -990,10 +996,12 @@ class TestPendingVerificationWrites:
 
         await updater.run_verify_pending(_force=force)
 
-        if lock_before_write:
+        if lock_during_lookup:
             lookup.assert_awaited_once_with("A", "B", update_pending=False)
         else:
             lookup.assert_not_awaited()
+        if not provider_year:
+            fetch.assert_not_awaited()
         write.assert_not_awaited()
         persist.assert_not_awaited()
         pending.remove_from_pending.assert_not_awaited()
