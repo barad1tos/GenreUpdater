@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any
 from core.logger import LogFormat, get_full_log_path
 from core.models.cache_types import PendingAlbumEntry, VerificationReason
 from core.models.metadata_utils import clean_names
+from core.tracks.year_utils import resolve_positive_int
 from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
@@ -117,11 +118,7 @@ class PendingVerificationService:
     @staticmethod
     def _normalize_recheck_days(value: Any) -> int | None:
         """Convert value to a positive integer suitable for recheck interval."""
-        try:
-            candidate = int(value)
-        except (TypeError, ValueError):
-            return None
-        return candidate if candidate > 0 else None
+        return resolve_positive_int(value, 0) or None
 
     @staticmethod
     def _parse_metadata(metadata_str: str) -> dict[str, Any]:
