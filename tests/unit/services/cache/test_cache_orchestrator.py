@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections import OrderedDict
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
@@ -19,7 +20,7 @@ from services.cache.orchestrator import CacheOrchestrator
 from tests.factories import create_test_app_config, release_record
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    from typing import TextIO
 
     from core.models.protocols import CacheableValue
     from core.models.track_models import AppConfig
@@ -50,7 +51,7 @@ class TestCacheOrchestrator:
 
     @pytest.mark.asyncio
     async def test_initialize_calls_all_services(self) -> None:
-        """Test that initialize() calls initialize on all services."""
+        """Concurrent startup calls share one initialization of each cache service."""
         orchestrator = self.create_orchestrator()
 
         with (
@@ -58,11 +59,11 @@ class TestCacheOrchestrator:
             patch.object(orchestrator.api_service, "initialize", new_callable=AsyncMock) as mock_api,
             patch.object(orchestrator.generic_service, "initialize", new_callable=AsyncMock) as mock_generic,
         ):
-            await orchestrator.initialize()
+            await asyncio.gather(orchestrator.initialize(), orchestrator.load_cache(), orchestrator.initialize())
 
-            mock_album.assert_called_once()
-            mock_api.assert_called_once()
-            mock_generic.assert_called_once()
+            mock_album.assert_awaited_once()
+            mock_api.assert_awaited_once()
+            mock_generic.assert_awaited_once()
 
     @pytest.mark.parametrize(
         "error",
@@ -73,17 +74,21 @@ class TestCacheOrchestrator:
     )
     @pytest.mark.asyncio
     async def test_initialize_handles_service_failure(self, error: BaseException) -> None:
-        """Initialization raises RuntimeError and logs the service when it fails or its initialization is cancelled."""
+        """Initialization logs the failure and can be retried after an error or a cancelled service."""
         logger = MagicMock(spec=logging.Logger)
         orchestrator = CacheOrchestrator(create_test_app_config(), logger)
 
         with (
-            patch.object(orchestrator.album_service, "initialize", new_callable=AsyncMock, side_effect=error),
+            patch.object(orchestrator.album_service, "initialize", new_callable=AsyncMock, side_effect=error) as mock_album,
             patch.object(orchestrator.api_service, "initialize", new_callable=AsyncMock),
             patch.object(orchestrator.generic_service, "initialize", new_callable=AsyncMock),
-            pytest.raises(RuntimeError, match="Cache service initialization failed"),
         ):
-            await orchestrator.initialize()
+            with pytest.raises(RuntimeError, match="Cache service initialization failed"):
+                await orchestrator.initialize()
+
+            mock_album.side_effect = None
+            await orchestrator.load_cache()
+            assert mock_album.await_count == 2
 
         logger.error.assert_called_once()
         assert "AlbumCacheService" in logger.error.call_args.args[1]
@@ -387,12 +392,108 @@ class TestCacheOrchestrator:
     # Protocol methods tests
 
     @pytest.mark.asyncio
-    async def test_load_cache_noop(self) -> None:
-        """Test that load_cache is a no-op (services load during init)."""
-        orchestrator = self.create_orchestrator()
+    async def test_loads_cache_once(self, tmp_path: Path) -> None:
+        """Read the three persisted caches at startup and preserve later in-memory edits."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        cache = self.create_orchestrator(config)
+        records = [release_record(title="Album", year="2024", artist="Artist")]
+        await cache.initialize()
+        try:
+            await cache.store_album_year("Artist", "Album", "2024", 90)
+            await cache.set_cached_api_result("Artist", "Album", source="musicbrainz", records=records)
+            cache.set("key", "saved")
+            await cache.save_cache()
+        finally:
+            await cache.shutdown()
 
-        # Should not raise
-        await orchestrator.load_cache()
+        reloaded = self.create_orchestrator(config)
+        try:
+            await reloaded.load_cache()
+            assert await reloaded.get_album_year("Artist", "Album") == "2024"
+            entry = await reloaded.get_cached_api_result("Artist", "Album", "musicbrainz")
+            assert entry is not None
+            assert entry.api_response == {"records": records}
+            assert reloaded.get("key") == "saved"
+
+            reloaded.set("key", "pending edit")
+            await reloaded.initialize()
+            await reloaded.load_cache()
+            assert reloaded.get("key") == "pending edit"
+        finally:
+            await reloaded.shutdown()
+
+    @pytest.mark.parametrize("filename", ["album_years.csv", "cache.json", "generic_cache.json"])
+    @pytest.mark.asyncio
+    async def test_retries_cache_read(self, tmp_path: Path, filename: str) -> None:
+        """A failed read leaves files intact and the startup retry preserves live writes."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        cache = self.create_orchestrator(config)
+        saved = [release_record(title="Album", year="2024", artist="Artist")]
+        await cache.initialize()
+        try:
+            for album in ("Album", "Disk only"):
+                await cache.store_album_year("Artist", album, "2024", 90)
+                await cache.set_cached_api_result("Artist", album, source="musicbrainz", records=saved)
+                cache.set(album, "saved")
+            await cache.save_cache()
+        finally:
+            await cache.shutdown()
+
+        cache_dir = tmp_path / "cache"
+        persisted = {path: path.read_bytes() for path in cache_dir.iterdir()}
+        original_open = Path.open
+
+        def read_cache(path: Path, *, encoding: str) -> TextIO:
+            if path == cache_dir / filename:
+                msg = "Temporary cache read failure"
+                raise PermissionError(msg)
+            return original_open(path, encoding=encoding)
+
+        reader = self.create_orchestrator(config)
+        try:
+            with (
+                patch.object(Path, "open", autospec=True, side_effect=read_cache),
+                pytest.raises(RuntimeError, match="Cache service initialization failed"),
+            ):
+                await reader.load_cache()
+            with pytest.raises(RuntimeError, match="Cache startup has not completed"):
+                await reader.save_all_to_disk()
+            assert {path: path.read_bytes() for path in cache_dir.iterdir()} == persisted
+
+            edited = [release_record(title="Album", year="2025", artist="Artist")]
+            await reader.store_album_year("Artist", "Album", "2025", 90)
+            await reader.set_cached_api_result("Artist", "Album", source="musicbrainz", records=edited)
+            reader.set("Album", "pending edit")
+            await reader.load_cache()
+
+            assert await reader.get_album_year("Artist", "Album") == "2025"
+            entry = await reader.get_cached_api_result("Artist", "Album", "musicbrainz")
+            assert entry is not None
+            assert entry.api_response == {"records": edited}
+            assert reader.get("Album") == "pending edit"
+            assert await reader.get_album_year("Artist", "Disk only") == "2024"
+            assert await reader.get_cached_api_result("Artist", "Disk only", "musicbrainz") is not None
+            assert reader.get("Disk only") == "saved"
+        finally:
+            await reader.shutdown()
+
+    @pytest.mark.parametrize("filename", ["album_years.csv", "cache.json", "generic_cache.json"])
+    @pytest.mark.asyncio
+    async def test_keeps_malformed_file(self, tmp_path: Path, filename: str) -> None:
+        """A malformed cache file prevents startup and remains on disk after shutdown."""
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        path = cache_dir / filename
+        path.write_text("incomplete", encoding="utf-8")
+        cache = self.create_orchestrator(create_test_app_config(logs_base_dir=str(tmp_path)))
+        try:
+            with pytest.raises(RuntimeError, match="Cache service initialization failed"):
+                await cache.load_cache()
+            with pytest.raises(RuntimeError, match="Cache startup has not completed"):
+                await cache.save_all_to_disk()
+        finally:
+            await cache.shutdown()
+        assert path.read_text(encoding="utf-8") == "incomplete"
 
     @pytest.mark.asyncio
     async def test_save_cache_persists_all_services(self) -> None:

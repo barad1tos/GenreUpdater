@@ -137,7 +137,7 @@ class CacheServiceProtocol(Protocol):
         ...
 
     async def load_cache(self) -> None:
-        """Load persistent cache data from disk."""
+        """Load persistent cache data from disk once during startup."""
         ...
 
     async def save_cache(self) -> None:

@@ -48,6 +48,9 @@ class CacheOrchestrator(CacheServiceProtocol):
     def __init__(self, config: AppConfig, logger: logging.Logger | None = None) -> None:
         self.config = config
         self.logger = logger or logging.getLogger(__name__)
+        self._load_lock = asyncio.Lock()
+        self._load_attempted = False
+        self._loaded = False
         # Initialize configuration manager later when needed
         self.config_manager = None
 
@@ -70,25 +73,38 @@ class CacheOrchestrator(CacheServiceProtocol):
 
     async def initialize(self) -> None:
         """Initialize all cache services."""
-        self.logger.info("Initializing %s...", LogFormat.entity("CacheOrchestrator"))
+        await self.load_cache()
 
-        service_tasks = [(name, service.initialize()) for name, service in self._services.items()]
+    async def load_cache(self) -> None:
+        """Initialize the registered caches once, preserving in-memory changes after startup.
 
-        results = await asyncio.gather(*(task for _, task in service_tasks), return_exceptions=True)
+        Raises:
+            RuntimeError: If any cache service could not initialize
 
-        failed_services: list[str] = []
-        for (service_name, _), result in zip(service_tasks, results, strict=True):
-            # BaseException, so a cancelled initialization fails startup instead of passing as done
-            if isinstance(result, BaseException):
-                self.logger.error("Failed to initialize %s: %s", LogFormat.entity(service_name), result, exc_info=result)
-                failed_services.append(service_name)
+        """
+        async with self._load_lock:
+            if self._loaded:
+                return
 
-        if failed_services:
-            failed_list = ", ".join(failed_services)
-            msg = f"Cache service initialization failed for: {failed_list}"
-            raise RuntimeError(msg)
+            self._load_attempted = True
+            self.logger.info("Initializing %s...", LogFormat.entity("CacheOrchestrator"))
+            service_tasks = [(name, service.initialize()) for name, service in self._services.items()]
+            results = await asyncio.gather(*(task for _, task in service_tasks), return_exceptions=True)
 
-        self.logger.info("%s initialized successfully", LogFormat.entity("CacheOrchestrator"))
+            failed_services: list[str] = []
+            for (service_name, _), result in zip(service_tasks, results, strict=True):
+                # BaseException, so a cancelled initialization fails startup instead of passing as done
+                if isinstance(result, BaseException):
+                    self.logger.error("Failed to initialize %s: %s", LogFormat.entity(service_name), result, exc_info=result)
+                    failed_services.append(service_name)
+
+            if failed_services:
+                failed_list = ", ".join(failed_services)
+                msg = f"Cache service initialization failed for: {failed_list}"
+                raise RuntimeError(msg)
+
+            self._loaded = True
+            self.logger.info("%s initialized successfully", LogFormat.entity("CacheOrchestrator"))
 
     # Album Cache API
 
@@ -261,9 +277,13 @@ class CacheOrchestrator(CacheServiceProtocol):
         """Save all persistent caches to disk.
 
         Raises:
-            RuntimeError: If any cache was not saved; each failure is logged with its traceback first
+            RuntimeError: If startup has not completed after a load attempt or if a cache could not be saved
 
         """
+        if self._load_attempted and not self._loaded:
+            msg = "Cache startup has not completed; preserving the persisted cache files"
+            raise RuntimeError(msg)
+
         self.logger.info("Saving all caches to disk...")
 
         # Save services that have disk persistence
@@ -322,11 +342,6 @@ class CacheOrchestrator(CacheServiceProtocol):
         return {k: v.model_dump() for k, v in self.api_service.api_cache.items()}
 
     # Missing Protocol Methods
-
-    async def load_cache(self) -> None:
-        """Load persistent cache data from disk."""
-        # Services handle their own loading during initialization
-        # This is a no-op for now but maintains protocol compatibility
 
     async def get_last_run_timestamp(self) -> datetime:
         """Get the timestamp of the last cache run.

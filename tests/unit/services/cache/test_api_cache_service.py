@@ -356,12 +356,12 @@ class TestApiCacheService:
 
     @pytest.mark.asyncio
     async def test_load_error_handling(self) -> None:
-        """Test error handling during load."""
+        """A disk error reading the API cache is logged and raised."""
+        service = TestApiCacheService.create_service()
         with (
-            patch.object(Path, "exists", return_value=True),
-            patch.object(Path, "open", side_effect=OSError("File corrupted")),
+            patch.object(Path, "open", side_effect=OSError("Cache unreadable")),
+            pytest.raises(OSError, match="Cache unreadable"),
         ):
-            service = TestApiCacheService.create_service()
             await service.initialize()
         assert service.api_cache == {}
         cast(MagicMock, service.logger.exception).assert_called()

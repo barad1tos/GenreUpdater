@@ -332,16 +332,13 @@ class TestAlbumCacheService:
 
     @pytest.mark.asyncio
     async def test_load_error_handling(self) -> None:
-        """Test error handling during load."""
+        """A disk error reading the album cache is logged and raised."""
+        service = TestAlbumCacheService.create_service()
         with (
-            patch.object(Path, "exists", return_value=True),
-            patch.object(Path, "open", side_effect=OSError("File corrupted")),
+            patch.object(Path, "open", side_effect=OSError("Cache unreadable")),
+            pytest.raises(OSError, match="Cache unreadable"),
         ):
-            # The _read_csv_file handles exceptions internally and returns empty dict
-            service = TestAlbumCacheService.create_service()
-            # Should not raise exception, just log it
             await service.initialize()
-        # Cache should be empty due to load failure
         assert not service.album_years_cache
         logger_mock = cast(MagicMock, service.logger)
         logger_mock.exception.assert_called()
