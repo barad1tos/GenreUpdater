@@ -862,8 +862,9 @@ async def test_a_second_writer_waits_for_the_active_csv_update(service: PendingV
         b'artist,album,timestamp,reason,metadata\nArtist,Album,2026-01-01 00:00:00,no_year_found,"unterminated\n',
         b"artist,album,timestamp,reason\nArtist,Album,2026-01-01 00:00:00,no_year_found,unexpected\n",
         b"artist,album,timestamp,reason\nArtist,Album,2026-01-01 00:00:00\n",
+        b"artist,album,timestamp,verification_attempts\nArtist,Album,2026-01-01 00:00:00,invalid\n",
     ],
-    ids=["encoding", "quoting", "extra-cell", "missing-cell"],
+    ids=["encoding", "quoting", "extra-cell", "missing-cell", "attempt-count"],
 )
 async def test_mark_cannot_replace_unreadable_queue(service: PendingVerificationService, damaged_queue: bytes) -> None:
     """A failed reload must leave the original file available for recovery."""
@@ -874,6 +875,19 @@ async def test_mark_cannot_replace_unreadable_queue(service: PendingVerification
     await service.mark_for_verification("Artist", "New album")
 
     assert pending_path.read_bytes() == damaged_queue
+
+
+@pytest.mark.asyncio
+async def test_csv_update_uses_its_own_temporary_file(service: PendingVerificationService) -> None:
+    """A transaction must leave the temporary path used by older builds alone."""
+    await service.initialize()
+    legacy_path = Path(f"{service.pending_file_path}.tmp")
+    legacy_path.write_bytes(b"older writer's staging data")
+
+    await service.mark_for_verification("Artist", "Album")
+
+    assert legacy_path.read_bytes() == b"older writer's staging data"
+    assert await service.get_attempt_count("Artist", "Album") == 1
 
 
 @pytest.mark.asyncio

@@ -221,7 +221,11 @@ async def test_save_and_load_pending_albums(service: PendingVerificationService)
 
     reloaded = PendingVerificationService(service.config, MagicMock(), MagicMock())
     await reloaded.initialize()
-    assert await reloaded.get_all_pending_albums() == await service.get_all_pending_albums()
+    (entry,) = await reloaded.get_all_pending_albums()
+    assert (entry.artist, entry.album) == ("Artist", "Album")
+    assert entry.reason == VerificationReason.NO_YEAR_FOUND
+    assert entry.attempt_count == 1
+    assert entry == await service.get_entry("Artist", "Album")
 
 
 @pytest.mark.asyncio

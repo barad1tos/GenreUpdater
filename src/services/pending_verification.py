@@ -42,6 +42,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from core.logger import LogFormat, get_full_log_path
@@ -211,14 +212,18 @@ class PendingVerificationService:
                 self._error_callback(f"WARNING: Invalid timestamp format in pending file for '{artist} - {album}': {timestamp_str}")
                 return None
 
-    def _process_csv_row(self, row: dict[str, str]) -> tuple[str, PendingAlbumEntry] | None:
+    def _process_csv_row(self, row: dict[str, str], *, for_update: bool = False) -> tuple[str, PendingAlbumEntry] | None:
         """Process a single CSV row into album data.
 
         Args:
             row: Dictionary representing a CSV row
+            for_update: Reject invalid current-format attempt counts before changing the queue.
 
         Returns:
             Tuple of (key_hash, PendingAlbumEntry) or None if row invalid
+
+        Raises:
+            csv.Error: If a current-format attempt count is invalid during an update.
 
         """
         artist = (row.get("artist") or "").strip()
@@ -241,8 +246,11 @@ class PendingVerificationService:
 
         # Parse attempt_count with fallback for legacy CSVs without this column
         try:
-            attempt_count = int(attempt_count_str) if attempt_count_str else 0
-        except ValueError:
+            attempt_count = int(attempt_count_str) if attempt_count_str or (for_update and per_recheck) else 0
+        except ValueError as error:
+            if for_update and per_recheck:
+                message = f"Invalid verification_attempts for '{artist} - {album}'"
+                raise csv.Error(message) from error
             attempt_count = 0
         # A per-run count says nothing about how often the album was rechecked, so it restarts at the first attempt
         if not per_recheck:
@@ -300,7 +308,7 @@ class PendingVerificationService:
             # Process data after closing the file
             for row in albums_data:
                 mismatched_cells = None in row or None in row.values()
-                result = None if for_update and mismatched_cells else self._process_csv_row(row)
+                result = None if for_update and mismatched_cells else self._process_csv_row(row, for_update=for_update)
                 if result is not None:
                     key_hash, entry = result
                     pending_data[key_hash] = entry
@@ -358,38 +366,31 @@ class PendingVerificationService:
             OSError: If writing or renaming the pending verification file fails.
             csv.Error: If writing a CSV row fails.
         """
-        temp_file = f"{self.pending_file_path}.tmp"
-
+        pending_path = Path(self.pending_file_path)
         try:
-            Path(self.pending_file_path).parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_pending_file_directory()
+            with TemporaryDirectory(dir=pending_path.parent, prefix=f".{pending_path.name}.") as staging_dir:
+                temp_file = Path(staging_dir) / pending_path.name
+                with temp_file.open("w", newline="", encoding="utf-8") as f:
+                    fieldnames = ["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"]
+                    writer = csv.DictWriter(f, fieldnames=fieldnames)
+                    writer.writeheader()
 
-            with Path(temp_file).open("w", newline="", encoding="utf-8") as f:
-                fieldnames = ["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"]
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
+                    for entry in entries:
+                        writer.writerow(
+                            {
+                                "artist": entry.artist,
+                                "album": entry.album,
+                                "timestamp": entry.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                                "reason": entry.reason.value,
+                                "metadata": entry.metadata,
+                                "verification_attempts": str(entry.attempt_count),
+                            }
+                        )
 
-                for entry in entries:
-                    writer.writerow(
-                        {
-                            "artist": entry.artist,
-                            "album": entry.album,
-                            "timestamp": entry.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                            "reason": entry.reason.value,
-                            "metadata": entry.metadata,
-                            "verification_attempts": str(entry.attempt_count),
-                        }
-                    )
-
-            # Atomic rename
-            Path(temp_file).replace(self.pending_file_path)
-
+                temp_file.replace(pending_path)
         except (OSError, csv.Error) as save_error:
             self._error_callback(f"ERROR during blocking save of pending verification file: {save_error}")
-            if Path(temp_file).exists():
-                try:
-                    Path(temp_file).unlink()
-                except OSError as cleanup_e:
-                    self._error_callback(f"WARNING: Could not remove temporary pending file {temp_file}: {cleanup_e}")
             raise
 
     def _update_csv(self, change: Callable[[PendingQueue], bool]) -> tuple[PendingQueue, bool]:
@@ -559,28 +560,33 @@ class PendingVerificationService:
         def recheck_album(entries: PendingQueue) -> bool:
             """Record a recheck of the selected entry if it is current."""
             entry = entries.get(key)
-            if entry is None:
-                return False
             selected = expected_entry if expected_entry is not None else self.pending_albums.get(key)
-            if entry != selected:
+            if entry != selected or entry is None:
                 return False
             entries[key] = replace(entry, timestamp=datetime.now(UTC).replace(microsecond=0), attempt_count=entry.attempt_count + 1)
             return True
 
         await self._apply_pending_change(recheck_album, strict=strict)
 
-    async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
+    async def get_entry(self, artist: str, album: str, *, refresh: bool = False) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
 
         Args:
             artist: Artist name
             album: Album name
+            refresh: Read the current CSV before looking up the album.
 
         Returns:
             PendingAlbumEntry if found, None otherwise.
 
         """
         async with self._lock:
+            if refresh:
+                try:
+                    self.pending_albums = await asyncio.to_thread(self._read_csv_data, for_update=True)
+                except (OSError, csv.Error, UnicodeDecodeError):
+                    self.error_logger.exception("Cannot read pending entry for '%s - %s' from %s", artist, album, self.pending_file_path)
+                    return None
             album_key = self._generate_album_key(artist, album)
             return self.pending_albums.get(album_key)
 

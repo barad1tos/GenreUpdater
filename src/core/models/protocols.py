@@ -525,12 +525,15 @@ class PendingVerificationServiceProtocol(Protocol):
         self,
         artist: str,
         album: str,
+        *,
+        refresh: bool = False,
     ) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
 
         Args:
             artist: Artist name
             album: Album name
+            refresh: Read the current CSV before looking up the album.
 
         Returns:
             PendingAlbumEntry if found, None otherwise.

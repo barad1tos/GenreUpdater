@@ -590,16 +590,18 @@ class MockPendingVerificationService:
             for entry in self.pending_albums
         ]
 
-    async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
+    async def get_entry(self, artist: str, album: str, *, refresh: bool = False) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
 
         Args:
             artist: Artist name
             album: Album name
+            refresh: Ignored by the in-memory mock.
 
         Returns:
             PendingAlbumEntry if found, None otherwise.
         """
+        del refresh
         return next(
             (entry for entry in self.pending_albums if entry.artist == artist and entry.album == album),
             None,

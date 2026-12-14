@@ -436,6 +436,37 @@ class TestMusicUpdaterAllure:
         assert await other.get_attempt_count("Artist", "First album") == (0 if completed else 2)
 
     @pytest.mark.asyncio
+    async def test_pending_verification_defers_album_refreshed_during_lookup(self) -> None:
+        """A provider result for a superseded entry must never reach the year writer."""
+        deps = self.create_mock_dependencies()
+        pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        other = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        deps.pending_verification_service = pending
+        await pending.initialize()
+        await pending.mark_for_verification("Artist", "Album")
+        await other.initialize()
+
+        async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+            assert not update_pending
+            await other.mark_for_verification(artist, album, reason=VerificationReason.PRERELEASE)
+            return "2004", True, 90, {"2004": 90}
+
+        deps.external_api_service.get_album_year = lookup
+        updater = MusicUpdater(deps)
+        track = TrackDict(id="1", name="Song", artist="Artist", album="Album", year="1999")
+        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
+        write = AsyncMock(return_value=([], []))
+        updater.year_retriever.write_album_year = write
+
+        await updater.run_verify_pending(_force=True)
+
+        write.assert_not_awaited()
+        refreshed = await pending.get_entry("Artist", "Album")
+        assert refreshed is not None
+        assert refreshed.reason == VerificationReason.PRERELEASE
+        assert refreshed.attempt_count == 1
+
+    @pytest.mark.asyncio
     async def test_fetch_tracks_captures_library_mtime_before_fetch(self) -> None:
         """Test that library_mtime is captured before track fetch to prevent race conditions."""
         from datetime import UTC, datetime
@@ -640,7 +671,7 @@ class TestVerifyPendingUnavailable:
         with patch.object(updater, "_verify_single_pending_album", verify_album):
             await updater.run_verify_pending()
 
-        verify_album.assert_awaited_once_with("Up", "Here", "2001", ANY)
+        verify_album.assert_awaited_once_with(entries[1], "2001", ANY)
         pending.remove_from_pending.assert_awaited_once_with("Up", "Here", expected_entry=entries[1])
         pending.update_verification_timestamp.assert_not_awaited()
         assert any(f"unavailable: {LogFormat.dim('1')}" in message for message in deps.console_logger.info_messages)
@@ -1046,6 +1077,9 @@ class TestPendingVerificationWrites:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist=artist, album=album, reason=VerificationReason.NO_YEAR_FOUND)
             for artist, album in albums
         ]
+        entry_lookup = MockPendingVerificationService()
+        entry_lookup.pending_albums = entries
+        pending.get_entry = AsyncMock(side_effect=entry_lookup.get_entry)
         pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.record_recheck = AsyncMock()
         pending.update_verification_timestamp = AsyncMock()

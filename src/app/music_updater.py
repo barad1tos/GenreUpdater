@@ -364,21 +364,21 @@ class MusicUpdater:
         return True
 
     async def _verify_single_pending_album(
-        self, artist: str, album: str, year: str | None, journal: PendingWriteJournal | None
-    ) -> tuple[bool, bool] | Literal["locked"] | None:
+        self, entry: PendingAlbumEntry, year: str | None, journal: PendingWriteJournal | None
+    ) -> tuple[bool, bool] | Literal["locked", "stale"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
-            artist: Artist name
-            album: Album name
+            entry: Pending entry selected for this run
             year: Year found by providers, if available
             journal: Write-ahead journal for a real verification run
 
         Returns:
             Whether any tracks were written and whether all editable tracks have the target year.
-            Returns "locked" if a lock prevents the write, or None if no year or tracks were found.
+            Returns "locked" or "stale" when writes are deferred, or None if no year or tracks were found.
 
         """
+        artist, album = entry.artist, entry.album
         tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=journal is not None) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
@@ -389,6 +389,10 @@ class MusicUpdater:
                 album_tracks_by_id.setdefault(track.id, track)
         if not year or not album_tracks_by_id:
             return None
+
+        if journal is not None and await self.deps.pending_verification_service.get_entry(artist, album, refresh=True) != entry:
+            self.console_logger.info("Deferred year update for '%s - %s' after its pending queue entry changed", artist, album)
+            return "stale"
 
         album_tracks = list(album_tracks_by_id.values())
         written, changes = await self.year_retriever.write_album_year(
@@ -529,12 +533,12 @@ class MusicUpdater:
         verified: list[PendingAlbumEntry] = []
         failed_count = 0
         unavailable_count = 0
-        locked_count = 0
+        deferred_count = 0
         wrote_tracks = False
         try:
             for entry in albums_to_verify:
                 if self._skip_locked_pending_album(entry.artist, entry.album):
-                    locked_count += 1
+                    deferred_count += 1
                     continue
                 try:
                     year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
@@ -546,9 +550,9 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                result = await self._verify_single_pending_album(entry.artist, entry.album, year_str, journal)
-                if result == "locked":
-                    locked_count += 1
+                result = await self._verify_single_pending_album(entry, year_str, journal)
+                if isinstance(result, str):
+                    deferred_count += 1
                     continue
                 if result is not None:
                     album_written, complete = result
@@ -567,9 +571,9 @@ class MusicUpdater:
         if not report_saved:
             self.console_logger.warning("Pending verification did not finish publishing its writes; retry to recover the journal")
             return
-        checked_count = len(albums_to_verify) - locked_count
+        checked_count = len(albums_to_verify) - deferred_count
         if checked_count == 0:
-            return  # Each lock was already logged. Leave the schedule alone so unlocking allows a check.
+            return  # Each deferral was already logged. Leave the schedule alone so the next run can recheck.
 
         # A provider outage must not postpone the next run
         if unavailable_count == 0 and not self.deps.dry_run:
