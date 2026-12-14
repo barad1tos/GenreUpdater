@@ -395,11 +395,12 @@ class MusicUpdater:
         )
         return written, changes
 
-    async def _persist_pending_results(self, written: list[TrackDict], changes: list[ChangeLogEntry]) -> None:
-        """Keep pending writes in the snapshot and in a separate CSV for this run."""
+    async def _persist_pending_results(self, written: list[TrackDict], changes: list[ChangeLogEntry], verified: list[PendingAlbumEntry]) -> bool:
+        """Save completed pending writes before acknowledging them in the queue."""
         if self.deps.dry_run:
-            return
+            return True
 
+        report_saved = True
         try:
             # The next pipeline run needs the tool's writes to distinguish them from outside changes.
             if written:
@@ -407,13 +408,20 @@ class MusicUpdater:
         finally:
             if changes:
                 report_path = Path(self.app_config.logs_base_dir) / "csv" / f"changes_pending_{time.time_ns()}.csv"
-                save_changes_report(
+                report_saved = save_changes_report(
                     changes,
                     str(report_path),
                     console_logger=self.console_logger,
                     error_logger=self.error_logger,
                     compact_mode=self.app_config.reporting.change_display_mode == "compact",
+                    spreadsheet_safe=True,
                 )
+                if report_saved:
+                    self.console_logger.info("To revert these years, pass %s to revert_years with --backup-csv.", report_path)
+            if report_saved:
+                for entry in verified:
+                    await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album)
+        return report_saved
 
     async def run_verify_pending(self, _force: bool = False) -> None:
         """Re-verify albums that are pending year verification.
@@ -459,7 +467,7 @@ class MusicUpdater:
             LogFormat.dim(str(skipped_count)),
         )
 
-        verified_count = 0
+        verified: list[PendingAlbumEntry] = []
         failed_count = 0
         unavailable_count = 0
         locked_count = 0
@@ -489,31 +497,29 @@ class MusicUpdater:
                     if not self.deps.dry_run:
                         await pending_verification.record_recheck(entry.artist, entry.album)
                 else:
-                    verified_count += 1
+                    verified.append(entry)
                     album_tracks, album_changes = result
                     written.extend(album_tracks)
                     changes.extend(album_changes)
-                    if not self.deps.dry_run:
-                        await pending_verification.remove_from_pending(entry.artist, entry.album)
         finally:
             # Keep completed writes even if verification stopped before checking every album.
-            await self._persist_pending_results(written, changes)
+            report_saved = await self._persist_pending_results(written, changes, verified)
 
         checked_count = len(albums_to_verify) - locked_count
         if checked_count == 0:
             return  # Each lock was already logged. Leave the schedule alone so unlocking allows a check.
 
         # A provider outage must not postpone the next run
-        if unavailable_count == 0 and not self.deps.dry_run:
+        if unavailable_count == 0 and report_saved and not self.deps.dry_run:
             await pending_verification.update_verification_timestamp()
 
         duration = time.time() - start_time
-        if verified_count > 0:
+        if verified:
             self.console_logger.info(
                 "%s %s | verified: %s failed: %s unavailable: %s %s",
                 LogFormat.label("PENDING"),
                 LogFormat.success("DONE"),
-                LogFormat.success(str(verified_count)),
+                LogFormat.success(str(len(verified))),
                 LogFormat.dim(str(failed_count)),
                 LogFormat.dim(str(unavailable_count)),
                 LogFormat.duration(duration),

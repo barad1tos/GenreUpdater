@@ -6,6 +6,7 @@ Shared CSV operations used by reports and track sync modules.
 from __future__ import annotations
 
 import csv
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,6 +32,15 @@ TRACK_FIELDNAMES: list[str] = [
     "year_set_by_mgu",  # Year that MGU applied (for skip logic)
 ]
 
+FORMULA_PREFIXES = ("=", "+", "-", "@")
+
+
+def _spreadsheet_text(value: str | None) -> str | None:
+    """Use a leading tab in a quoted field to keep formula-like values as text."""
+    if value and unicodedata.normalize("NFKC", value).lstrip(" \t\r\n\v\f\0\ufeff").startswith(FORMULA_PREFIXES):
+        return f"\t{value}"
+    return value
+
 
 def save_csv(
     data: Sequence[dict[str, str]],
@@ -40,7 +50,8 @@ def save_csv(
     console_logger: logging.Logger,
     error_logger: logging.Logger,
     data_type: str,
-) -> None:
+    spreadsheet_safe: bool = False,
+) -> bool:
     """Save the provided data to a CSV file.
 
     Checks if the target directory for the CSV file exists, and creates it if not.
@@ -53,6 +64,10 @@ def save_csv(
         console_logger: Logger for console output.
         error_logger: Logger for error output.
         data_type: Type of data being saved (e.g., "tracks", "changes report").
+        spreadsheet_safe: Quote every cell and neutralize formula prefixes in text fields.
+
+    Returns:
+        Whether the file was saved successfully.
 
     """
     ensure_directory(str(Path(file_path).parent))
@@ -62,12 +77,12 @@ def save_csv(
 
     try:
         with Path(temp_file_path).open(mode="w", newline="", encoding="utf-8") as csvfile:
-            writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+            writer = csv.DictWriter(csvfile, fieldnames=fieldnames, quoting=csv.QUOTE_ALL if spreadsheet_safe else csv.QUOTE_MINIMAL)
             writer.writeheader()
             # Filter each row to include only keys present in fieldnames
             for row in data:
                 filtered_row = {field: row.get(field, "") for field in fieldnames}
-                writer.writerow(filtered_row)
+                writer.writerow({field: _spreadsheet_text(value) for field, value in filtered_row.items()} if spreadsheet_safe else filtered_row)
 
         # Atomic rename
         # On Windows, os.replace provides atomic replacement if the destination exists
@@ -80,6 +95,7 @@ def save_csv(
             file_path,
             len(data),
         )
+        return True
     except (OSError, UnicodeError):
         error_logger.exception("Failed to save %s to %s (%d entries)", data_type, file_path, len(data))
         # Clean up temporary file in case of error
@@ -92,3 +108,4 @@ def save_csv(
                     temp_file_path,
                     cleanup_e,
                 )
+        return False

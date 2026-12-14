@@ -482,7 +482,9 @@ def save_unified_changes_report(
     console_logger: logging.Logger,
     error_logger: logging.Logger,
     compact_mode: bool = False,
-) -> None:
+    *,
+    spreadsheet_safe: bool = False,
+) -> bool:
     """Pretty-print change summary to console and optionally persist full CSV.
 
     Args:
@@ -491,12 +493,16 @@ def save_unified_changes_report(
         console_logger: Logger for console output
         error_logger: Logger for errors
         compact_mode: If True, display changes in compact format with arrows
+        spreadsheet_safe: Quote CSV cells and neutralize formula prefixes in text fields
+
+    Returns:
+        Whether the CSV was saved or no CSV was needed.
 
     """
     # Handle empty changes case
     if not changes:
         _print_no_changes_summary()
-        return
+        return True
 
     # Sort and group changes
     changes_sorted = _sort_changes_by_artist_album(changes)
@@ -508,7 +514,7 @@ def save_unified_changes_report(
     if not console_changes:
         _print_no_changes_summary()
         # No real changes to save - skip CSV creation
-        return
+        return True
 
     grouped = _group_changes_by_type(console_changes)
 
@@ -528,14 +534,16 @@ def save_unified_changes_report(
     # CSV export if file path provided (only real changes where old != new)
     if file_path:
         ensure_directory(str(Path(file_path).parent), error_logger)
-        _save_csv(
+        return _save_csv(
             console_changes,  # Use filtered list - only actual changes
             _get_csv_fieldnames(),
             file_path=file_path,
             console_logger=console_logger,
             error_logger=error_logger,
             data_type=Misc.CHANGES_REPORT_TYPE,
+            spreadsheet_safe=spreadsheet_safe,
         )
+    return True
 
 
 def _convert_changelog_to_dict(item: dict[str, Any] | ChangeLogEntry) -> dict[str, Any]:
@@ -613,7 +621,8 @@ def save_changes_report(
     error_logger: logging.Logger | None = None,
     add_timestamp: bool = False,
     compact_mode: bool = True,  # Default to compact mode for better visibility
-) -> None:
+    spreadsheet_safe: bool = False,
+) -> bool:
     """Save the list of change dictionaries to a CSV file.
 
     By default, it overwrites the specified file. If `add_timestamp` is True,
@@ -626,6 +635,10 @@ def save_changes_report(
         error_logger: Logger for errors
         add_timestamp: If True, add timestamp to filename
         compact_mode: If True, display changes in compact format with yellow highlighting
+        spreadsheet_safe: Quote CSV cells and neutralize formula prefixes in text fields
+
+    Returns:
+        Whether the CSV was saved or no CSV was needed.
 
     """
     if console_logger is None:
@@ -645,10 +658,11 @@ def save_changes_report(
     # Generate final file path with optional timestamp (handle None)
     final_path = _add_timestamp_to_filename(file_path) if add_timestamp and file_path else file_path
 
-    save_unified_changes_report(
+    return save_unified_changes_report(
         converted_changes,
         final_path,
         console_logger,
         error_logger,
         compact_mode,
+        spreadsheet_safe=spreadsheet_safe,
     )

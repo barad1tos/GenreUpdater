@@ -18,6 +18,7 @@ from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
 from core.models.track_models import ChangeLogEntry, TrackDict
+from core.models.year_repair import build_revert_targets
 from core.tracks.track_delta import TrackDelta
 from services.pending_verification import PendingVerificationService
 from tests.factories import create_test_app_config
@@ -560,6 +561,7 @@ class TestVerifyPendingUnavailable:
             await updater.run_verify_pending()
 
         verify_album.assert_awaited_once_with("Up", "Here", "2001")
+        pending.remove_from_pending.assert_awaited_once_with("Up", "Here")
         pending.update_verification_timestamp.assert_not_awaited()
         assert any(f"unavailable: {LogFormat.dim('1')}" in message for message in deps.console_logger.info_messages)
 
@@ -583,6 +585,7 @@ class TestVerifyPendingUnavailable:
         with patch.object(updater, "_verify_single_pending_album", AsyncMock(return_value=([], []))):
             await updater.run_verify_pending()
 
+        pending.remove_from_pending.assert_awaited_once_with("Up", "Here")
         pending.update_verification_timestamp.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -1052,6 +1055,50 @@ class TestPendingVerificationWrites:
         assert len(list(csv_dir.glob("changes_pending_*.csv"))) == 2
         assert report.exists()
         assert pipeline_report.read_text(encoding="utf-8") == "previous pipeline report\n"
+
+    @pytest.mark.asyncio
+    async def test_pending_csv_preserves_revert_targets(self, tmp_path: Path) -> None:
+        track = TrackDict(id="1", name="@Track", artist="+Artist", album="-Album", year="1999")
+        written = [track.copy(year="2004")]
+        updater, _, _ = self._updater(track, written)
+        updater.app_config.logs_base_dir = str(tmp_path)
+        updater.year_retriever.write_album_year = AsyncMock(return_value=(written, [self._year_change(track, "2004")]))
+
+        await updater.run_verify_pending()
+
+        (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
+        csv_text = report.read_text(encoding="utf-8")
+        for value in (track.artist, track.album, track.name):
+            assert f'"\t{value}"' in csv_text
+        (target,) = build_revert_targets(config=updater.app_config, artist=track.artist, album=track.album, backup_csv_path=str(report))
+        assert (target.track_name, target.album, target.year_before_mgu) == ("@Track", "-Album", "1999")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save_succeeds", [True, False])
+    async def test_pending_entry_is_removed_after_its_report_is_saved(self, tmp_path: Path, save_succeeds: bool) -> None:
+        track = TrackDict(id="1", name="T", artist="A", album="B", year="1999")
+        written = [track.copy(year="2004")]
+        updater, _, remove = self._updater(track, written)
+        updater.app_config.logs_base_dir = str(tmp_path)
+        updater.year_retriever.write_album_year = AsyncMock(return_value=(written, [self._year_change(track, "2004")]))
+        if not save_succeeds:
+            (tmp_path / "csv").touch()
+
+        async def check_report(*_album_key: str) -> None:
+            """Require the CSV file before acknowledging the album."""
+            assert list((tmp_path / "csv").glob("changes_pending_*.csv"))
+
+        remove.side_effect = check_report
+        update_timestamp = AsyncMock()
+        with patch.object(updater.deps.pending_verification_service, "update_verification_timestamp", update_timestamp):
+            await updater.run_verify_pending()
+
+        if save_succeeds:
+            remove.assert_awaited_once_with("A", "B")
+            update_timestamp.assert_awaited_once_with()
+        else:
+            remove.assert_not_awaited()
+            update_timestamp.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_pending_verify_writes_only_the_matching_album_group(self) -> None:
