@@ -282,7 +282,7 @@ class PendingVerificationService:
 
         try:
             with Path(self.pending_file_path).open(encoding="utf-8") as f:
-                reader = csv.DictReader(f)
+                reader = csv.DictReader(f, strict=for_update)
                 fieldnames = list(reader.fieldnames) if reader.fieldnames else None
 
                 if not self._validate_csv_headers(fieldnames):
@@ -299,7 +299,8 @@ class PendingVerificationService:
 
             # Process data after closing the file
             for row in albums_data:
-                result = self._process_csv_row(row)
+                mismatched_cells = None in row or None in row.values()
+                result = None if for_update and mismatched_cells else self._process_csv_row(row)
                 if result is not None:
                     key_hash, entry = result
                     pending_data[key_hash] = entry
@@ -440,7 +441,7 @@ class PendingVerificationService:
                 if strict:
                     msg = f"Cannot save pending verification file {self.pending_file_path}"
                     raise OSError(msg) from e
-                self.error_logger.exception("Error saving pending verification file: %s", e)
+                self.error_logger.exception("Error updating pending verification file %s: %s", self.pending_file_path, e)
                 return False
             else:
                 if changed:

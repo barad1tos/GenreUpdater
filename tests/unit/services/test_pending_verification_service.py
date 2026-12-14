@@ -855,11 +855,20 @@ async def test_a_second_writer_waits_for_the_active_csv_update(service: PendingV
 
 
 @pytest.mark.asyncio
-async def test_mark_cannot_replace_unreadable_queue(service: PendingVerificationService) -> None:
+@pytest.mark.parametrize(
+    "damaged_queue",
+    [
+        b"artist,album,timestamp\nArtist,Unrecoverable,\xff\n",
+        b'artist,album,timestamp,reason,metadata\nArtist,Album,2026-01-01 00:00:00,no_year_found,"unterminated\n',
+        b"artist,album,timestamp,reason\nArtist,Album,2026-01-01 00:00:00,no_year_found,unexpected\n",
+        b"artist,album,timestamp,reason\nArtist,Album,2026-01-01 00:00:00\n",
+    ],
+    ids=["encoding", "quoting", "extra-cell", "missing-cell"],
+)
+async def test_mark_cannot_replace_unreadable_queue(service: PendingVerificationService, damaged_queue: bytes) -> None:
     """A failed reload must leave the original file available for recovery."""
     await service.initialize()
     pending_path = Path(service.pending_file_path)
-    damaged_queue = b"artist,album,timestamp\nArtist,Unrecoverable,\xff\n"
     pending_path.write_bytes(damaged_queue)
 
     await service.mark_for_verification("Artist", "New album")
