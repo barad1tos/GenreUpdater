@@ -375,7 +375,7 @@ class MusicUpdater:
         tracks = await self.track_processor.fetch_tracks_async(artist=artist)
         if self._skip_locked_pending_album(artist, album):
             return "locked"
-        album_tracks = [t for t in tracks if t.get("album", "") == album]
+        album_tracks = [track for track in tracks if track.album == album and album_group_artist(track) == artist]
         if not album_tracks:
             return None
 
