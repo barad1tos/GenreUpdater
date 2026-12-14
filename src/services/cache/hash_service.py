@@ -38,7 +38,7 @@ class UnifiedHashService:
         normalized_album = normalize_for_matching(album)
         key_string = f"{normalized_artist}|{normalized_album}"
 
-        return hashlib.sha256(key_string.encode()).hexdigest()
+        return hashlib.new(cls.ALGORITHM, key_string.encode()).hexdigest()
 
     @classmethod
     def hash_api_key(cls, artist: str, album: str, source: str) -> str:
@@ -57,7 +57,7 @@ class UnifiedHashService:
         normalized_album = normalize_for_matching(album)
         key_string = f"{normalized_source}:{normalized_artist}|{normalized_album}"
 
-        return hashlib.sha256(key_string.encode()).hexdigest()
+        return hashlib.new(cls.ALGORITHM, key_string.encode()).hexdigest()
 
     @classmethod
     def hash_generic_key(cls, data: Any) -> str:
@@ -75,7 +75,7 @@ class UnifiedHashService:
         # Handle different data types consistently (including nested dicts)
         # Using default=str ensures non-serializable values (datetime, Path, etc.) are converted
         key_string = json.dumps(data, sort_keys=True, default=str) if isinstance(data, dict) else str(data)
-        return hashlib.sha256(key_string.encode()).hexdigest()
+        return hashlib.new(cls.ALGORITHM, key_string.encode()).hexdigest()
 
     @classmethod
     def hash_pending_key(cls, track_id: str) -> str:
@@ -88,4 +88,4 @@ class UnifiedHashService:
             SHA256 hash string
         """
         key_string = f"pending:{track_id}"
-        return hashlib.sha256(key_string.encode()).hexdigest()
+        return hashlib.new(cls.ALGORITHM, key_string.encode()).hexdigest()
