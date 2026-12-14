@@ -122,6 +122,11 @@ class TestResolveNonNegativeFloat:
     def test_unconvertible_returns_default(self, value: object) -> None:
         assert resolve_non_negative_float(value, 42.0) == pytest.approx(42.0)
 
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), 10**400], ids=["nan", "inf", "negative-inf", "overflow"])
+    def test_non_finite_or_out_of_range_returns_default(self, value: float) -> None:
+        """Use the fallback when the input cannot become a finite float."""
+        assert resolve_non_negative_float(value, 42.0) == pytest.approx(42.0)
+
 
 # normalize_collaboration_artist
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
 import time
 from pathlib import Path
@@ -329,6 +330,51 @@ class TestGenericCacheService:
             assert service.get("start_year") == 1981
         finally:
             await service.stop_cleanup_task()
+
+    @pytest.mark.parametrize(
+        "expiry_json",
+        ["NaN", "Infinity", str(10**400), "1" + "0" * 5000],
+        ids=["nan", "inf", "overflow", "integer-digit-limit"],
+    )
+    @pytest.mark.asyncio
+    async def test_load_keeps_valid_entries_beside_invalid_expiry(self, tmp_path: Path, expiry_json: str) -> None:
+        """An invalid expiry cannot keep its entry alive or block restoration of valid entries."""
+        cache_file = tmp_path / "generic_cache.json"
+        payload = {
+            UnifiedHashService.hash_generic_key("invalid"): {"value": "invalid value", "expires_at": "invalid-expiry-token"},
+            UnifiedHashService.hash_generic_key("valid"): {"value": "cached value", "expires_at": time.time() + 3600},
+        }
+        original_contents = json.dumps(payload).replace('"invalid-expiry-token"', expiry_json)
+        cache_file.write_text(original_contents, encoding="utf-8")
+        logger = MagicMock()
+        service = GenericCacheService(create_test_app_config(), logger)
+        service.cache_file = cache_file
+
+        try:
+            await service.initialize()
+            assert service.get("valid") == "cached value"
+            assert service.get("invalid") is None
+            assert cache_file.read_text(encoding="utf-8") == original_contents
+            logger.warning.assert_called_once_with("Skipped %d generic cache entries with an invalid expiry in %s", 1, cache_file)
+        finally:
+            await service.stop_cleanup_task()
+
+    @pytest.mark.asyncio
+    async def test_load_raises_for_oversized_integer_in_value(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+        """Keep rejecting an unreadable value rather than restoring it with altered data."""
+        cache_file = tmp_path / "generic_cache.json"
+        payload = {"key": {"value": {"counter": "oversized-value-token"}, "expires_at": time.time() + 3600}}
+        original_contents = json.dumps(payload).replace('"oversized-value-token"', "1" + "0" * 5000)
+        cache_file.write_text(original_contents, encoding="utf-8")
+        service = GenericCacheService(create_test_app_config(), logging.getLogger(__name__))
+        service.cache_file = cache_file
+
+        with pytest.raises(ValueError, match="integer"):
+            await service.initialize()
+
+        assert not service.cache
+        assert cache_file.read_text(encoding="utf-8") == original_contents
+        assert "Failed to load generic cache file" in caplog.text
 
     def test_default_ttl_override_from_config(self) -> None:
         """Ensure explicit TTL in config is applied."""
