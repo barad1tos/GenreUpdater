@@ -135,18 +135,21 @@ def _read_backup_csv(
     backup_csv_path: str,
     artist: str,
     album: str | None,
-) -> list[RevertTarget]:
-    """Build revert targets from a backup track_list CSV.
+) -> list[RevertTarget] | None:
+    """Read an explicit changes report or a backup track list.
 
-    Matches by track ID primarily, with optional album filter.
+    Return None when a track list yields no targets or the file is missing.
+    An explicit changes report owns the selection, even when no rows match.
     """
     path = Path(backup_csv_path)
     if not path.exists():
-        return []
+        return None
 
     targets: list[RevertTarget] = []
     with path.open(encoding="utf-8") as f:
         reader = csv.DictReader(f)
+        if {"change_type", "track_name"}.issubset(reader.fieldnames or ()):
+            return [target for row in reader if (target := _changes_row_to_target(row, artist=artist, album=album)) is not None]
         for row in reader:
             row_artist = (row.get("artist", "") or "").strip()
             if row_artist.lower() != artist.lower():
@@ -163,7 +166,7 @@ def _read_backup_csv(
                         year_before_mgu=year_val,
                     )
                 )
-    return targets
+    return targets or None
 
 
 def _normalize_text(value: TrackFieldValue) -> str:
@@ -263,10 +266,10 @@ def build_revert_targets(
 ) -> list[RevertTarget]:
     """Build revert targets from either a backup CSV or the changes report.
 
-    If backup_csv_path is provided and readable, it is used; otherwise
-    the changes_report.csv is used.
+    An explicit changes report supplies its own selection. A missing backup
+    or one without matching track list rows falls back to changes_report.csv.
     """
-    if backup_csv_path and (targets := _read_backup_csv(backup_csv_path, artist, album)):
+    if backup_csv_path and (targets := _read_backup_csv(backup_csv_path, artist, album)) is not None:
         return targets
     return _read_changes_report(config, artist, album)
 
