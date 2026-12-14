@@ -232,6 +232,38 @@ async def test_reload_preserves_fallback_reason(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("album", "expected_reason", "expected_year"),
+    [
+        ("Greatest Hits", "special_album_compilation", "2000"),
+        ("B-Sides and Rarities", "special_album_special", "2000"),
+        ("Album (Remastered)", "special_album_reissue", "2020"),
+    ],
+)
+async def test_album_type_keeps_its_pending_reason(
+    service: PendingVerificationService,
+    album: str,
+    expected_reason: str,
+    expected_year: str,
+) -> None:
+    """Preserve each album type's CSV reason and year handling strategy."""
+    await service.initialize()
+    handler = YearFallbackHandler(
+        console_logger=service.console_logger,
+        pending_verification=service,
+        fallback_enabled=True,
+        absurd_year_threshold=1900,
+        year_difference_threshold=5,
+    )
+    track = TrackDict(id="1", name="Track", artist="Artist", album=album, year="2000")
+    selected_year = await handler.apply_year_fallback("2020", [track], is_definitive=False, confidence_score=50, artist=track.artist, album=album)
+    assert selected_year == expected_year
+
+    with Path(service.pending_file_path).open(encoding="utf-8", newline="") as stream:
+        assert [row["reason"] for row in csv.DictReader(stream)] == [expected_reason]
+
+
+@pytest.mark.asyncio
 async def test_is_verification_needed_returns_true_when_interval_elapsed(
     service: PendingVerificationService,
 ) -> None:

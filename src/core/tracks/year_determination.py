@@ -12,6 +12,7 @@ from typing import NamedTuple, TYPE_CHECKING
 
 from core.debug_utils import debug
 from core.logger import PLAIN_TEXT
+from core.models.cache_types import VerificationReason
 from core.models.protocols import YearLookupFailedError
 from core.models.track_status import is_prerelease_status
 from core.models.validators import is_empty_year, is_valid_year
@@ -471,16 +472,16 @@ class YearDeterminator:
         # Rejection reasons that indicate FALLBACK rejected the year update
         # These match the actual reasons set in year_fallback.py
         rejection_reasons = {
-            "suspicious_year_change",
-            "implausible_existing_year",
-            "absurd_year_no_existing",
-            "special_album_compilation",  # AlbumType.COMPILATION
-            "special_album_special",  # AlbumType.SPECIAL (B-Sides, Demo, Vault)
-            "special_album_reissue",  # AlbumType.REISSUE (Remastered, Anniversary, Deluxe)
+            VerificationReason.SUSPICIOUS_YEAR_CHANGE,
+            VerificationReason.IMPLAUSIBLE_EXISTING_YEAR,
+            VerificationReason.ABSURD_YEAR_NO_EXISTING,
+            VerificationReason.SPECIAL_ALBUM_COMPILATION,
+            VerificationReason.SPECIAL_ALBUM_SPECIAL,
+            VerificationReason.SPECIAL_ALBUM_REISSUE,
         }
 
         pending_entry = await self.pending_verification.get_entry(artist, album)
-        if pending_entry and pending_entry.reason.value in rejection_reasons:
+        if pending_entry and pending_entry.reason in rejection_reasons:
             verification_needed = await self.pending_verification.is_verification_needed(artist, album)
             if not verification_needed:
                 return pending_entry.reason.value
@@ -620,7 +621,7 @@ class YearDeterminator:
                 await self.pending_verification.mark_for_verification(
                     artist,
                     album,
-                    reason="suspicious_album_name",
+                    reason=VerificationReason.SUSPICIOUS_ALBUM_NAME,
                     metadata={
                         "unique_years": str(len(unique_years)),
                         "album_name_length": str(len(album_str)),
