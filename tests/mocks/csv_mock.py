@@ -56,7 +56,6 @@ class MockGetFullLogPath:
         return self.path_to_return
 
 
-# noinspection PyPep8Naming
 class MockLogger(logging.Logger):
     """Mock logger for testing with full logging.Logger compatibility."""
 
@@ -77,8 +76,9 @@ class MockLogger(logging.Logger):
         self.exception_messages: list[str] = []
 
     @staticmethod
-    def _format_message(message: str, *args: object) -> str:
-        """Format message with args."""
+    def _format_message(msg: object, *args: object) -> str:
+        """Render a logging message and apply the mock's positional arguments."""
+        message = logging.LogRecord("mock", logging.NOTSET, "", 0, msg, (), None).getMessage()
         if args:
             try:
                 return message % args
@@ -89,55 +89,43 @@ class MockLogger(logging.Logger):
 
     def info(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Mock info logging."""
-        message = str(msg)
-        formatted = self._format_message(message, *args)
-        self.info_messages.append(formatted)
+        self.info_messages.append(self._format_message(msg, *args))
 
     def warning(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Mock warning logging."""
-        message = str(msg)
-        formatted = self._format_message(message, *args)
-        self.warning_messages.append(formatted)
+        self.warning_messages.append(self._format_message(msg, *args))
 
     def error(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Mock error logging."""
-        message = str(msg)
-        formatted = self._format_message(message, *args)
-        self.error_messages.append(formatted)
+        self.error_messages.append(self._format_message(msg, *args))
 
     def debug(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Mock debug logging."""
-        message = str(msg)
-        formatted = self._format_message(message, *args)
-        self.debug_messages.append(formatted)
+        self.debug_messages.append(self._format_message(msg, *args))
 
     def critical(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Mock critical logging."""
-        message = str(msg)
-        formatted = self._format_message(message, *args)
-        self.critical_messages.append(formatted)
+        self.critical_messages.append(self._format_message(msg, *args))
 
     def exception(self, msg: object, *args: object, **_kwargs: Any) -> None:
         """Mock exception logging."""
-        message = str(msg)
-        formatted = self._format_message(message, *args)
+        formatted = self._format_message(msg, *args)
         self.exception_messages.append(formatted)
         self.error_messages.append(formatted)  # Exception also goes to error
 
     def log(self, level: int, msg: object, *args: object, **kwargs: Any) -> None:
         """Mock general log method."""
-        message = str(msg)
         # Map numeric levels to method calls
         if level >= 50:  # CRITICAL
-            self.critical(message, *args, **kwargs)
+            self.critical(msg, *args, **kwargs)
         elif level >= 40:  # ERROR
-            self.error(message, *args, **kwargs)
+            self.error(msg, *args, **kwargs)
         elif level >= 30:  # WARNING
-            self.warning(message, *args, **kwargs)
+            self.warning(msg, *args, **kwargs)
         elif level >= 20:  # INFO
-            self.info(message, *args, **kwargs)
+            self.info(msg, *args, **kwargs)
         else:  # DEBUG or lower
-            self.debug(message, *args, **kwargs)
+            self.debug(msg, *args, **kwargs)
 
     def set_level(self, level: int | str) -> None:
         """Mock set_level method."""
