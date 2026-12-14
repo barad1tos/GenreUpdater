@@ -968,6 +968,39 @@ class TestPendingVerificationWrites:
         return pending
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("force", "lock_before_write"), [(False, False), (True, False), (False, True)], ids=["due", "forced", "locked-during-lookup"]
+    )
+    async def test_locked_pending_album_keeps_its_year_and_queue_entry(self, force: bool, lock_before_write: bool) -> None:
+        deps = TestMusicUpdaterAllure.create_mock_dependencies()
+        pending = self._due(("A", "B"))
+        pending.is_verification_needed = AsyncMock(return_value=not force)
+        pending.record_recheck = AsyncMock()
+        deps.pending_verification_service = pending
+        lookup = AsyncMock(return_value=("2004", True, 90, {"2004": 90}))
+        deps.external_api_service.get_album_year = lookup
+        deps.year_lock_service.get_locked_year = MagicMock(return_value="1999", side_effect=[None, "1999"] if lock_before_write else None)
+        updater = MusicUpdater(deps)
+        track = TrackDict(id="1", name="T", artist="A", album="B", year="1999")
+        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
+        write = AsyncMock(return_value=([track.copy(year="2004")], []))
+        persist = AsyncMock()
+        updater.year_retriever.write_album_year = write
+        updater.snapshot_manager.persist_updates = persist
+
+        await updater.run_verify_pending(_force=force)
+
+        if lock_before_write:
+            lookup.assert_awaited_once_with("A", "B", update_pending=False)
+        else:
+            lookup.assert_not_awaited()
+        write.assert_not_awaited()
+        persist.assert_not_awaited()
+        pending.remove_from_pending.assert_not_awaited()
+        pending.record_recheck.assert_not_awaited()
+        pending.update_verification_timestamp.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_a_verified_album_reports_what_it_wrote(self) -> None:
         track = TrackDict(id="1", name="T", artist="A", album="B", year="")
         written = [track.copy(year="2004", year_set_by_mgu="2004")]

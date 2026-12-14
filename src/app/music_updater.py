@@ -37,6 +37,7 @@ from metrics.change_reports import (
 
 if TYPE_CHECKING:
     from datetime import datetime
+    from typing import Literal
 
     from core.models.cache_types import PendingAlbumEntry
     from core.models.track_models import ChangeLogEntry, TrackDict
@@ -343,7 +344,22 @@ class MusicUpdater:
         """
         await self.genre_service.run_update_genres(artist, force)
 
-    async def _verify_single_pending_album(self, artist: str, album: str, year: str) -> list[TrackDict] | None:
+    def _skip_locked_pending_album(self, artist: str, album: str) -> bool:
+        """Log and return whether a year lock prevents pending verification."""
+        locked_year = self.deps.year_lock_service.get_locked_year(artist, album)
+        if locked_year is None:
+            return False
+        self.console_logger.info(
+            "%s %s | %s - %s is locked at %s",
+            LogFormat.label("PENDING"),
+            LogFormat.dim("SKIP"),
+            artist,
+            album,
+            locked_year,
+        )
+        return True
+
+    async def _verify_single_pending_album(self, artist: str, album: str, year: str) -> list[TrackDict] | Literal["locked"] | None:
         """Write the providers' year to a pending album and take it off the pending list.
 
         Args:
@@ -352,10 +368,13 @@ class MusicUpdater:
             year: Year string found from API
 
         Returns:
-            The tracks written (empty when every editable track already carried the year), or None when the album was not verified
+            The tracks written, an empty list if the year was already set, "locked" if a lock prevents the write,
+            or None if verification failed.
 
         """
         tracks = await self.track_processor.fetch_tracks_async(artist=artist)
+        if self._skip_locked_pending_album(artist, album):
+            return "locked"
         album_tracks = [t for t in tracks if t.get("album", "") == album]
         if not album_tracks:
             return None
@@ -423,9 +442,13 @@ class MusicUpdater:
         verified_count = 0
         failed_count = 0
         unavailable_count = 0
+        locked_count = 0
         written: list[TrackDict] = []
         try:
             for entry in albums_to_verify:
+                if self._skip_locked_pending_album(entry.artist, entry.album):
+                    locked_count += 1
+                    continue
                 try:
                     year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
                 except YearLookupFailedError:
@@ -437,6 +460,9 @@ class MusicUpdater:
                     unavailable_count += 1
                     continue
                 album_written = await self._verify_single_pending_album(entry.artist, entry.album, year_str) if year_str else None
+                if album_written == "locked":
+                    locked_count += 1
+                    continue
                 if album_written is None:
                     failed_count += 1
                     if not self.deps.dry_run:
@@ -450,7 +476,11 @@ class MusicUpdater:
             if written and not self.deps.dry_run:
                 await self.snapshot_manager.persist_updates(written)
 
-        # A run that could not check every selected album must not postpone the next one
+        checked_count = len(albums_to_verify) - locked_count
+        if checked_count == 0:
+            return  # Each lock was already logged. Leave the schedule alone so unlocking allows a check.
+
+        # A provider outage must not postpone the next run
         if unavailable_count == 0 and not self.deps.dry_run:
             await pending_verification.update_verification_timestamp()
 
@@ -465,7 +495,7 @@ class MusicUpdater:
                 LogFormat.dim(str(unavailable_count)),
                 LogFormat.duration(duration),
             )
-        elif unavailable_count == len(albums_to_verify):
+        elif unavailable_count == checked_count:
             self.console_logger.info(
                 "%s %s | providers unavailable, nothing verified (%s %s) %s",
                 LogFormat.label("PENDING"),
