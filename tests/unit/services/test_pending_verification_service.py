@@ -134,7 +134,7 @@ def test_generate_album_key_uses_hash_service(service: PendingVerificationServic
         "services.pending_verification.UnifiedHashService.hash_pending_key",
         return_value="hashed-key",
     ) as hash_mock:
-        key = service.generate_album_key("Artist", "Album")
+        key = service.generate_album_key(" Artist ", " Album ")
     hash_mock.assert_called_once_with("Artist|Album")
     assert key == "hashed-key"
 
@@ -457,17 +457,9 @@ async def test_every_mark_is_an_attempt_without_a_recheck_interval(service: Pend
 @pytest.mark.asyncio
 async def test_a_prerelease_recheck_follows_its_own_days(service: PendingVerificationService, days_since_mark: int, attempts: int) -> None:
     await service.initialize()
-    await service.mark_for_verification("Artist", "Album", reason="prerelease", recheck_days=3)
-    key = service.generate_album_key("Artist", "Album")
-    entry = service.pending_albums[key]
-    service.pending_albums[key] = PendingAlbumEntry(
-        timestamp=entry.timestamp - timedelta(days=days_since_mark),
-        artist=entry.artist,
-        album=entry.album,
-        reason=entry.reason,
-        metadata=entry.metadata,
-        attempt_count=entry.attempt_count,
-    )
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(UTC) - timedelta(days=days_since_mark)
+        await service.mark_for_verification("Artist", "Album", reason="prerelease", recheck_days=3)
 
     await service.mark_for_verification("Artist", "Album", reason="prerelease", recheck_days=3)
 
@@ -477,17 +469,9 @@ async def test_a_prerelease_recheck_follows_its_own_days(service: PendingVerific
 @pytest.mark.asyncio
 async def test_a_mark_once_the_recheck_is_due_is_another_attempt(service: PendingVerificationService) -> None:
     await service.initialize()
-    await service.mark_for_verification("Artist", "Album")
-    key = service.generate_album_key("Artist", "Album")
-    entry = service.pending_albums[key]
-    service.pending_albums[key] = PendingAlbumEntry(
-        timestamp=entry.timestamp - timedelta(days=service.verification_interval_days + 1),
-        artist=entry.artist,
-        album=entry.album,
-        reason=entry.reason,
-        metadata=entry.metadata,
-        attempt_count=entry.attempt_count,
-    )
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(UTC) - timedelta(days=service.verification_interval_days + 1)
+        await service.mark_for_verification("Artist", "Album")
 
     await service.mark_for_verification("Artist", "Album")
 
@@ -544,17 +528,10 @@ async def test_attempt_count_persisted_to_csv(service: PendingVerificationServic
     """attempt_count should be persisted and loaded from CSV."""
     await service.initialize()
 
-    await service.mark_for_verification("Artist", "Album")
-    key = service.generate_album_key("Artist", "Album")
-    entry = service.pending_albums[key]
-    service.pending_albums[key] = PendingAlbumEntry(
-        timestamp=entry.timestamp - timedelta(days=service.verification_interval_days + 1),
-        artist=entry.artist,
-        album=entry.album,
-        reason=entry.reason,
-        metadata=entry.metadata,
-        attempt_count=entry.attempt_count,
-    )
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(UTC) - timedelta(days=service.verification_interval_days + 1)
+        await service.mark_for_verification("Artist", "Album")
+
     await service.mark_for_verification("Artist", "Album")
 
     with Path(service.pending_file_path).open(encoding="utf-8") as pending_file:
@@ -827,6 +804,67 @@ async def test_concurrent_marks_persist_every_album(
     reloaded = PendingVerificationService(service.config, MagicMock(), MagicMock())
     await reloaded.initialize()
     assert len(await reloaded.get_all_pending_albums()) == album_count
+
+
+@pytest.mark.asyncio
+async def test_independent_writers_preserve_each_others_pending_albums(service: PendingVerificationService) -> None:
+    """Independent services must compose queue changes on disk."""
+    other = PendingVerificationService(service.config, MagicMock(), MagicMock())
+    await service.initialize()
+    await other.initialize()
+
+    await service.mark_for_verification("Artist", "First album")
+    await other.mark_for_verification("Artist", "Second album")
+    await service.remove_from_pending("Artist", "First album")
+    await other.record_recheck("Artist", "First album")
+
+    await service.initialize()
+    assert [(entry.album, entry.attempt_count) for entry in await service.get_all_pending_albums()] == [("Second album", 1)]
+
+
+@pytest.mark.asyncio
+async def test_a_second_writer_waits_for_the_active_csv_update(service: PendingVerificationService) -> None:
+    """The shared file lock must cover the entire read, update, and save."""
+    other = PendingVerificationService(service.config, MagicMock(), MagicMock())
+    await service.initialize()
+    await other.initialize()
+
+    original_save = service._blocking_save
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def pause_write(entries: list[PendingAlbumEntry]) -> None:
+        """Pause the first writer while it owns the lock."""
+        write_started.set()
+        assert release_write.wait(5)
+        original_save(entries)
+
+    with patch.object(service, "_blocking_save", side_effect=pause_write):
+        async with asyncio.TaskGroup() as writers:
+            writers.create_task(service.mark_for_verification("Artist", "First album"))
+            try:
+                assert await asyncio.to_thread(write_started.wait, 5)
+                second = writers.create_task(other.mark_for_verification("Artist", "Second album"))
+                done, _ = await asyncio.wait({second}, timeout=0.1)
+                assert not done
+            finally:
+                release_write.set()
+
+    await service.initialize()
+    assert [entry.album for entry in await service.get_all_pending_albums()] == ["First album", "Second album"]
+
+
+@pytest.mark.asyncio
+async def test_mark_cannot_replace_unreadable_queue(service: PendingVerificationService) -> None:
+    """A failed reload must leave the original file available for recovery."""
+    await service.initialize()
+    pending_path = Path(service.pending_file_path)
+    damaged_queue = b"artist,album,timestamp\nArtist,Unrecoverable,\xff\n"
+    pending_path.write_bytes(damaged_queue)
+
+    await service.mark_for_verification("Artist", "New album")
+
+    assert pending_path.read_bytes() == damaged_queue
 
 
 @pytest.mark.asyncio

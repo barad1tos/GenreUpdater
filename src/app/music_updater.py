@@ -425,7 +425,7 @@ class MusicUpdater:
                 return False
         verified[:] = [entry for entry in verified if (entry.artist, entry.album) not in outside_edits]
         for entry in verified:
-            await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album)
+            await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album, expected_entry=entry)
         return True
 
     async def _publish_pending_writes(self, journal: PendingWriteJournal, snapshot_changes: list[ChangeLogEntry]) -> bool:
@@ -438,8 +438,9 @@ class MusicUpdater:
         if report_saved:
             pending = self.deps.pending_verification_service
             for artist, album in sorted(journal.state.outside_edits):
-                if await pending.is_verification_needed(artist, album):
-                    await pending.record_recheck(artist, album, strict=True)
+                entry = await pending.get_entry(artist, album)
+                if entry is not None and await pending.is_verification_needed(artist, album):
+                    await pending.record_recheck(artist, album, strict=True, expected_entry=entry)
             journal.finish()
         return report_saved
 
@@ -557,7 +558,7 @@ class MusicUpdater:
                         continue
                 failed_count += 1
                 if not self.deps.dry_run:
-                    await pending_verification.record_recheck(entry.artist, entry.album)
+                    await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry)
 
         finally:
             # Keep completed writes even if verification stopped before checking every album.

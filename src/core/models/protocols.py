@@ -496,23 +496,27 @@ class PendingVerificationServiceProtocol(Protocol):
         self,
         artist: str,
         album: str,
+        *,
+        expected_entry: PendingAlbumEntry | None = None,
     ) -> None:
         """Remove an album from pending verification.
 
         Args:
             artist: Artist name
             album: Album name
+            expected_entry: Entry to compare with disk, defaulting to the cached entry.
 
         """
         ...
 
-    async def record_recheck(self, artist: str, album: str, *, strict: bool = False) -> None:
+    async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Record a completed recheck for an album that is still pending.
 
         Args:
             artist: Artist name
             album: Album name
             strict: Require the queue update to reach disk before acknowledging the recheck.
+            expected_entry: Entry to compare with disk, defaulting to the cached entry.
 
         """
         ...

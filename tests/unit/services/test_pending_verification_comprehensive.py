@@ -93,13 +93,12 @@ def test_generate_album_key(service: PendingVerificationService) -> None:
 async def test_mark_for_verification(service: PendingVerificationService) -> None:
     """Marking an album should store metadata and persist changes."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()) as save_mock:
-        await service.mark_for_verification(
-            artist="Test Artist",
-            album="Test Album",
-            reason="prerelease",
-            metadata={"year": 2024},
-        )
+    await service.mark_for_verification(
+        artist="Test Artist",
+        album="Test Album",
+        reason="prerelease",
+        metadata={"year": 2024},
+    )
 
     key = service.generate_album_key("Test Artist", "Test Album")
     assert key in service.pending_albums
@@ -112,18 +111,16 @@ async def test_mark_for_verification(service: PendingVerificationService) -> Non
     metadata = json.loads(entry.metadata)
     assert metadata["year"] == 2024
     assert metadata["recheck_days"] == service.prerelease_recheck_days
-    assert save_mock.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_is_verification_needed(service: PendingVerificationService) -> None:
     """Albums past the verification interval should require a recheck."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()):
-        await service.mark_for_verification(
-            artist="A",
-            album="B",
-        )
+    await service.mark_for_verification(
+        artist="A",
+        album="B",
+    )
 
     key = service.generate_album_key("A", "B")
     entry = service.pending_albums[key]
@@ -144,11 +141,10 @@ async def test_is_verification_needed(service: PendingVerificationService) -> No
 async def test_is_verification_not_needed(service: PendingVerificationService) -> None:
     """Freshly added albums should not need verification."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()):
-        await service.mark_for_verification(
-            artist="A",
-            album="B",
-        )
+    await service.mark_for_verification(
+        artist="A",
+        album="B",
+    )
 
     assert await service.is_verification_needed("A", "B") is False
     assert await service.is_verification_needed("Unknown", "Album") is False
@@ -158,36 +154,33 @@ async def test_is_verification_not_needed(service: PendingVerificationService) -
 async def test_remove_from_pending(service: PendingVerificationService) -> None:
     """Removing an album should delete it and persist changes."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()) as save_mock:
-        await service.mark_for_verification(
-            artist="Test Artist",
-            album="Test Album",
-        )
-        await service.remove_from_pending(
-            artist="Test Artist",
-            album="Test Album",
-        )
+    await service.mark_for_verification(
+        artist="Test Artist",
+        album="Test Album",
+    )
+    await service.remove_from_pending(
+        artist="Test Artist",
+        album="Test Album",
+    )
 
-    key = service.generate_album_key("Test Artist", "Test Album")
-    assert key not in service.pending_albums
-    assert save_mock.await_count == 2  # mark + remove
+    await service.initialize()
+    assert await service.get_all_pending_albums() == []
 
 
 @pytest.mark.asyncio
 async def test_get_all_pending_albums(service: PendingVerificationService) -> None:
     """Retrieving all pending albums should return PendingAlbumEntry list."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()):
-        await service.mark_for_verification(
-            artist="Artist1",
-            album="Album1",
-        )
-        await service.mark_for_verification(
-            artist="Artist2",
-            album="Album2",
-            reason="prerelease",
-            metadata={"note": "promo"},
-        )
+    await service.mark_for_verification(
+        artist="Artist1",
+        album="Album1",
+    )
+    await service.mark_for_verification(
+        artist="Artist2",
+        album="Album2",
+        reason="prerelease",
+        metadata={"note": "promo"},
+    )
 
     pending = await service.get_all_pending_albums()
     assert len(pending) == 2
@@ -201,17 +194,16 @@ async def test_get_pending_albums_by_reason(
 ) -> None:
     """Filtering by reason should only return matching albums."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()):
-        await service.mark_for_verification(artist="Artist1", album="Album1")
-        await service.mark_for_verification(
-            artist="Artist2",
-            album="Album2",
-            reason="prerelease",
-        )
-        await service.mark_for_verification(
-            artist="Artist3",
-            album="Album3",
-        )
+    await service.mark_for_verification(artist="Artist1", album="Album1")
+    await service.mark_for_verification(
+        artist="Artist2",
+        album="Album2",
+        reason="prerelease",
+    )
+    await service.mark_for_verification(
+        artist="Artist3",
+        album="Album3",
+    )
 
     no_year = await service.get_pending_albums_by_reason("no_year_found")
     prerelease = await service.get_pending_albums_by_reason("prerelease")
@@ -222,43 +214,14 @@ async def test_get_pending_albums_by_reason(
 
 
 @pytest.mark.asyncio
-async def test_save_and_load_pending_albums(
-    service: PendingVerificationService,
-) -> None:
-    """Saving and loading should persist pending albums."""
-    await initialize_service_without_io(service)
+async def test_save_and_load_pending_albums(service: PendingVerificationService) -> None:
+    """A new instance should load the entry written by the normal queue operation."""
+    await service.initialize()
+    await service.mark_for_verification("Artist", "Album")
 
-    key = service.generate_album_key("Artist", "Album")
-    service.pending_albums[key] = PendingAlbumEntry(
-        timestamp=datetime(2024, 1, 1, tzinfo=UTC),
-        artist="Artist",
-        album="Album",
-        reason=VerificationReason.NO_YEAR_FOUND,
-        metadata="",
-    )
-
-    with patch("pathlib.Path.open", mock_open()) as mocked_open:
-        save_method_name = "_save_pending_albums"
-        save_method = cast(Callable[[], Awaitable[None]], getattr(service, save_method_name))
-        await save_method()
-    handle = mocked_open.return_value.__enter__.return_value
-    handle.write.assert_called()
-
-    csv_content = "artist,album,timestamp,reason,metadata\nArtist,Album,2024-01-01 00:00:00,no_year_found,\n"
-    service.pending_albums.clear()
-
-    with (
-        patch("os.path.exists", return_value=True),
-        patch(
-            "pathlib.Path.open",
-            mock_open(read_data=csv_content),
-        ),
-    ):
-        load_method_name = "_load_pending_albums"
-        load_method = cast(Callable[[], Awaitable[None]], getattr(service, load_method_name))
-        await load_method()
-
-    assert len(service.pending_albums) == 1
+    reloaded = PendingVerificationService(service.config, MagicMock(), MagicMock())
+    await reloaded.initialize()
+    assert await reloaded.get_all_pending_albums() == await service.get_all_pending_albums()
 
 
 @pytest.mark.asyncio
@@ -294,12 +257,11 @@ async def test_generate_problematic_albums_report(
 async def test_prerelease_recheck(service: PendingVerificationService) -> None:
     """Prerelease entries should respect recheck interval overrides."""
     await initialize_service_without_io(service)
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()):
-        await service.mark_for_verification(
-            artist="Artist",
-            album="Album",
-            reason="prerelease",
-        )
+    await service.mark_for_verification(
+        artist="Artist",
+        album="Album",
+        reason="prerelease",
+    )
 
     key = service.generate_album_key("Artist", "Album")
     entry = service.pending_albums[key]
@@ -321,17 +283,15 @@ async def test_thread_safety(service: PendingVerificationService) -> None:
     """Concurrent updates should maintain dictionary integrity."""
     await initialize_service_without_io(service)
 
-    with patch.object(service, "_save_pending_albums", new=AsyncMock()):
+    async def add_album(artist: str, album: str) -> None:
+        """Helper to add a pending album."""
+        await service.mark_for_verification(
+            artist=artist,
+            album=album,
+        )
 
-        async def add_album(artist: str, album: str) -> None:
-            """Helper to add a pending album."""
-            await service.mark_for_verification(
-                artist=artist,
-                album=album,
-            )
-
-        tasks = [add_album(f"Artist{i}", f"Album{i}") for i in range(10)]
-        await asyncio.gather(*tasks)
+    tasks = [add_album(f"Artist{i}", f"Album{i}") for i in range(10)]
+    await asyncio.gather(*tasks)
 
     pending = await service.get_all_pending_albums()
     assert len(pending) == 10
