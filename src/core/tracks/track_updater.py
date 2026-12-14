@@ -368,6 +368,8 @@ class TrackUpdater:
     ) -> bool:
         """Update a track's year with retry logic via DatabaseRetryHandler.
 
+        A non-boolean retry result raises TypeError before the batch counts the update.
+
         Args:
             track_id: Track ID to update
             new_year: Year to set
@@ -377,9 +379,6 @@ class TrackUpdater:
 
         Returns:
             True if successful, False otherwise
-
-        Raises:
-            TypeError: If execute_with_retry returns a non-bool result
 
         """
 
@@ -404,11 +403,7 @@ class TrackUpdater:
                 _do_update,
                 f"track_update:{track_id}",
             )
-            # Type narrowing — ty can't infer TypeVar from callable return type
-            if not isinstance(retry_result, bool):
-                msg = f"execute_with_retry returned {type(retry_result).__name__}, expected bool (track_id={track_id})"
-                raise TypeError(msg)
-            return retry_result
+            return self._validate_retry_result(retry_result, track_id=track_id)
         except (OSError, ValueError, RuntimeError):
             # All retries exhausted
             self.error_logger.exception(
@@ -419,6 +414,14 @@ class TrackUpdater:
                 new_year,
             )
             return False
+
+    @staticmethod
+    def _validate_retry_result(result: object, *, track_id: str) -> bool:
+        """Reject invalid retry results before the batch counts an update as successful."""
+        if not isinstance(result, bool):
+            message = f"execute_with_retry returned {type(result).__name__}, expected bool (track_id={track_id})"
+            raise TypeError(message)
+        return result
 
     def _validate_track_ids(
         self,
