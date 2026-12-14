@@ -361,9 +361,21 @@ class GenericCacheService:
 
         def blocking_load() -> OrderedDict[str, tuple[CacheableValue, float]]:
             """Load cache entries from disk within a worker thread."""
+            oversized_integer = object()
+            oversized_integer_count = 0
+
+            def parse_integer(token: str) -> object:
+                """Mark integer tokens that exceed Python's conversion limit."""
+                nonlocal oversized_integer_count
+                try:
+                    return int(token)
+                except ValueError:
+                    oversized_integer_count += 1
+                    return oversized_integer
+
             try:
                 with self.cache_file.open(encoding="utf-8") as file_handle:
-                    data = json.load(file_handle)
+                    data = json.load(file_handle, parse_int=parse_integer)
             except FileNotFoundError:
                 self.logger.debug("Generic cache file %s not found; starting fresh", self.cache_file)
                 return OrderedDict()
@@ -379,6 +391,10 @@ class GenericCacheService:
                     continue
                 value = entry.get("value")
                 expires_at = entry.get("expires_at")
+                if expires_at is oversized_integer:
+                    oversized_integer_count -= 1
+                    invalid_expiry_count += 1
+                    continue
                 if not isinstance(expires_at, (int, float)):
                     continue
                 expires_at_float = resolve_non_negative_float(expires_at, default=-1.0)
@@ -388,6 +404,11 @@ class GenericCacheService:
                 if expires_at_float <= now or expires_at_float - now > self._longest_ttl:
                     continue
                 restored[persisted_key] = (self._restore_value_from_disk(value), expires_at_float)
+            # Only expiry fields may discard an oversized integer. A malformed value still fails startup.
+            if oversized_integer_count:
+                message = "Oversized integer outside a generic cache expiry field"
+                self.logger.error("Failed to load generic cache file %s: %s", self.cache_file, message)
+                raise ValueError(message)
             if invalid_expiry_count:
                 self.logger.warning("Skipped %d generic cache entries with an invalid expiry in %s", invalid_expiry_count, self.cache_file)
             return restored
