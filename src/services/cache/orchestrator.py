@@ -243,7 +243,7 @@ class CacheOrchestrator(CacheServiceProtocol):
             self.generic_service.invalidate(f"tracks_{candidate}")
 
         if artist and album:
-            await self.album_service.invalidate_album(artist, album)
+            await self.invalidate_album_cache(artist, album)
             # The provider result cache stays: writing a year or genre to a track does not change what the providers
             # answered for its album. A renamed or removed track invalidates it through the library delta instead
             self.logger.debug("Invalidated caches for track: %s - %s", artist, album)
