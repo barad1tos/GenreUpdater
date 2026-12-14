@@ -417,11 +417,9 @@ class MusicUpdater:
         return bool(written), complete
 
     async def _persist_pending_results(self, verified: list[PendingAlbumEntry], journal: PendingWriteJournal | None) -> bool:
-        """Acknowledge completed albums after making their CSV and snapshot durable."""
-        if journal is None:
-            return True
+        """Acknowledge completed albums after publishing live writes, or record the dry-run removal."""
         outside_edits: set[tuple[str, str]] = set()
-        if journal.state.prepared or journal.state.confirmed:
+        if journal is not None and (journal.state.prepared or journal.state.confirmed):
             observed = await self.deps.ap_client.fetch_all_track_states()
             if not observed:
                 self.error_logger.error("Pending year writes remain staged in %s: Music.app returned no track index", journal.path)
@@ -563,8 +561,7 @@ class MusicUpdater:
                         verified.append(entry)
                         continue
                 failed_count += 1
-                if not self.deps.dry_run:
-                    await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry)
+                await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry)
 
         finally:
             # Keep completed writes even if verification stopped before checking every album.

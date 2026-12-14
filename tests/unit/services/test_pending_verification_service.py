@@ -337,6 +337,77 @@ async def test_remove_from_pending_removes_entry(service: PendingVerificationSer
     assert await service.get_all_pending_albums() == []
 
 
+async def test_dry_run_simulates_recheck_and_removal_without_changing_the_queue(
+    service: PendingVerificationService, config: AppConfig, console_logger: MagicMock, error_logger: MagicMock
+) -> None:
+    await service.mark_for_verification("Artist", "Album")
+    queue_path = Path(service.pending_file_path)
+    original_queue = queue_path.read_bytes()
+    preview = PendingVerificationService(config, console_logger, error_logger, dry_run=True)
+    await preview.initialize()
+
+    async with preview.preview_queue():
+        await preview.record_recheck("Artist", "Album")
+        assert await preview.get_attempt_count("Artist", "Album") == 2
+        await preview.remove_from_pending("Artist", "Missing")
+        await preview.remove_from_pending("Artist", "Album")
+        await preview.mark_for_verification("Artist", "New album")
+        await preview.remove_from_pending("Artist", "New album")
+        assert await preview.get_all_pending_albums() == []
+
+    assert queue_path.read_bytes() == original_queue
+    assert [entry.album for entry in await preview.get_all_pending_albums()] == ["Album"]
+    assert [action["action"] for action in preview.get_dry_run_actions()] == [
+        "record_recheck",
+        "remove_from_pending",
+        "mark_for_verification",
+        "remove_from_pending",
+    ]
+
+
+async def test_dry_run_marks_due_album_before_fallback_uses_the_attempt_count(
+    service: PendingVerificationService, config: AppConfig, console_logger: MagicMock, error_logger: MagicMock
+) -> None:
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(UTC) - timedelta(days=2)
+        await service.mark_for_verification("Artist", "Album")
+        await service.record_recheck("Artist", "Album")
+    queue_path = Path(service.pending_file_path)
+    original_queue = queue_path.read_bytes()
+    preview = PendingVerificationService(config, console_logger, error_logger, dry_run=True)
+    fallback = YearFallbackHandler(
+        console_logger=console_logger, pending_verification=preview, fallback_enabled=True, absurd_year_threshold=1900, year_difference_threshold=10
+    )
+    tracks = [TrackDict(id="1", name="Track", artist="Artist", album="Album", year="")]
+
+    async with preview.preview_queue():
+        assert await preview.get_attempt_count("Artist", "Album") == 2
+        await preview.mark_for_verification("Artist", "Album")
+        assert await preview.get_attempt_count("Artist", "Album") == 3
+        result = await fallback.apply_year_fallback("2001", tracks, artist="Artist", album="Album", is_definitive=False, confidence_score=1)
+        assert result == "2001"
+
+    assert queue_path.read_bytes() == original_queue
+    assert await preview.get_attempt_count("Artist", "Album") == 2
+
+
+async def test_dry_run_does_not_preview_removing_an_externally_updated_entry(
+    service: PendingVerificationService, config: AppConfig, console_logger: MagicMock, error_logger: MagicMock
+) -> None:
+    await service.mark_for_verification("Artist", "Album")
+    preview = PendingVerificationService(config, console_logger, error_logger, dry_run=True)
+
+    async with preview.preview_queue():
+        await service.mark_for_verification("Artist", "Album", reason=VerificationReason.PRERELEASE)
+        await preview.remove_from_pending("Artist", "Album")
+
+    assert preview.get_dry_run_actions() == []
+    assert (await _entry(service)).reason == VerificationReason.PRERELEASE
+
+    async with preview.preview_queue():
+        assert (await _entry(preview)).reason == VerificationReason.PRERELEASE
+
+
 @pytest.mark.asyncio
 async def test_get_pending_albums_by_reason_filters_results(
     service: PendingVerificationService,

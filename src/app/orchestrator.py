@@ -77,7 +77,7 @@ class Orchestrator:
         if not self.deps.dry_run or getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
             return await self._run_command(args)
 
-        async with self._dry_run_lock:
+        async with self._dry_run_lock, self.deps.pending_verification_service.preview_queue():
             sources = self._dry_run_sources()
             offsets = [len(collect()) for collect in sources]
             status = await self._run_command(args)
@@ -171,6 +171,7 @@ class Orchestrator:
             self.music_updater.track_processor.get_dry_run_actions,
             self.music_updater.database_verifier.get_dry_run_actions,
             self.music_updater.year_service.get_dry_run_actions,
+            self.deps.pending_verification_service.get_dry_run_actions,
         ]
         apple_client = self.deps.ap_client
         if isinstance(apple_client, DryRunAppleScriptClient):

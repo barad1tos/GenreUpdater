@@ -80,6 +80,7 @@ class PendingVerificationService:
         config: Typed application configuration
         console_logger: Logger for console output
         error_logger: Logger for error logging.
+        dry_run: Record proposed queue edits for the preview instead of writing the CSV.
 
     """
 
@@ -88,10 +89,15 @@ class PendingVerificationService:
         config: AppConfig,
         console_logger: logging.Logger,
         error_logger: logging.Logger,
+        *,
+        dry_run: bool = False,
     ) -> None:
         self.config = config
         self.console_logger = console_logger
         self.error_logger = error_logger
+        self._dry_run = dry_run
+        self._dry_run_actions: list[dict[str, object]] = []
+        self._preview_baseline: PendingQueue = {}
 
         # Get verification interval from config or use default (30 days)
         processing_config = config.year_retrieval.processing
@@ -350,6 +356,8 @@ class PendingVerificationService:
 
         async with self._lock:
             self.pending_albums = await loop.run_in_executor(None, self._blocking_load)
+            if self._dry_run:
+                self._preview_baseline = self.pending_albums.copy()
 
         if self.pending_albums:
             self.console_logger.info("Loaded %d pending albums for verification", len(self.pending_albums))
@@ -413,15 +421,38 @@ class PendingVerificationService:
                 self._blocking_save(list(entries.values()))
             return entries, changed
 
-    async def _apply_pending_change(self, change: Callable[[PendingQueue], bool], *, strict: bool = False) -> bool:
-        """Run a queue edit off the event loop and refresh the cache from disk.
+    @asynccontextmanager
+    async def preview_queue(self) -> AsyncGenerator[None]:
+        """Simulate edits from a fresh queue snapshot for one dry-run command."""
+        await self._load_pending_albums()
+        try:
+            await self._normalize_pending_album_keys()
+            yield
+        finally:
+            async with self._lock:
+                self.pending_albums = self._preview_baseline.copy()
+
+    async def _preview_entry_is_current(self, key: str) -> bool:
+        """Check whether the persisted entry changed since the preview began."""
+        try:
+            current_entries = await asyncio.to_thread(self._read_csv_data, for_update=True)
+        except (OSError, csv.Error, UnicodeDecodeError):
+            self.error_logger.exception("Cannot check pending verification file %s for a previewed edit", self.pending_file_path)
+            return False
+        return current_entries.get(key) == self._preview_baseline.get(key)
+
+    async def _apply_pending_change(
+        self, change: Callable[[PendingQueue], bool], *, strict: bool = False, preview_entry_key: str | None = None
+    ) -> bool:
+        """Apply a queue edit against disk or the dry-run snapshot.
 
         Args:
             change: Apply an edit to the current entries and report whether they changed.
             strict: Propagate save errors when a caller needs durable acknowledgement.
+            preview_entry_key: Verify that this persisted entry has not changed since the preview began.
 
         Returns:
-            Whether the update wrote a change to disk.
+            Whether the persisted or simulated queue changed.
 
         Raises:
             asyncio.CancelledError: If the save is cancelled; raised after the write ends.
@@ -430,6 +461,11 @@ class PendingVerificationService:
         loop = asyncio.get_running_loop()
 
         async with self._lock:
+            if self._dry_run:
+                if preview_entry_key is not None and not await self._preview_entry_is_current(preview_entry_key):
+                    return False
+                return change(self.pending_albums)
+
             save_future = loop.run_in_executor(None, self._update_csv, change)
             try:
                 self.pending_albums, changed = await asyncio.shield(save_future)
@@ -470,7 +506,7 @@ class PendingVerificationService:
     ) -> None:
         """Mark an album for future verification with reason and optional metadata.
 
-        Uses a hash key for storage. Saves asynchronously.
+        Uses a hash key for storage. Saves asynchronously or records the proposed mark in dry-run mode.
         If the album is already pending and its recheck is not due yet, the reason and metadata are replaced but the
         attempt count and the time of the attempt stay; otherwise the attempt counter goes up and the recheck restarts.
 
@@ -488,6 +524,7 @@ class PendingVerificationService:
         interval_override = self._normalize_recheck_days(recheck_days)
         if interval_override is None and reason_enum == VerificationReason.PRERELEASE:
             interval_override = self.prerelease_recheck_days
+        effective_interval = interval_override if interval_override is not None else self.verification_interval_days
 
         key_hash = self._generate_album_key(artist, album)
         metadata_payload: dict[str, Any] = {}
@@ -523,7 +560,19 @@ class PendingVerificationService:
             return
 
         saved_attempts = self.pending_albums[key_hash].attempt_count
-        effective_interval = interval_override if interval_override is not None else self.verification_interval_days
+        if self._dry_run:
+            self._dry_run_actions.append(
+                {
+                    "action": "mark_for_verification",
+                    "artist": artist.strip(),
+                    "album": album.strip(),
+                    "reason": reason_enum.value,
+                    "recheck_days": effective_interval,
+                    "attempt_count": saved_attempts,
+                    "metadata": self._parse_metadata(metadata_str),
+                }
+            )
+            return
 
         if reason_enum == VerificationReason.PRERELEASE:
             self.console_logger.info(
@@ -542,6 +591,10 @@ class PendingVerificationService:
                 reason_enum.value,
                 saved_attempts,
             )
+
+    def get_dry_run_actions(self) -> list[dict[str, object]]:
+        """Return queue edits recorded for the dry-run report."""
+        return self._dry_run_actions
 
     async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Record a completed recheck for an album that is still pending.
@@ -564,7 +617,17 @@ class PendingVerificationService:
             entries[key] = replace(entry, timestamp=datetime.now(UTC).replace(microsecond=0), attempt_count=entry.attempt_count + 1)
             return True
 
-        await self._apply_pending_change(recheck_album, strict=strict)
+        if await self._apply_pending_change(recheck_album, strict=strict, preview_entry_key=key) and self._dry_run:
+            rechecked = self.pending_albums[key]
+            self._dry_run_actions.append(
+                {
+                    "action": "record_recheck",
+                    "artist": rechecked.artist,
+                    "album": rechecked.album,
+                    "attempt_count": rechecked.attempt_count,
+                    "timestamp": rechecked.timestamp.isoformat(),
+                }
+            )
 
     async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
@@ -681,7 +744,7 @@ class PendingVerificationService:
         return entry.timestamp + timedelta(days=interval_days)
 
     async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
-        """Remove an album from the pending verification list.
+        """Remove an album from the pending list or preview its removal in dry-run mode.
 
         Args:
             artist: Artist name
@@ -700,7 +763,11 @@ class PendingVerificationService:
             del entries[key]
             return True
 
-        if await self._apply_pending_change(remove_album):
+        if not await self._apply_pending_change(remove_album, preview_entry_key=key):
+            return
+        if self._dry_run:
+            self._dry_run_actions.append({"action": "remove_from_pending", "artist": artist.strip(), "album": album.strip()})
+        else:
             self.console_logger.info("Removed '%s - %s' from pending verification", artist, album)
 
     # get_all_pending_albums is now an async method because it needs to acquire the lock
@@ -848,7 +915,7 @@ class PendingVerificationService:
         min_attempts: int = 3,
         report_path: str | None = None,
     ) -> int:
-        """Generate a report of pending albums with enough recorded attempts.
+        """Count pending albums with enough attempts and export them during a live run.
 
         The queue stores the latest attempt date. For multiple attempts the
         first attempt date and its elapsed days are unknown.
@@ -861,15 +928,18 @@ class PendingVerificationService:
             Number of problematic albums found
 
         """
+        async with self._lock:
+            report_entries = [entry for entry in self.pending_albums.values() if entry.attempt_count >= min_attempts]
+
+        if self._dry_run:
+            return len(report_entries)
+
         if report_path is None:
             report_path = get_full_log_path(
                 self.config,
                 "reporting",
                 self.config.reporting.problematic_albums_path,
             )
-
-        async with self._lock:
-            report_entries = [entry for entry in self.pending_albums.values() if entry.attempt_count >= min_attempts]
 
         report_entries.sort(key=lambda entry: entry.attempt_count, reverse=True)
         reported_at = datetime.now(UTC)
