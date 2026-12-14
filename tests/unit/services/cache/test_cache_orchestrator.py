@@ -11,6 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from core.models.track_models import TrackDict
+from services.cache.api_cache import ApiCacheService
+from services.cache.cache_config import CacheEvent, CacheEventType
+from services.cache.generic_cache import GenericCacheService
 from services.cache.orchestrator import CacheOrchestrator
 
 from tests.factories import create_test_app_config, release_record
@@ -188,6 +191,33 @@ class TestCacheOrchestrator:
             mock_set.assert_called_once_with("key", "value", 30)
 
     # Invalidation tests
+
+    def test_rebinds_fingerprint_handler(self, tmp_path: Path) -> None:
+        """Invalidate the artist view through the current API cache after a file moves."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        orchestrator = self.create_orchestrator(config)
+        initial_api = orchestrator.api_service
+        track = TrackDict(id="1", name="Song", artist="Artist", album="Album")
+        original_location = str(tmp_path / "original.m4a")
+        moved_location = str(tmp_path / "moved.m4a")
+        previous = orchestrator.refresh_track_fingerprints([track], {track.id: original_location}, {})
+
+        orchestrator.api_service = ApiCacheService(config)
+        orchestrator.set("tracks_Artist", "stale view")
+        current = orchestrator.refresh_track_fingerprints([track], {track.id: moved_location}, previous)
+        assert current[track.id] != previous[track.id]
+        assert orchestrator.get("tracks_Artist") is None
+
+        orchestrator.set("tracks_Artist", "refreshed view")
+        initial_api.event_manager.emit_event(
+            CacheEvent(CacheEventType.FINGERPRINT_CHANGED, track_id=track.id, fingerprint=current[track.id], metadata={"artist": "Artist"})
+        )
+        assert orchestrator.get("tracks_Artist") == "refreshed view"
+
+        orchestrator.api_service = initial_api
+        with patch.object(orchestrator.generic_service, "invalidate", wraps=orchestrator.generic_service.invalidate) as invalidate:
+            orchestrator.refresh_track_fingerprints([track], {track.id: original_location}, current)
+            invalidate.assert_called_once_with("tracks_Artist")
 
     @pytest.mark.asyncio
     async def test_invalidate_for_track(self) -> None:
@@ -379,6 +409,20 @@ class TestCacheOrchestrator:
             mock_album.assert_awaited_once()
             mock_api.assert_awaited_once()
             mock_generic.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_uses_replacement_cache(self, tmp_path: Path) -> None:
+        """Initialize and save the generic cache instance currently used for routing."""
+        orchestrator = self.create_orchestrator(create_test_app_config(logs_base_dir=str(tmp_path)))
+        generic_service = MagicMock(spec=GenericCacheService)
+
+        with patch.object(orchestrator, "generic_service", generic_service):
+            await orchestrator.initialize()
+            await orchestrator.save_cache()
+            await orchestrator.shutdown()
+
+        generic_service.initialize.assert_awaited_once()
+        generic_service.save_to_disk.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_get_last_run_timestamp(self) -> None:
