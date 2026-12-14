@@ -357,18 +357,18 @@ class GenericCacheService:
 
     async def _load_from_disk(self) -> None:
         """Load cache contents from disk if available."""
-        if not self.cache_file.exists():
-            self.logger.debug("Generic cache file %s not found; starting fresh", self.cache_file)
-            return
 
         def blocking_load() -> OrderedDict[str, tuple[CacheableValue, float]]:
             """Load cache entries from disk within a worker thread."""
             try:
                 with self.cache_file.open(encoding="utf-8") as file_handle:
                     data = json.load(file_handle)
-            except (json.JSONDecodeError, OSError) as e:
-                self.logger.warning("Failed to load generic cache file %s: %s", self.cache_file, e)
+            except FileNotFoundError:
+                self.logger.debug("Generic cache file %s not found; starting fresh", self.cache_file)
                 return OrderedDict()
+            except (OSError, ValueError) as e:
+                self.logger.exception("Failed to load generic cache file %s: %s", self.cache_file, e)
+                raise
 
             now = time.time()
             restored: OrderedDict[str, tuple[CacheableValue, float]] = OrderedDict()
@@ -387,7 +387,11 @@ class GenericCacheService:
 
         restored_cache = await asyncio.to_thread(blocking_load)
         if restored_cache:
-            self.cache.update(restored_cache)
+            # Entries already in memory keep their values and remain more recent in the LRU.
+            for key in reversed(restored_cache):
+                if key not in self.cache:
+                    self.cache[key] = restored_cache[key]
+                    self.cache.move_to_end(key, last=False)
             self.cleanup_expired()
             self.enforce_size_limits()
             self.logger.info("Loaded %d generic cache entries from [cyan]%s[/cyan]", len(restored_cache), self.cache_file.name)

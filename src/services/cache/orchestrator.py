@@ -49,6 +49,7 @@ class CacheOrchestrator(CacheServiceProtocol):
         self.config = config
         self.logger = logger or logging.getLogger(__name__)
         self._load_lock = asyncio.Lock()
+        self._load_attempted = False
         self._loaded = False
         # Initialize configuration manager later when needed
         self.config_manager = None
@@ -85,6 +86,7 @@ class CacheOrchestrator(CacheServiceProtocol):
             if self._loaded:
                 return
 
+            self._load_attempted = True
             self.logger.info("Initializing %s...", LogFormat.entity("CacheOrchestrator"))
             service_tasks = [(name, service.initialize()) for name, service in self._services.items()]
             results = await asyncio.gather(*(task for _, task in service_tasks), return_exceptions=True)
@@ -275,9 +277,13 @@ class CacheOrchestrator(CacheServiceProtocol):
         """Save all persistent caches to disk.
 
         Raises:
-            RuntimeError: If any cache was not saved; each failure is logged with its traceback first
+            RuntimeError: If startup has not completed after a load attempt or if a cache could not be saved
 
         """
+        if self._load_attempted and not self._loaded:
+            msg = "Cache startup has not completed; preserving the persisted cache files"
+            raise RuntimeError(msg)
+
         self.logger.info("Saving all caches to disk...")
 
         # Save services that have disk persistence

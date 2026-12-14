@@ -367,9 +367,6 @@ class ApiCacheService:
 
     async def _load_api_cache(self) -> None:
         """Load API cache from JSON file."""
-        if not self.api_cache_file.exists():
-            self.logger.info("API cache file does not exist, starting with empty cache")
-            return
 
         def blocking_load() -> dict[str, CachedApiResult]:
             """Synchronous load operation for thread executor."""
@@ -385,13 +382,17 @@ class ApiCacheService:
                 self.logger.info("Loaded %d API cache entries from %s", len(cache_entries), self.api_cache_file)
                 return cache_entries
 
+            except FileNotFoundError:
+                self.logger.info("API cache file does not exist, starting with empty cache")
+                return {}
             except (OSError, ValueError) as e:
                 self.logger.exception("Error loading API cache file %s: %s", self.api_cache_file, e)
-                return {}
+                raise
 
         # Run in thread to avoid blocking
         loaded_cache = await asyncio.to_thread(blocking_load)
-        self.api_cache.update(loaded_cache)
+        for key, entry in loaded_cache.items():
+            self.api_cache.setdefault(key, entry)
 
     def emit_track_removed(self, track_id: str, artist: str, album: str) -> None:
         """Emit track removed event for cache invalidation.

@@ -224,9 +224,6 @@ class AlbumCacheService:
 
     async def _load_album_years_cache(self) -> None:
         """Load album years cache from CSV file."""
-        if not self.album_years_cache_file.exists():
-            self.logger.info("Album cache file does not exist, starting with empty cache")
-            return
 
         def blocking_load() -> dict[str, AlbumCacheEntry]:
             """Synchronous load operation for thread executor."""
@@ -234,13 +231,19 @@ class AlbumCacheService:
 
         # Run in thread executor to avoid blocking
         loaded_cache = await asyncio.get_running_loop().run_in_executor(None, blocking_load)
-        self.album_years_cache.update(loaded_cache)
+        for key, entry in loaded_cache.items():
+            self.album_years_cache.setdefault(key, entry)
 
     def _read_csv_file(self) -> dict[str, AlbumCacheEntry]:
         """Read and parse CSV file containing album years data.
 
         Returns:
             Dictionary mapping hash keys to (artist, album, year) tuples
+
+        Raises:
+            OSError: If the existing cache file cannot be read
+            UnicodeDecodeError: If the cache file is not valid UTF-8
+            csv.Error: If the cache file cannot be parsed as CSV
         """
         album_data: dict[str, AlbumCacheEntry] = {}
 
@@ -257,8 +260,11 @@ class AlbumCacheService:
 
             self.logger.info("Loaded %d album entries from [cyan]%s[/cyan]", len(album_data), self.album_years_cache_file.name)
 
+        except FileNotFoundError:
+            self.logger.info("Album cache file does not exist, starting with empty cache")
         except (OSError, UnicodeDecodeError, csv.Error) as e:
             self.logger.exception("Error reading album cache file %s: %s", self.album_years_cache_file, e)
+            raise
 
         return album_data
 
