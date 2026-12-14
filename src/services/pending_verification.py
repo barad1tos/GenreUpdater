@@ -5,7 +5,7 @@ When an album's year cannot be definitely determined from external sources,
 it is added to this list with a timestamp. On future runs, albums whose
 verification period has elapsed will be checked again.
 
-File operations (_load_pending_albums, _save_pending_albums) are asynchronous
+File operations are asynchronous
 using asyncio's run_in_executor to avoid blocking the event loop.
 
 Refactored: Initial asynchronous loading handled in a separate async initialize method,
@@ -35,12 +35,15 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import fcntl
 import json
 import os
 from collections.abc import Callable
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from core.logger import LogFormat, get_full_log_path
@@ -50,7 +53,8 @@ from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Iterator
+    from collections.abc import AsyncGenerator, Iterator
+    from contextlib import AbstractAsyncContextManager
 
     from core.models.track_models import AppConfig
 
@@ -60,6 +64,7 @@ PENDING_LAST_VERIFY_SUFFIX: str = "_last_verify.txt"
 
 # Type alias for error callback used in blocking I/O operations
 ErrorCallback = Callable[[str], None]
+type PendingQueue = dict[str, PendingAlbumEntry]
 
 
 # noinspection PyTypeChecker
@@ -98,14 +103,13 @@ class PendingVerificationService:
             "pending_verification_file",
             "csv/pending_year_verification.csv",
         )
+        # The CSV itself is atomically replaced, so its inode cannot carry the lock.
+        self._queue_lock_path = Path(f"{self.pending_file_path}.lock")
         # In-memory cache: key -> PendingAlbumEntry
-        self.pending_albums: dict[str, PendingAlbumEntry] = {}
+        self.pending_albums: PendingQueue = {}
 
         # asyncio.Lock for thread-safe access to pending_albums cache
         self._lock = asyncio.Lock()
-        # Serializes disk writes: every save reuses one temp path, so overlapping
-        # executor threads would rename each other's temp file away
-        self._save_lock = asyncio.Lock()
 
         # Error callback for blocking operations (bridges sync code to logger)
         self._error_callback: ErrorCallback = self.error_logger.warning
@@ -154,7 +158,7 @@ class PendingVerificationService:
         TASK-004: Consolidated to use UnifiedHashService for consistent hashing
         across all services. Use cleaned album names for compatibility.
         """
-        track_id = f"{artist}|{album}"
+        track_id = f"{artist.strip()}|{album.strip()}"
         return UnifiedHashService.hash_pending_key(track_id)
 
     def generate_album_key(self, artist: str, album: str) -> str:
@@ -212,21 +216,25 @@ class PendingVerificationService:
                 self._error_callback(f"WARNING: Invalid timestamp format in pending file for '{artist} - {album}': {timestamp_str}")
                 return None
 
-    def _process_csv_row(self, row: dict[str, str]) -> tuple[str, PendingAlbumEntry] | None:
+    def _process_csv_row(self, row: dict[str, str], *, for_update: bool = False) -> tuple[str, PendingAlbumEntry] | None:
         """Process a single CSV row into album data.
 
         Args:
             row: Dictionary representing a CSV row
+            for_update: Reject invalid current-format attempt counts before changing the queue.
 
         Returns:
             Tuple of (key_hash, PendingAlbumEntry) or None if row invalid
 
+        Raises:
+            csv.Error: If a current-format attempt count is invalid during an update.
+
         """
-        artist = row.get("artist", "").strip()
-        album = row.get("album", "").strip()
-        timestamp_str = row.get("timestamp", "").strip()
-        reason_str = row.get("reason", "").strip()
-        metadata = row.get("metadata", "").strip()
+        artist = (row.get("artist") or "").strip()
+        album = (row.get("album") or "").strip()
+        timestamp_str = (row.get("timestamp") or "").strip()
+        reason_str = (row.get("reason") or "").strip()
+        metadata = (row.get("metadata") or "").strip()
         # verification_attempts counts rechecks; the attempt_count column it replaced counted every run
         per_recheck = "verification_attempts" in row
         attempt_count_str = (row.get("verification_attempts") if per_recheck else row.get("attempt_count")) or ""
@@ -242,8 +250,11 @@ class PendingVerificationService:
 
         # Parse attempt_count with fallback for legacy CSVs without this column
         try:
-            attempt_count = int(attempt_count_str) if attempt_count_str else 0
-        except ValueError:
+            attempt_count = int(attempt_count_str) if attempt_count_str or (for_update and per_recheck) else 0
+        except ValueError as error:
+            if for_update and per_recheck:
+                message = f"Invalid verification_attempts for '{artist} - {album}'"
+                raise csv.Error(message) from error
             attempt_count = 0
         # A per-run count says nothing about how often the album was rechecked, so it restarts at the first attempt
         if not per_recheck:
@@ -264,42 +275,61 @@ class PendingVerificationService:
             self._error_callback(f"WARNING: Error processing row in pending file for '{artist} - {album}': {row_e}")
             return None
 
-    def _read_csv_data(self) -> dict[str, PendingAlbumEntry]:
+    def _read_csv_data(self, *, for_update: bool = False) -> PendingQueue:
         """Read and parse CSV data from the pending file.
+
+        Args:
+            for_update: Require a complete, readable queue before changing it.
 
         Returns:
             Dictionary mapping hash keys to PendingAlbumEntry objects
 
+        Raises:
+            csv.Error: If the queue cannot be fully parsed for an update.
+            OSError: If the queue cannot be read for an update.
+            UnicodeDecodeError: If the queue cannot be decoded for an update.
+
         """
-        pending_data: dict[str, PendingAlbumEntry] = {}
+        pending_data: PendingQueue = {}
 
         try:
             with Path(self.pending_file_path).open(encoding="utf-8") as f:
-                reader = csv.DictReader(f)
+                reader = csv.DictReader(f, strict=for_update)
                 fieldnames = list(reader.fieldnames) if reader.fieldnames else None
 
                 if not self._validate_csv_headers(fieldnames):
-                    self._error_callback(
+                    message = (
                         f"WARNING: Pending verification CSV header missing expected fields in "
                         f"{self.pending_file_path}. Found: {fieldnames}. Skipping load."
                     )
+                    if for_update:
+                        raise csv.Error(message)
+                    self._error_callback(message)
                     return pending_data
 
                 albums_data = list(reader)
 
             # Process data after closing the file
             for row in albums_data:
-                result = self._process_csv_row(row)
+                mismatched_cells = None in row or None in row.values()
+                result = None if for_update and mismatched_cells else self._process_csv_row(row, for_update=for_update)
                 if result is not None:
                     key_hash, entry = result
                     pending_data[key_hash] = entry
+                elif for_update:
+                    message = f"Cannot update pending verification file {self.pending_file_path}: it contains an invalid row"
+                    raise csv.Error(message)
 
             return pending_data
 
         except FileNotFoundError as csv_error:
+            if for_update:
+                return {}
             self._error_callback(f"ERROR reading pending verification file {self.pending_file_path}: {csv_error}")
             return {}
         except (OSError, csv.Error, UnicodeDecodeError) as csv_error:
+            if for_update:
+                raise
             self._error_callback(f"UNEXPECTED ERROR during CSV read from {self.pending_file_path}: {csv_error}")
             return {}
 
@@ -340,50 +370,61 @@ class PendingVerificationService:
             OSError: If writing or renaming the pending verification file fails.
             csv.Error: If writing a CSV row fails.
         """
-        temp_file = f"{self.pending_file_path}.tmp"
-
+        pending_path = Path(self.pending_file_path)
         try:
-            Path(self.pending_file_path).parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_pending_file_directory()
+            with TemporaryDirectory(dir=pending_path.parent, prefix=f".{pending_path.name}.") as staging_dir:
+                temp_file = Path(staging_dir) / pending_path.name
+                with temp_file.open("w", newline="", encoding="utf-8") as f:
+                    fieldnames = ["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"]
+                    writer = csv.DictWriter(f, fieldnames=fieldnames)
+                    writer.writeheader()
 
-            with Path(temp_file).open("w", newline="", encoding="utf-8") as f:
-                fieldnames = ["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"]
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
+                    for entry in entries:
+                        writer.writerow(
+                            {
+                                "artist": entry.artist,
+                                "album": entry.album,
+                                "timestamp": entry.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                                "reason": entry.reason.value,
+                                "metadata": entry.metadata,
+                                "verification_attempts": str(entry.attempt_count),
+                            }
+                        )
 
-                for entry in entries:
-                    writer.writerow(
-                        {
-                            "artist": entry.artist,
-                            "album": entry.album,
-                            "timestamp": entry.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                            "reason": entry.reason.value,
-                            "metadata": entry.metadata,
-                            "verification_attempts": str(entry.attempt_count),
-                        }
-                    )
-
-            # Atomic rename
-            Path(temp_file).replace(self.pending_file_path)
-
+                temp_file.replace(pending_path)
         except (OSError, csv.Error) as save_error:
             self._error_callback(f"ERROR during blocking save of pending verification file: {save_error}")
-            if Path(temp_file).exists():
-                try:
-                    Path(temp_file).unlink()
-                except OSError as cleanup_e:
-                    self._error_callback(f"WARNING: Could not remove temporary pending file {temp_file}: {cleanup_e}")
             raise
 
-    async def _save_pending_albums(self, *, strict: bool = False) -> None:
-        """Save the current list of pending albums to the CSV file asynchronously.
-
-        Saves run one at a time, and each takes its snapshot only once it holds the
-        save lock, so the last write to land always carries the newest state.
-        A cancelled save keeps the lock until its executor write finishes, because
-        the thread cannot be stopped and would otherwise overlap the next save.
+    def _update_csv(self, change: Callable[[PendingQueue], bool]) -> tuple[PendingQueue, bool]:
+        """Read, modify, and replace the CSV under an exclusive file lock.
 
         Args:
+            change: Apply an edit to the current entries and report whether they changed.
+
+        Returns:
+            The current entries and whether the update wrote them to disk.
+
+        """
+        self._ensure_pending_file_directory()
+        with self._queue_lock_path.open("a+b") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            entries = self._read_csv_data(for_update=True)
+            changed = change(entries)
+            if changed:
+                self._blocking_save(list(entries.values()))
+            return entries, changed
+
+    async def _apply_pending_change(self, change: Callable[[PendingQueue], bool], *, strict: bool = False) -> bool:
+        """Run a queue edit off the event loop and refresh the cache from disk.
+
+        Args:
+            change: Apply an edit to the current entries and report whether they changed.
             strict: Propagate save errors when a caller needs durable acknowledgement.
+
+        Returns:
+            Whether the update wrote a change to disk.
 
         Raises:
             asyncio.CancelledError: If the save is cancelled; raised after the write ends.
@@ -391,34 +432,36 @@ class PendingVerificationService:
         """
         loop = asyncio.get_running_loop()
 
-        async with self._save_lock:
-            async with self._lock:
-                entries = list(self.pending_albums.values())
-
-            save_future = loop.run_in_executor(None, self._blocking_save, entries)
+        async with self._lock:
+            save_future = loop.run_in_executor(None, self._update_csv, change)
             try:
-                await asyncio.shield(save_future)
+                self.pending_albums, changed = await asyncio.shield(save_future)
             except asyncio.CancelledError:
-                await self._finish_cancelled_save(save_future, len(entries))
+                await self._finish_cancelled_save(save_future)
                 raise
-            except (OSError, csv.Error) as e:
+            except (OSError, csv.Error, UnicodeDecodeError) as e:
                 if strict:
                     msg = f"Cannot save pending verification file {self.pending_file_path}"
                     raise OSError(msg) from e
-                self.error_logger.exception("Error saving pending verification file: %s", e)
+                self.error_logger.exception("Error updating pending verification file %s: %s", self.pending_file_path, e)
+                return False
             else:
-                self.console_logger.info("Saved %d pending albums for verification", len(entries))
+                if changed:
+                    self.console_logger.info("Saved %d pending albums for verification", len(self.pending_albums))
+                return changed
 
-    async def _finish_cancelled_save(self, save_future: asyncio.Future[None], entry_count: int) -> None:
+    async def _finish_cancelled_save(self, save_future: asyncio.Future[tuple[PendingQueue, bool]]) -> None:
         """Wait for a cancelled save's executor write and report how it ended."""
         await asyncio.wait({save_future})
         if (save_error := save_future.exception()) is not None:
             self.error_logger.error(
-                "Error saving pending verification file after the save was cancelled (entries=%d): %s",
-                entry_count,
+                "Error saving pending verification file %s after the save was cancelled: %s",
+                self.pending_file_path,
                 save_error,
                 exc_info=save_error,
             )
+        else:
+            self.pending_albums, _ = save_future.result()
 
     async def mark_for_verification(
         self,
@@ -449,42 +492,40 @@ class PendingVerificationService:
         if interval_override is None and reason_enum == VerificationReason.PRERELEASE:
             interval_override = self.prerelease_recheck_days
 
-        # Acquire lock before modifying the in-memory cache
-        async with self._lock:
-            # Generate the hash key for the album
-            key_hash = self._generate_album_key(artist, album)
+        key_hash = self._generate_album_key(artist, album)
+        metadata_payload: dict[str, Any] = {}
+        if metadata:
+            metadata_payload |= metadata
+        if interval_override is not None:
+            metadata_payload["recheck_days"] = interval_override
+        metadata_str = json.dumps(metadata_payload) if metadata_payload else ""
 
-            # Check if entry already exists to get previous attempt count
-            existing_entry = self.pending_albums.get(key_hash)
-            now = datetime.now(UTC)
+        def mark_album(entries: PendingQueue) -> bool:
+            """Mark the album against the current persisted queue."""
+            existing_entry = entries.get(key_hash)
+            # Use the same precision in memory and in the CSV when comparing queued entries.
+            now = datetime.now(UTC).replace(microsecond=0)
             # The year search and its fallback mark a pending album on every run, each under its own reason; until the
             # recheck is due that is the same attempt, so the reason and metadata are refreshed and the count and time kept
             if existing_entry and now < self._recheck_time(existing_entry):
-                marked_at, new_attempt_count = existing_entry.timestamp, existing_entry.attempt_count
+                marked_at, attempt_count = existing_entry.timestamp, existing_entry.attempt_count
             else:
-                marked_at, new_attempt_count = now, (existing_entry.attempt_count + 1) if existing_entry else 1
+                marked_at, attempt_count = now, (existing_entry.attempt_count + 1) if existing_entry else 1
 
-            # Serialize metadata dict to JSON string to preserve type information
-            metadata_payload: dict[str, Any] = {}
-            if metadata:
-                metadata_payload |= metadata
-
-            if interval_override is not None:
-                metadata_payload["recheck_days"] = interval_override
-
-            metadata_str = json.dumps(metadata_payload) if metadata_payload else ""
-
-            # Store the entry using PendingAlbumEntry with updated attempt count
-            self.pending_albums[key_hash] = PendingAlbumEntry(
+            entries[key_hash] = PendingAlbumEntry(
                 timestamp=marked_at,
                 artist=artist.strip(),
                 album=album.strip(),
                 reason=reason_enum,
                 metadata=metadata_str,
-                attempt_count=new_attempt_count,
+                attempt_count=attempt_count,
             )
+            return True
 
-        # Log with the appropriate message based on reason
+        if not await self._apply_pending_change(mark_album):
+            return
+
+        saved_attempts = self.pending_albums[key_hash].attempt_count
         effective_interval = interval_override if interval_override is not None else self.verification_interval_days
 
         if reason_enum == VerificationReason.PRERELEASE:
@@ -493,7 +534,7 @@ class PendingVerificationService:
                 artist,
                 album,
                 effective_interval,
-                new_attempt_count,
+                saved_attempts,
             )
         else:
             self.console_logger.info(
@@ -502,39 +543,31 @@ class PendingVerificationService:
                 album,
                 effective_interval,
                 reason_enum.value,
-                new_attempt_count,
+                saved_attempts,
             )
 
-        # Save asynchronously after modifying the cache
-        await self._save_pending_albums()
-
-    async def record_recheck(self, artist: str, album: str, *, strict: bool = False) -> None:
+    async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Record a completed recheck for an album that is still pending.
 
         Args:
             artist: Artist name
             album: Album name
-            strict: Require the queue update to reach disk before acknowledging the recheck.
-
-        Raises:
-            OSError: If strict mode is enabled and the recheck cannot be saved.
+            strict: Raise OSError if the queue update cannot reach disk.
+            expected_entry: Entry to compare with disk, defaulting to the cached entry.
 
         """
         key = self._generate_album_key(artist, album)
-        async with self._lock:
-            entry = self.pending_albums.get(key)
-            if entry is None:
-                return
-            rechecked = replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
-            self.pending_albums[key] = rechecked
 
-        try:
-            await self._save_pending_albums(strict=strict)
-        except OSError:
-            async with self._lock:
-                if self.pending_albums.get(key) is rechecked:
-                    self.pending_albums[key] = entry
-            raise
+        def recheck_album(entries: PendingQueue) -> bool:
+            """Record a recheck of the selected entry if it is current."""
+            entry = entries.get(key)
+            selected = expected_entry if expected_entry is not None else self.pending_albums.get(key)
+            if entry != selected or entry is None:
+                return False
+            entries[key] = replace(entry, timestamp=datetime.now(UTC).replace(microsecond=0), attempt_count=entry.attempt_count + 1)
+            return True
+
+        await self._apply_pending_change(recheck_album, strict=strict)
 
     async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.
@@ -550,6 +583,44 @@ class PendingVerificationService:
         async with self._lock:
             album_key = self._generate_album_key(artist, album)
             return self.pending_albums.get(album_key)
+
+    def hold_current_entry(self, entry: PendingAlbumEntry) -> AbstractAsyncContextManager[bool]:
+        """Keep a selected entry current for the duration of a Music.app write.
+
+        Args:
+            entry: The pending album selected before looking up its year.
+
+        Returns:
+            A context manager yielding whether the entry is current and queue updates are blocked.
+        """
+        return self._hold_entry(entry)
+
+    @asynccontextmanager
+    async def _hold_entry(self, entry: PendingAlbumEntry) -> AsyncGenerator[bool]:
+        """Acquire the queue lock and reload the entry before yielding.
+
+        Args:
+            entry: The pending album selected by the verification run.
+
+        Yields:
+            bool: Whether the persisted entry still matches the selection under the lock.
+        """
+        async with self._lock:
+            with ExitStack() as queue_lock:
+                is_current = False
+                try:
+                    self._ensure_pending_file_directory()
+                    lock_file = queue_lock.enter_context(self._queue_lock_path.open("a+b"))
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.pending_albums = await asyncio.to_thread(self._read_csv_data, for_update=True)
+                except BlockingIOError:
+                    self.console_logger.debug("Pending queue is busy at %s", self.pending_file_path)
+                except (OSError, csv.Error, UnicodeDecodeError):
+                    self.error_logger.exception("Cannot read pending entry for '%s - %s' from %s", entry.artist, entry.album, self.pending_file_path)
+                else:
+                    key = self._generate_album_key(entry.artist, entry.album)
+                    is_current = self.pending_albums.get(key) == entry
+                yield is_current
 
     async def get_attempt_count(self, artist: str, album: str) -> int:
         """Get current verification attempt count for an album.
@@ -612,43 +683,28 @@ class PendingVerificationService:
             interval_days = override if override is not None else self.prerelease_recheck_days
         return entry.timestamp + timedelta(days=interval_days)
 
-    # remove_from_pending is now an async method because it calls async _save_pending_albums
-    async def remove_from_pending(self, artist: str, album: str) -> None:
+    async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Remove an album from the pending verification list.
-
-        Uses the hash key for removal. Saves asynchronously.
 
         Args:
             artist: Artist name
             album: Album name
+            expected_entry: Entry to compare with disk, defaulting to the cached entry.
 
         """
-        # Acquire lock before modifying the in-memory cache
-        async with self._lock:
-            # Generate the hash key for the album
-            key_hash = self._generate_album_key(artist, album)
+        key = self._generate_album_key(artist, album)
 
-            # Remove from the in-memory cache if the hash key exists
-            if key_hash in self.pending_albums:
-                # Retrieve the original artist / album from the stored entry for logging
-                entry = self.pending_albums[key_hash]
-                del self.pending_albums[key_hash]
-                self.console_logger.info(
-                    "Removed '%s - %s' from pending verification",
-                    entry.artist,
-                    entry.album,
-                )
-            # No need to save if the item wasn't found
-            else:
-                self.console_logger.debug(
-                    "Attempted to remove '%s - %s' from pending verification, but it was not found.",
-                    artist,
-                    album,
-                )
-                return  # Exit without saving if no removal occurred
+        def remove_album(entries: PendingQueue) -> bool:
+            """Remove the selected album if its persisted entry matches."""
+            entry = entries.get(key)
+            selected = expected_entry if expected_entry is not None else self.pending_albums.get(key)
+            if entry is None or entry != selected:
+                return False
+            del entries[key]
+            return True
 
-        # Save asynchronously after modifying the cache
-        await self._save_pending_albums()
+        if await self._apply_pending_change(remove_album):
+            self.console_logger.info("Removed '%s - %s' from pending verification", artist, album)
 
     # get_all_pending_albums is now an async method because it needs to acquire the lock
     # to safely access the in-memory cache.
@@ -749,12 +805,14 @@ class PendingVerificationService:
         Converts legacy keys that still contain raw album names with suffixes.
         After migration, saves the updated pending list to disk.
         """
-        async with self._lock:
+
+        def normalize_entries(entries: PendingQueue) -> bool:
+            """Normalize any legacy keys in the persisted queue."""
             # Collect updates first, then apply them to avoid modifying dict during iteration
             pending_updates: dict[str, PendingAlbumEntry] = {}
             keys_to_delete: list[str] = []
 
-            for old_key, entry in self.pending_albums.items():
+            for old_key, entry in entries.items():
                 new_key = self._generate_album_key(entry.artist, entry.album)
                 if new_key != old_key:
                     # Clean album name for storage as well
@@ -767,29 +825,26 @@ class PendingVerificationService:
                         error_logger=self.error_logger,
                     )
                     # Stage the update
-                    pending_updates[new_key] = PendingAlbumEntry(
-                        timestamp=entry.timestamp,
-                        artist=entry.artist,
-                        album=cleaned_album,
-                        reason=entry.reason,
-                        metadata=entry.metadata,
-                    )
+                    pending_updates[new_key] = replace(entry, album=cleaned_album)
                     keys_to_delete.append(old_key)
 
             # Apply all updates
             for new_key, new_entry in pending_updates.items():
-                self.pending_albums[new_key] = new_entry
+                entries[new_key] = new_entry
             for key_to_delete in keys_to_delete:
-                del self.pending_albums[key_to_delete]
+                del entries[key_to_delete]
 
             if pending_updates:
                 self.console_logger.info(
                     "Normalized %d pending album keys by removing suffixes.",
                     len(pending_updates),
                 )
-        if pending_updates:
-            # Save outside the lock to avoid prolonged blocking
-            await self._save_pending_albums()
+            return bool(pending_updates)
+
+        async with self._lock:
+            needs_normalization = any(key != self._generate_album_key(entry.artist, entry.album) for key, entry in self.pending_albums.items())
+        if needs_normalization:
+            await self._apply_pending_change(normalize_entries)
 
     async def generate_problematic_albums_report(
         self,

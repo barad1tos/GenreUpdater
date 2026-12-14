@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -364,21 +365,21 @@ class MusicUpdater:
         return True
 
     async def _verify_single_pending_album(
-        self, artist: str, album: str, year: str | None, journal: PendingWriteJournal | None
-    ) -> tuple[bool, bool] | Literal["locked"] | None:
+        self, entry: PendingAlbumEntry, year: str | None, journal: PendingWriteJournal | None
+    ) -> tuple[bool, bool] | Literal["locked", "stale"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
-            artist: Artist name
-            album: Album name
+            entry: Pending entry selected for this run
             year: Year found by providers, if available
             journal: Write-ahead journal for a real verification run
 
         Returns:
             Whether any tracks were written and whether all editable tracks have the target year.
-            Returns "locked" if a lock prevents the write, or None if no year or tracks were found.
+            Returns "locked" or "stale" when writes are deferred, or None if no year or tracks were found.
 
         """
+        artist, album = entry.artist, entry.album
         tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=journal is not None) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
@@ -391,9 +392,14 @@ class MusicUpdater:
             return None
 
         album_tracks = list(album_tracks_by_id.values())
-        written, changes = await self.year_retriever.write_album_year(
-            artist, album, album_tracks=album_tracks, year=year, reason="pipeline", before_write=journal.prepare if journal is not None else None
-        )
+        queue_guard = self.deps.pending_verification_service.hold_current_entry(entry) if journal is not None else nullcontext(True)
+        async with queue_guard as is_current:
+            if not is_current:
+                self.console_logger.info("Deferred year update for '%s - %s' because its pending entry could not be held current", artist, album)
+                return "stale"
+            written, changes = await self.year_retriever.write_album_year(
+                artist, album, album_tracks=album_tracks, year=year, reason="pipeline", before_write=journal.prepare if journal is not None else None
+            )
         if journal is not None:
             journal.confirm(changes)
         # Wait for at least one editable track and include confirmed writes returned as copies.
@@ -425,7 +431,7 @@ class MusicUpdater:
                 return False
         verified[:] = [entry for entry in verified if (entry.artist, entry.album) not in outside_edits]
         for entry in verified:
-            await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album)
+            await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album, expected_entry=entry)
         return True
 
     async def _publish_pending_writes(self, journal: PendingWriteJournal, snapshot_changes: list[ChangeLogEntry]) -> bool:
@@ -438,8 +444,9 @@ class MusicUpdater:
         if report_saved:
             pending = self.deps.pending_verification_service
             for artist, album in sorted(journal.state.outside_edits):
-                if await pending.is_verification_needed(artist, album):
-                    await pending.record_recheck(artist, album, strict=True)
+                entry = await pending.get_entry(artist, album)
+                if entry is not None and await pending.is_verification_needed(artist, album):
+                    await pending.record_recheck(artist, album, strict=True, expected_entry=entry)
             journal.finish()
         return report_saved
 
@@ -528,12 +535,12 @@ class MusicUpdater:
         verified: list[PendingAlbumEntry] = []
         failed_count = 0
         unavailable_count = 0
-        locked_count = 0
+        deferred_count = 0
         wrote_tracks = False
         try:
             for entry in albums_to_verify:
                 if self._skip_locked_pending_album(entry.artist, entry.album):
-                    locked_count += 1
+                    deferred_count += 1
                     continue
                 try:
                     year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
@@ -545,9 +552,9 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                result = await self._verify_single_pending_album(entry.artist, entry.album, year_str, journal)
-                if result == "locked":
-                    locked_count += 1
+                result = await self._verify_single_pending_album(entry, year_str, journal)
+                if isinstance(result, str):
+                    deferred_count += 1
                     continue
                 if result is not None:
                     album_written, complete = result
@@ -557,7 +564,7 @@ class MusicUpdater:
                         continue
                 failed_count += 1
                 if not self.deps.dry_run:
-                    await pending_verification.record_recheck(entry.artist, entry.album)
+                    await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry)
 
         finally:
             # Keep completed writes even if verification stopped before checking every album.
@@ -566,9 +573,9 @@ class MusicUpdater:
         if not report_saved:
             self.console_logger.warning("Pending verification did not finish publishing its writes; retry to recover the journal")
             return
-        checked_count = len(albums_to_verify) - locked_count
+        checked_count = len(albums_to_verify) - deferred_count
         if checked_count == 0:
-            return  # Each lock was already logged. Leave the schedule alone so unlocking allows a check.
+            return  # Each deferral was already logged. Leave the schedule alone so the next run can recheck.
 
         # A provider outage must not postpone the next run
         if unavailable_count == 0 and not self.deps.dry_run:

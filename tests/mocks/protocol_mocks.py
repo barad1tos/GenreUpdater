@@ -16,6 +16,7 @@ from core.tracks.track_delta import TrackState
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
+    from contextlib import AbstractAsyncContextManager
 
     from core.models.protocols import (
         AppleScriptClientProtocol,
@@ -536,14 +537,21 @@ class MockPendingVerificationService:
         self,
         artist: str,
         album: str,
+        *,
+        expected_entry: PendingAlbumEntry | None = None,
     ) -> None:
         """Remove an album from pending verification.
 
         Args:
             artist: Artist name
             album: Album name
+            expected_entry: Only remove this entry if supplied.
         """
-        self.pending_albums = [entry for entry in self.pending_albums if entry.artist != artist or entry.album != album]
+        self.pending_albums = [
+            entry
+            for entry in self.pending_albums
+            if (entry.artist, entry.album) != (artist, album) or (expected_entry is not None and entry != expected_entry)
+        ]
 
     async def get_all_pending_albums(self) -> list[PendingAlbumEntry]:
         """Get all pending albums.
@@ -573,12 +581,12 @@ class MockPendingVerificationService:
         # In tests, assume all pending albums are due for verification
         return any(entry.artist == artist and entry.album == album for entry in self.pending_albums)
 
-    async def record_recheck(self, artist: str, album: str, *, strict: bool = False) -> None:
+    async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Record a completed recheck in memory without a disk write."""
         del strict
         self.pending_albums = [
             replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
-            if entry.artist == artist and entry.album == album
+            if (entry.artist, entry.album) == (artist, album) and (expected_entry is None or entry == expected_entry)
             else entry
             for entry in self.pending_albums
         ]
@@ -597,6 +605,10 @@ class MockPendingVerificationService:
             (entry for entry in self.pending_albums if entry.artist == artist and entry.album == album),
             None,
         )
+
+    def hold_current_entry(self, entry: PendingAlbumEntry) -> AbstractAsyncContextManager[bool]:
+        """Yield whether the selected entry matches the in-memory queue."""
+        return contextlib.nullcontext(entry in self.pending_albums)
 
     async def get_attempt_count(self, artist: str, album: str) -> int:
         """Get current verification attempt count for an album.

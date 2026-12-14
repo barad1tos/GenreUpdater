@@ -403,6 +403,84 @@ class TestMusicUpdaterAllure:
         assert any(f"skipped: {skipped}" in line for line in deps.console_logger.info_messages)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("completed", [True, False], ids=["acknowledge", "recheck"])
+    async def test_pending_batch_preserves_a_concurrent_refresh(self, completed: bool) -> None:
+        """Finishing an old selection must preserve a newer entry and unrelated additions."""
+        deps = self.create_mock_dependencies()
+        pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        other = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        deps.pending_verification_service = pending
+        await pending.initialize()
+        await pending.mark_for_verification("Artist", "First album")
+        await pending.mark_for_verification("Artist", "Refreshed album")
+        await other.initialize()
+
+        async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+            """Commit concurrent queue changes while looking up the first album."""
+            assert not update_pending
+            if album == "First album":
+                await other.mark_for_verification(artist, "Refreshed album", reason=VerificationReason.PRERELEASE)
+                await other.mark_for_verification(artist, "Added album")
+            return "2004", True, 90, {"2004": 90}
+
+        deps.external_api_service.get_album_year = lookup
+        updater = MusicUpdater(deps)
+        with patch.object(updater, "_verify_single_pending_album", AsyncMock(return_value=(False, completed))):
+            await updater.run_verify_pending(_force=True)
+
+        await other.initialize()
+        refreshed = await other.get_entry("Artist", "Refreshed album")
+        assert refreshed is not None
+        assert refreshed.reason == VerificationReason.PRERELEASE
+        assert refreshed.attempt_count == 1
+        assert await other.get_attempt_count("Artist", "Added album") == 1
+        assert await other.get_attempt_count("Artist", "First album") == (0 if completed else 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("refresh_at", ["lookup", "write"])
+    async def test_pending_verification_coordinates_refresh_and_write(self, refresh_at: str) -> None:
+        """A refresh wins during lookup and waits when a year write has started."""
+        deps = self.create_mock_dependencies()
+        pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        other = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        deps.pending_verification_service = pending
+        await pending.initialize()
+        await pending.mark_for_verification("Artist", "Album")
+        await other.initialize()
+
+        async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+            """Refresh the selected album during lookup when requested."""
+            assert not update_pending
+            if refresh_at == "lookup":
+                await other.mark_for_verification(artist, album, reason=VerificationReason.PRERELEASE)
+            return "2004", True, 90, {"2004": 90}
+
+        deps.external_api_service.get_album_year = lookup
+        updater = MusicUpdater(deps)
+        track = TrackDict(id="1", name="Song", artist="Artist", album="Album", year="1999")
+        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
+
+        async with asyncio.TaskGroup() as writers:
+
+            async def write_while_refreshing(*_args: object, **_kwargs: object) -> tuple[list[TrackDict], list[ChangeLogEntry]]:
+                """Try to refresh the queue while Music.app is writing."""
+                refresh = writers.create_task(other.mark_for_verification("Artist", "Album", reason=VerificationReason.PRERELEASE))
+                done, _ = await asyncio.wait({refresh}, timeout=0.1)
+                assert not done
+                return [track.model_copy(update={"year": "2004"})], []
+
+            write = AsyncMock(side_effect=write_while_refreshing)
+            updater.year_retriever.write_album_year = write
+            await updater.run_verify_pending(_force=True)
+
+        assert write.await_count == (0 if refresh_at == "lookup" else 1)
+        await other.initialize()
+        refreshed = await other.get_entry("Artist", "Album")
+        assert refreshed is not None
+        assert refreshed.reason == VerificationReason.PRERELEASE
+        assert refreshed.attempt_count == 1
+
+    @pytest.mark.asyncio
     async def test_fetch_tracks_captures_library_mtime_before_fetch(self) -> None:
         """Test that library_mtime is captured before track fetch to prevent race conditions."""
         from datetime import UTC, datetime
@@ -607,8 +685,8 @@ class TestVerifyPendingUnavailable:
         with patch.object(updater, "_verify_single_pending_album", verify_album):
             await updater.run_verify_pending()
 
-        verify_album.assert_awaited_once_with("Up", "Here", "2001", ANY)
-        pending.remove_from_pending.assert_awaited_once_with("Up", "Here")
+        verify_album.assert_awaited_once_with(entries[1], "2001", ANY)
+        pending.remove_from_pending.assert_awaited_once_with("Up", "Here", expected_entry=entries[1])
         pending.update_verification_timestamp.assert_not_awaited()
         assert any(f"unavailable: {LogFormat.dim('1')}" in message for message in deps.console_logger.info_messages)
 
@@ -631,7 +709,7 @@ class TestVerifyPendingUnavailable:
         with patch.object(updater, "_verify_single_pending_album", AsyncMock(return_value=(False, True))):
             await updater.run_verify_pending()
 
-        pending.remove_from_pending.assert_awaited_once_with("Up", "Here")
+        pending.remove_from_pending.assert_awaited_once_with("Up", "Here", expected_entry=entries[1])
         pending.update_verification_timestamp.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -674,7 +752,7 @@ class TestVerifyPendingUnavailable:
         messages = deps.console_logger.info_messages
         assert any(f"no years found, unavailable: {LogFormat.dim('1')}" in message for message in messages)
         assert all("providers unavailable" not in message for message in messages)
-        pending.record_recheck.assert_awaited_once_with("Up", "Here")
+        pending.record_recheck.assert_awaited_once_with("Up", "Here", expected_entry=entries[1])
         pending.update_verification_timestamp.assert_not_awaited()
 
 
@@ -1013,6 +1091,9 @@ class TestPendingVerificationWrites:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist=artist, album=album, reason=VerificationReason.NO_YEAR_FOUND)
             for artist, album in albums
         ]
+        entry_lookup = MockPendingVerificationService()
+        entry_lookup.pending_albums = entries
+        pending.hold_current_entry = entry_lookup.hold_current_entry
         pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.record_recheck = AsyncMock()
         pending.update_verification_timestamp = AsyncMock()
@@ -1086,7 +1167,7 @@ class TestPendingVerificationWrites:
         pipeline_report.write_text("previous pipeline report\n", encoding="utf-8")
 
         await updater.run_verify_pending()
-        remove.assert_awaited_once_with("A", "B")
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
         persist.assert_awaited_once_with([self._year_change(track, "2004")])
         (report,) = csv_dir.glob("changes_pending_*.csv")
         with report.open(encoding="utf-8", newline="") as report_file:
@@ -1123,7 +1204,7 @@ class TestPendingVerificationWrites:
         assert (row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) == ("First", "1999", "2004")
         remove.assert_not_awaited()
         recheck = cast(AsyncMock, updater.deps.pending_verification_service.record_recheck)
-        recheck.assert_awaited_once_with("A", "B")
+        recheck.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
         persist.reset_mock()
         await updater.run_verify_pending()
@@ -1133,8 +1214,8 @@ class TestPendingVerificationWrites:
         with second_report.open(encoding="utf-8", newline="") as report_file:
             (row,) = csv.DictReader(report_file)
         assert (row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) == ("Second", "1999", "2004")
-        remove.assert_awaited_once_with("A", "B")
-        recheck.assert_awaited_once_with("A", "B")
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
+        recheck.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
     async def test_pending_csv_preserves_revert_targets(self, tmp_path: Path) -> None:
@@ -1164,8 +1245,9 @@ class TestPendingVerificationWrites:
         if not save_succeeds:
             (tmp_path / "csv").touch()
 
-        async def check_report(*_album_key: str) -> None:
+        async def check_report(*album_key: str, expected_entry: PendingAlbumEntry) -> None:
             """Require the CSV file before acknowledging the album."""
+            assert album_key == (expected_entry.artist, expected_entry.album)
             assert list((tmp_path / "csv").glob("changes_pending_*.csv"))
 
         remove.side_effect = check_report
@@ -1174,7 +1256,7 @@ class TestPendingVerificationWrites:
             await updater.run_verify_pending()
 
         if save_succeeds:
-            remove.assert_awaited_once_with("A", "B")
+            remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
             update_timestamp.assert_awaited_once_with()
         else:
             remove.assert_not_awaited()
@@ -1195,7 +1277,7 @@ class TestPendingVerificationWrites:
                 restarted.deps.ap_client, "fetch_all_track_states", AsyncMock(return_value={track.id: TrackState("2004", "purchased")})
             ):
                 await restarted.run_verify_pending()
-            remove_after_retry.assert_awaited_once_with("A", "B")
+            remove_after_retry.assert_awaited_once_with("A", "B", expected_entry=ANY)
             (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
             with report.open(encoding="utf-8", newline="") as report_file:
                 (row,) = csv.DictReader(report_file)
@@ -1230,7 +1312,7 @@ class TestPendingVerificationWrites:
         await updater.run_verify_pending()
 
         write.assert_awaited_once_with("A", "B", album_tracks=[solo, collaboration], year="2004", reason="pipeline", before_write=ANY)
-        pending.remove_from_pending.assert_awaited_once_with("A", "B")
+        pending.remove_from_pending.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
     async def test_the_run_folds_every_write_into_the_snapshot_once(self) -> None:
@@ -1284,7 +1366,7 @@ class TestPendingVerificationWrites:
         if dry_run:
             remove.assert_not_awaited()
         else:
-            remove.assert_awaited_once_with("A", "B")
+            remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
     async def test_duplicate_and_empty_ids_do_not_keep_an_album_pending(self) -> None:
@@ -1294,7 +1376,7 @@ class TestPendingVerificationWrites:
 
         await updater.run_verify_pending()
 
-        remove.assert_awaited_once_with("A", "B")
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
         persist.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -1308,7 +1390,7 @@ class TestPendingVerificationWrites:
 
         await updater.run_verify_pending()
 
-        remove.assert_awaited_once_with("A", "B")
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
     async def test_an_album_with_no_editable_track_stays_pending(self) -> None:
