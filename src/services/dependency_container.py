@@ -412,6 +412,16 @@ class DependencyContainer:
         """
         self._console_logger.debug("Closing %s...", LogFormat.entity("DependencyContainer"))
 
+        try:
+            await self._close_services()
+        finally:
+            if self._apple_script_client is not None:
+                self._apple_script_client.log_rate_limit_summary()
+
+        self._console_logger.debug("%s closed.", LogFormat.entity("DependencyContainer"))
+
+    async def _close_services(self) -> None:
+        """Flush API tasks before persisting and closing the cache."""
         # 1. FIRST: Close API orchestrator (flushes pending tasks)
         if self._api_orchestrator is not None:
             if not hasattr(self._api_orchestrator, "close"):
@@ -435,11 +445,6 @@ class DependencyContainer:
                     await self._cache_service.shutdown()
                 except (OSError, RuntimeError, asyncio.CancelledError) as e:
                     self._console_logger.warning("Failed to shutdown cache services: %s", e)
-
-        if self._apple_script_client is not None:
-            self._apple_script_client.log_rate_limit_summary()
-
-        self._console_logger.debug("%s closed.", LogFormat.entity("DependencyContainer"))
 
     def shutdown(self) -> None:
         """Clean up non-async resources and stop services."""

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -140,12 +141,13 @@ class TestDependencyContainerShutdown:
         await container.close()
 
     @pytest.mark.parametrize(
-        ("dry_run", "rate_limit_enabled", "run_read"),
+        ("dry_run", "rate_limit_enabled", "run_read", "close_error"),
         [
-            pytest.param(False, True, True, id="live-read"),
-            pytest.param(True, True, True, id="dry-run-read"),
-            pytest.param(False, False, True, id="limiter-disabled"),
-            pytest.param(False, True, False, id="limiter-unused"),
+            pytest.param(False, True, True, None, id="live-read"),
+            pytest.param(True, True, True, None, id="dry-run-read"),
+            pytest.param(False, False, True, None, id="limiter-disabled"),
+            pytest.param(False, True, False, None, id="limiter-unused"),
+            pytest.param(False, True, True, KeyError("pending task"), id="unexpected-close-error"),
         ],
     )
     @pytest.mark.asyncio
@@ -157,6 +159,7 @@ class TestDependencyContainerShutdown:
         dry_run: bool,
         rate_limit_enabled: bool,
         run_read: bool,
+        close_error: KeyError | None,
     ) -> None:
         """Report actual AppleScript requests once, including real reads during a dry run."""
         logger = logging.getLogger(__name__)
@@ -181,7 +184,7 @@ class TestDependencyContainerShutdown:
             patch.object(AppleScriptExecutor, "handle_subprocess_execution", new_callable=AsyncMock, return_value="index") as run_script,
         ):
             create_api.return_value.initialize = AsyncMock()
-            create_api.return_value.close = AsyncMock()
+            create_api.return_value.close = AsyncMock(side_effect=close_error)
             try:
                 await container.initialize()
                 if run_read:
@@ -190,7 +193,9 @@ class TestDependencyContainerShutdown:
                     await container.ap_client.run_script(UPDATE_PROPERTY, ["123", "year", "2020"])
                 assert not any(message.startswith("AppleScript rate limit:") for message in caplog.messages)
             finally:
-                await container.close()
+                close_expectation = pytest.raises(KeyError, match="pending task") if close_error is not None else nullcontext()
+                with close_expectation:
+                    await container.close()
 
         assert run_script.await_count == int(run_read)
         summaries = [message for message in caplog.messages if message.startswith("AppleScript rate limit:")]
