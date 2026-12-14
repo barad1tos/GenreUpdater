@@ -85,6 +85,7 @@ class YearBatchProcessor:
         dry_run: Whether to run in dry-run mode
         year_locks: Albums whose year a person chose; restored, never queried
         drift_decider: Decides a disputed outside change (dialog when someone is at the Mac)
+        extract_future_years: Extractor for the year precheck, using YearDeterminator by default
     """
 
     def __init__(
@@ -100,8 +101,10 @@ class YearBatchProcessor:
         dry_run: bool = False,
         year_locks: YearLockService,
         drift_decider: YearDriftDecider,
+        extract_future_years: Callable[[list[TrackDict]], list[int]] | None = None,
     ) -> None:
         self.year_determinator = year_determinator
+        self._extract_future_years = extract_future_years if extract_future_years is not None else YearDeterminator.extract_future_years
         self._year_locks = year_locks
         self._drift_decider = drift_decider
         # Outside changes the run could not judge (providers unreachable): copies at the snapshot's year, so the baseline
@@ -436,7 +439,7 @@ class YearBatchProcessor:
             return
 
         # Check for future years
-        future_years = YearDeterminator.extract_future_years(album_tracks)
+        future_years = self._extract_future_years(album_tracks)
         if future_years and await self.year_determinator.handle_future_years(artist, album, album_tracks, future_years):
             return
 

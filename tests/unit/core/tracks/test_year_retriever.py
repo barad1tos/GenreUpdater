@@ -251,6 +251,33 @@ class TestYearRetrieverAllure:
         assert future_year_2 in future_years
         assert current_year not in future_years  # Current year should not be included
 
+    @pytest.mark.parametrize("invalid_year", ["inf", "-inf", "1e309", "NaN"])
+    @pytest.mark.asyncio
+    async def test_future_year_survives_non_finite_album_metadata(self, invalid_year: str) -> None:
+        """Queue a valid future year when another track's stored year is non-finite."""
+        pending = MockPendingVerificationService()
+        config = create_test_app_config()
+        retriever = self.create_year_retriever(pending_verification=pending, config=config)
+        future_year = datetime.now(UTC).year + config.year_retrieval.processing.future_year_threshold + 1
+        tracks = [
+            _DummyTrackData.create(track_id="bad-year", year=invalid_year).copy(track_status="subscription"),
+            _DummyTrackData.create(track_id="future", year=f"{future_year}.0").copy(track_status="subscription"),
+        ]
+
+        updates, changes = await retriever.get_album_years_with_logs(tracks, force=True)
+
+        assert not updates
+        assert not changes
+        assert pending.marked_albums == [
+            (
+                tracks[0].artist,
+                tracks[0].album,
+                "prerelease",
+                {"expected_year": str(future_year), "track_count": "2"},
+                config.year_retrieval.processing.prerelease_recheck_days,
+            )
+        ]
+
     def test_extract_release_years_comprehensive(self) -> None:
         """Test release years extraction with filtering."""
         album_tracks = [

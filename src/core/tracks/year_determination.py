@@ -18,6 +18,7 @@ from core.models.track_status import is_prerelease_status
 from core.models.validators import is_empty_year, is_valid_year
 
 from .year_consistency import YearConsistencyChecker
+from .year_utils import resolve_non_negative_float
 
 if TYPE_CHECKING:
     import logging
@@ -694,7 +695,7 @@ class YearDeterminator:
 
     @staticmethod
     def extract_future_years(album_tracks: list[TrackDict]) -> list[int]:
-        """Extract future years from album tracks.
+        """Extract future years from album tracks with finite year values.
 
         Args:
             album_tracks: List of tracks from the album
@@ -707,14 +708,9 @@ class YearDeterminator:
         future_years: list[int] = []
 
         for track in album_tracks:
-            year_value = track.get("year")
-            if year_value is not None:
-                try:
-                    year_int = int(float(str(year_value)))
-                    if year_int > current_year:
-                        future_years.append(year_int)
-                except (ValueError, TypeError):
-                    continue
+            year = int(resolve_non_negative_float(track.get("year"), default=0.0))
+            if year > current_year:
+                future_years.append(year)
 
         return future_years
 
