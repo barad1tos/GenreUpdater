@@ -353,12 +353,19 @@ class SecurityValidator:
                 msg = f"XSS pattern detected: '{match.group()}'"
                 raise SecurityValidationError(msg, field_name, match.group())
 
-    def validate_file_path(self, file_path: str, allowed_base_paths: list[str] | None = None) -> str:
+    def validate_file_path(
+        self,
+        file_path: str,
+        allowed_base_paths: list[str] | None = None,
+        *,
+        max_length: int | None = MAX_PATH_LENGTH,
+    ) -> str:
         """Validate a file path to prevent path traversal attacks.
 
         Args:
             file_path: The file path to validate
             allowed_base_paths: Optional list of allowed base paths
+            max_length: Maximum input length, or None to rely on filesystem limits
 
         Returns:
             The validated and normalized file path
@@ -372,7 +379,7 @@ class SecurityValidator:
             raise SecurityValidationError(msg)
 
         # Check path length
-        if len(file_path) > MAX_PATH_LENGTH:
+        if max_length is not None and len(file_path) > max_length:
             msg = f"File path too long: {len(file_path)} characters"
             raise SecurityValidationError(msg)
 
@@ -381,24 +388,23 @@ class SecurityValidator:
                 file_path,
                 allowed_base_paths,
             )
-        except (ValueError, OSError) as e:
+        except (ValueError, OSError, RuntimeError) as e:
             msg = f"Invalid file path: {e}"
             raise SecurityValidationError(msg) from e
 
     def _validate_and_normalize_path(self, file_path: str, allowed_base_paths: list[str] | None) -> str:
-        # Expand user (~) and resolve path for proper validation
-        expanded_path = Path(file_path).expanduser().resolve()
-        normalized_path = str(expanded_path)
+        normalized_path = self._normalize_path(file_path)
+        resolved_path = Path(normalized_path)
 
         # Check for path traversal: ensure resolved path doesn't contain ".."
-        if ".." in expanded_path.parts:
+        if ".." in resolved_path.parts:
             msg = "Path traversal attempt detected"
             raise SecurityValidationError(msg)
 
         # Validate against allowed base paths if provided
         if allowed_base_paths:
-            allowed_resolved = [Path(base).expanduser().resolve() for base in allowed_base_paths]
-            if not any(str(expanded_path).startswith(str(base)) for base in allowed_resolved):
+            allowed_paths = [self._normalize_path(base) for base in allowed_base_paths]
+            if not any(resolved_path.is_relative_to(base) for base in allowed_paths):
                 msg = f"Path not within allowed base paths: '{normalized_path}'"
                 raise SecurityValidationError(msg)
 
@@ -416,7 +422,7 @@ class SecurityValidator:
             The normalized absolute path
 
         """
-        return str(Path(file_path).resolve())
+        return str(Path(file_path).expanduser().resolve())
 
     @staticmethod
     def _validate_track_id_format(track_id: str) -> None:

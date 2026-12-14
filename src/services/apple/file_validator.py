@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from core.models.validators import SecurityValidationError, SecurityValidator
+
 if TYPE_CHECKING:
     import logging
 
@@ -37,6 +39,7 @@ class AppleScriptFileValidator:
         self.apple_scripts_directory = apple_scripts_directory
         self.error_logger = error_logger
         self.console_logger = console_logger
+        self._path_validator = SecurityValidator(console_logger)
 
     def validate_script_path(self, script_path: str) -> bool:
         """Validate that the script path is safe to execute.
@@ -54,14 +57,8 @@ class AppleScriptFileValidator:
             if not script_path or not self.apple_scripts_directory:
                 return False
 
-            # Resolve the path to prevent directory traversal
-            resolved_path = Path(script_path).resolve()
-            scripts_directory = Path(self.apple_scripts_directory).resolve()
-
-            # Ensure the path is within the allowed directory (safe from path traversal)
-            if not resolved_path.is_relative_to(scripts_directory):
-                self.error_logger.error("Script path is outside allowed directory: %s", script_path)
-                return False
+            scripts_directory = Path(self.apple_scripts_directory).expanduser().resolve()
+            resolved_path = Path(self._path_validator.validate_file_path(script_path, [str(scripts_directory)], max_length=None))
 
             # Check for suspicious patterns below the scripts directory; its own location
             # may legitimately sit under hidden directories such as ~/.local/share
@@ -71,8 +68,8 @@ class AppleScriptFileValidator:
 
             return True
 
-        except (ValueError, TypeError) as e:
-            self.error_logger.exception("Invalid script path %s: %s", script_path, e)
+        except (SecurityValidationError, OSError, ValueError, TypeError, RuntimeError) as error:
+            self.error_logger.exception("Invalid script path %s: %s", script_path, error)
             return False
 
     def validate_script_file_access(self, script_path: str) -> bool:
