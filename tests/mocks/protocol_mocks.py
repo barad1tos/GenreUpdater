@@ -15,7 +15,7 @@ from core.models.track_models import CachedApiResult, TrackDict
 from core.tracks.track_delta import TrackState
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
     from contextlib import AbstractAsyncContextManager
 
     from core.models.protocols import (
@@ -504,6 +504,20 @@ class MockPendingVerificationService:
     async def initialize(self) -> None:
         """Initialize the pending verification service."""
         self.is_initialized = True
+
+    @contextlib.asynccontextmanager
+    async def preview_queue(self) -> AsyncGenerator[None]:
+        """Restore the in-memory queue after a preview."""
+        original_queue = self.pending_albums.copy()
+        try:
+            yield
+        finally:
+            self.pending_albums = original_queue
+
+    @staticmethod
+    def get_dry_run_actions() -> list[dict[str, object]]:
+        """Return no preview actions for tests that only need a stand-in queue."""
+        return []
 
     async def mark_for_verification(
         self,

@@ -148,15 +148,16 @@ async def test_year_retriever_updates_reach_the_report(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "command_line",
+    ("command_line", "lookup_year"),
     [
-        ["--dry-run", "update_years", "--artist", "Artist"],
-        ["update_years", "--artist", "Artist"],
-        ["--force", "--dry-run", "verify_pending"],
+        (["--dry-run", "update_years", "--artist", "Artist"], None),
+        (["update_years", "--artist", "Artist"], None),
+        (["--force", "--dry-run", "verify_pending"], None),
+        (["--force", "--dry-run", "verify_pending"], "2001"),
     ],
-    ids=["prerelease-preview", "prerelease-live", "forced-verification-preview"],
+    ids=["prerelease-preview", "prerelease-live", "forced-recheck-preview", "forced-removal-preview"],
 )
-async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, command_line: list[str]) -> None:
+async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, command_line: list[str], lookup_year: str | None) -> None:
     """Run the year commands against a real queue, snapshot and report without Music.app or providers."""
     args = CLI().parse_args(command_line)
     config = create_test_app_config(logs_base_dir=str(tmp_path), apple_scripts_dir=str(tmp_path))
@@ -174,10 +175,12 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
     original_queue = queue_path.read_bytes()
     deps = DependencyContainer("test.yaml", logger, logger, logger, logger, dry_run=args.dry_run, skip_api_validation=True)
     external_api = Mock(spec=ExternalApiOrchestrator)
-    external_api.get_album_year = AsyncMock(return_value=(None, False, 0, {}))
+    external_api.get_album_year = AsyncMock(return_value=(lookup_year, False, 0, {}))
     track = TrackDict(
         id="AABBCCDDEEFF0011", name="Track", artist="Artist", album="Album", year=str(datetime.now(UTC).year), track_status="prerelease"
     )
+    if lookup_year is not None:
+        track = track.copy(artist="Seed artist", album="Seed album", year="1999", track_status="subscription")
 
     with (
         patch("services.dependency_container.load_config", return_value=config),
@@ -207,10 +210,27 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
     actions = json.loads(report_path.read_text(encoding="utf-8"))
     if args.command == "verify_pending":
         external_api.get_album_year.assert_awaited_once_with("Seed artist", "Seed album", update_pending=False)
-        assert actions == []
+        if lookup_year is None:
+            assert len(actions) == 1
+            assert actions[0]["action"] == "record_recheck"
+            assert actions[0]["attempt_count"] == 2
+            assert datetime.fromisoformat(actions[0]["timestamp"]).tzinfo is not None
+        else:
+            assert any(action.get("track_id") == track.id and action.get("updates", {}).get("year") == lookup_year for action in actions)
+            assert {"action": "remove_from_pending", "artist": "Seed artist", "album": "Seed album"} in actions
     else:
         external_api.get_album_year.assert_not_awaited()
-        assert actions == [{"action": "mark_for_verification", "artist": "Artist", "album": "Album", "reason": "prerelease", "recheck_days": 7}]
+        assert actions == [
+            {
+                "action": "mark_for_verification",
+                "artist": "Artist",
+                "album": "Album",
+                "reason": "prerelease",
+                "recheck_days": 7,
+                "attempt_count": 1,
+                "metadata": {"all_prerelease": "true", "prerelease_count": "1", "recheck_days": 7, "track_count": "1"},
+            }
+        ]
 
 
 async def test_repeated_previews_on_one_orchestrator_report_only_current_actions(tmp_path: Path) -> None:

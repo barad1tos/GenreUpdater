@@ -77,7 +77,7 @@ class Orchestrator:
         if not self.deps.dry_run or getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
             return await self._run_command(args)
 
-        async with self._dry_run_lock:
+        async with self._dry_run_lock, self.deps.pending_verification_service.preview_queue():
             sources = self._dry_run_sources()
             offsets = [len(collect()) for collect in sources]
             status = await self._run_command(args)

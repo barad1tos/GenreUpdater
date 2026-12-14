@@ -351,11 +351,13 @@ class TestMusicUpdaterAllure:
         assert not await pending.is_verification_needed("Artist", "Album")
         queue_path = Path(pending.pending_file_path)
         original_queue = queue_path.read_bytes()
-        deps.pending_verification_service = pending
         deps.external_api_service.get_album_year_response = (None, False, 0, {})
 
         args = CLI().parse_args(arguments)
         deps.dry_run = args.dry_run
+        if args.dry_run:
+            pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger, dry_run=True)
+        deps.pending_verification_service = pending
         with (
             patch("app.orchestrator.is_music_app_running", return_value=True),
             patch("app.orchestrator.migrate_to_persistent_ids", new_callable=AsyncMock),
@@ -1352,7 +1354,7 @@ class TestPendingVerificationWrites:
             await updater.run_verify_pending()
 
         persist.assert_not_awaited()
-        remove.assert_not_awaited()
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
         update_timestamp.assert_not_awaited()
         assert not (tmp_path / "csv").exists()
 
@@ -1363,10 +1365,7 @@ class TestPendingVerificationWrites:
 
         await updater.run_verify_pending()
 
-        if dry_run:
-            remove.assert_not_awaited()
-        else:
-            remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
     async def test_duplicate_and_empty_ids_do_not_keep_an_album_pending(self) -> None:
