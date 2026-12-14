@@ -166,6 +166,7 @@ class YearRetriever:
             dry_run=self.dry_run,
             year_locks=year_locks,
             drift_decider=self._drift_decider,
+            extract_future_years=self._extract_future_years,
         )
 
     # Public API - Main Entry Points
