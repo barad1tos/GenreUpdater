@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from services.cache.cache_config import CacheContentType, SmartCacheConfig
 from services.cache.hash_service import UnifiedHashService
 from core.logger import LogFormat, ensure_directory, get_full_log_path
+from core.tracks.year_utils import resolve_non_negative_float
 
 if TYPE_CHECKING:
     from core.models.protocols import CacheableKey, CacheableValue
@@ -372,17 +373,23 @@ class GenericCacheService:
 
             now = time.time()
             restored: OrderedDict[str, tuple[CacheableValue, float]] = OrderedDict()
-            for key, entry in data.items():
+            invalid_expiry_count = 0
+            for persisted_key, entry in data.items():
                 if not isinstance(entry, dict):
                     continue
                 value = entry.get("value")
                 expires_at = entry.get("expires_at")
                 if not isinstance(expires_at, (int, float)):
                     continue
-                expires_at_float = float(expires_at)
+                expires_at_float = resolve_non_negative_float(expires_at, default=-1.0)
+                if expires_at_float < 0:
+                    invalid_expiry_count += 1
+                    continue
                 if expires_at_float <= now or expires_at_float - now > self._longest_ttl:
                     continue
-                restored[key] = (self._restore_value_from_disk(value), expires_at_float)
+                restored[persisted_key] = (self._restore_value_from_disk(value), expires_at_float)
+            if invalid_expiry_count:
+                self.logger.warning("Skipped %d generic cache entries with an invalid expiry in %s", invalid_expiry_count, self.cache_file)
             return restored
 
         restored_cache = await asyncio.to_thread(blocking_load)

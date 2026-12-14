@@ -6,6 +6,7 @@ These utilities are used across the year retrieval subsystem.
 
 from __future__ import annotations
 
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -64,14 +65,14 @@ def resolve_positive_int(value: Any, default: int) -> int:
 
 
 def resolve_non_negative_float(value: Any, default: float) -> float:
-    """Convert arbitrary value to non-negative float with fallback.
+    """Convert an arbitrary value to a finite, non-negative float with fallback.
 
     Args:
         value: Value to convert
-        default: Default value if conversion fails or result is negative
+        default: Default value if conversion fails or yields a negative or non-finite result
 
     Returns:
-        Non-negative float, or default if invalid
+        Finite, non-negative float, or default if invalid
 
     Examples:
         >>> resolve_non_negative_float(3.14, 0.0)
@@ -84,9 +85,9 @@ def resolve_non_negative_float(value: Any, default: float) -> float:
     """
     try:
         candidate = float(value)
-    except (TypeError, ValueError):
+    except (OverflowError, TypeError, ValueError):
         return default
-    return candidate if candidate >= 0 else default
+    return candidate if isfinite(candidate) and candidate >= 0 else default
 
 
 def normalize_collaboration_artist(artist: str) -> str:
