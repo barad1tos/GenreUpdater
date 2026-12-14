@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from core.models.track_models import TrackDict
+from services.cache.api_cache import ApiCacheService
+from services.cache.cache_config import CacheEvent, CacheEventType
 from services.cache.generic_cache import GenericCacheService
 from services.cache.orchestrator import CacheOrchestrator
 
@@ -189,6 +191,33 @@ class TestCacheOrchestrator:
             mock_set.assert_called_once_with("key", "value", 30)
 
     # Invalidation tests
+
+    def test_rebinds_fingerprint_handler(self, tmp_path: Path) -> None:
+        """Invalidate the artist view through the current API cache after a file moves."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        orchestrator = self.create_orchestrator(config)
+        initial_api = orchestrator.api_service
+        track = TrackDict(id="1", name="Song", artist="Artist", album="Album")
+        original_location = str(tmp_path / "original.m4a")
+        moved_location = str(tmp_path / "moved.m4a")
+        previous = orchestrator.refresh_track_fingerprints([track], {track.id: original_location}, {})
+
+        orchestrator.api_service = ApiCacheService(config)
+        orchestrator.set("tracks_Artist", "stale view")
+        current = orchestrator.refresh_track_fingerprints([track], {track.id: moved_location}, previous)
+        assert current[track.id] != previous[track.id]
+        assert orchestrator.get("tracks_Artist") is None
+
+        orchestrator.set("tracks_Artist", "refreshed view")
+        initial_api.event_manager.emit_event(
+            CacheEvent(CacheEventType.FINGERPRINT_CHANGED, track_id=track.id, fingerprint=current[track.id], metadata={"artist": "Artist"})
+        )
+        assert orchestrator.get("tracks_Artist") == "refreshed view"
+
+        orchestrator.api_service = initial_api
+        with patch.object(orchestrator.generic_service, "invalidate", wraps=orchestrator.generic_service.invalidate) as invalidate:
+            orchestrator.refresh_track_fingerprints([track], {track.id: original_location}, current)
+            invalidate.assert_called_once_with("tracks_Artist")
 
     @pytest.mark.asyncio
     async def test_invalidate_for_track(self) -> None:

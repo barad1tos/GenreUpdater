@@ -56,7 +56,8 @@ class CacheOrchestrator(CacheServiceProtocol):
         self.api_service: ApiCacheService = ApiCacheService(config, logger)
         self.generic_service: GenericCacheService = GenericCacheService(config, logger)
         self._fingerprint_generator = FingerprintGenerator(self.logger)
-        self.api_service.event_manager.register_event_handler(CacheEventType.FINGERPRINT_CHANGED, self._handle_fingerprint_changed)
+        self._fingerprint_events = self.api_service.event_manager
+        self._fingerprint_events.register_event_handler(CacheEventType.FINGERPRINT_CHANGED, self._handle_fingerprint_changed)
 
     @property
     def _services(self) -> dict[str, AlbumCacheService | ApiCacheService | GenericCacheService]:
@@ -189,6 +190,12 @@ class CacheOrchestrator(CacheServiceProtocol):
         if not self.api_service.cache_config.should_use_fingerprint_validation(CacheContentType.TRACK_METADATA):
             return previous_fingerprints
 
+        event_manager = self.api_service.event_manager
+        if event_manager is not self._fingerprint_events:
+            self._fingerprint_events.unregister_event_handler(CacheEventType.FINGERPRINT_CHANGED, self._handle_fingerprint_changed)
+            event_manager.register_event_handler(CacheEventType.FINGERPRINT_CHANGED, self._handle_fingerprint_changed)
+            self._fingerprint_events = event_manager
+
         fingerprints: dict[str, str] = {}
         for track in tracks:
             previous = previous_fingerprints.get(track.id, "")
@@ -203,7 +210,7 @@ class CacheOrchestrator(CacheServiceProtocol):
             fingerprint = self._fingerprint_generator.generate_track_fingerprint({"persistent_id": track.id, "location": location})
             fingerprints[track.id] = fingerprint
             if fingerprint != previous:
-                self.api_service.event_manager.emit_event(
+                event_manager.emit_event(
                     CacheEvent(
                         CacheEventType.FINGERPRINT_CHANGED,
                         track_id=track.id,

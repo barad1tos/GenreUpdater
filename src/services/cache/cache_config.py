@@ -299,6 +299,16 @@ class EventDrivenCacheManager:
         self._event_handlers[event_type].append(handler)
         self.logger.debug("Registered handler for %s", event_type.value)
 
+    def unregister_event_handler(self, event_type: CacheEventType, handler: Callable[[CacheEvent], None]) -> None:
+        """Unregister the handler for future emissions of the event.
+
+        Args:
+            event_type: Type of cache event
+            handler: Callback to unregister
+        """
+        if handlers := self._event_handlers.get(event_type):
+            self._event_handlers[event_type] = [registered for registered in handlers if registered != handler]
+
     def emit_event(self, event: CacheEvent) -> None:
         """Emit cache event to trigger invalidation.
 
