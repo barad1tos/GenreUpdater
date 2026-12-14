@@ -332,7 +332,7 @@ class YearRetriever:
 
         """
         # Group tracks by album
-        albums = YearBatchProcessor.group_tracks_by_album(tracks)
+        albums = self._group_tracks_by_album(tracks)
         self.console_logger.info("Processing %d albums for year updates", len(albums))
 
         # Initialize result containers
