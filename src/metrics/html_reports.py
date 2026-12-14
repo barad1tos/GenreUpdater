@@ -26,8 +26,19 @@ def generate_empty_html_template(
     report_file: str,
     console_logger: logging.Logger,
     error_logger: logging.Logger,
-) -> None:
-    """Generate and save an empty HTML template when no data is available."""
+) -> bool:
+    """Write an empty HTML template when no data is available.
+
+    Args:
+        date_str: Date to show in the report.
+        report_file: Destination HTML path.
+        console_logger: Logger for the saved report path.
+        error_logger: Logger for write errors.
+
+    Returns:
+        Whether the template was written successfully.
+
+    """
     html_content = f"""<!DOCTYPE html>
 <html>
 <head>
@@ -67,9 +78,12 @@ def generate_empty_html_template(
         Path(report_file).parent.mkdir(parents=True, exist_ok=True)
         with Path(report_file).open("w", encoding="utf-8") as file:
             file.write(html_content)
-        console_logger.info("Empty analytics HTML report saved to %s.", report_file)
     except (OSError, UnicodeError):
         error_logger.exception("Failed to save empty HTML report")
+        return False
+
+    console_logger.info("Empty analytics HTML report saved to %s.", report_file)
+    return True
 
 
 def group_events_by_duration_and_success(
@@ -368,8 +382,24 @@ def save_html_report(
     error_logger: logging.Logger | None = None,
     group_successful_short_calls: bool = False,
     force_mode: bool = False,
-) -> None:
-    """Generate an HTML report from the provided analytics data."""
+) -> bool:
+    """Generate and write an HTML report from the provided analytics data.
+
+    Args:
+        events: Recorded analytics events.
+        call_counts: Call totals per function.
+        success_counts: Successful call totals per function.
+        decorator_overhead: Cumulative decorator time per function.
+        config: Application configuration for paths and duration thresholds.
+        console_logger: Logger for report progress.
+        error_logger: Logger for report errors.
+        group_successful_short_calls: Whether to aggregate short successful calls.
+        force_mode: Whether the report covers a full library run.
+
+    Returns:
+        Whether the report was written successfully.
+
+    """
     if console_logger is None:
         console_logger = logging.getLogger("console_logger")
     if error_logger is None:
@@ -405,8 +435,7 @@ def save_html_report(
         console_logger.warning(
             "No analytics data available for report - creating empty template",
         )
-        generate_empty_html_template(date_str, report_file, console_logger, error_logger)
-        return
+        return generate_empty_html_template(date_str, report_file, console_logger, error_logger)
 
     # Group events
     grouped_short_success, big_or_fail_events = group_events_by_duration_and_success(
@@ -424,6 +453,9 @@ def save_html_report(
         Path(report_file).parent.mkdir(parents=True, exist_ok=True)
         with Path(report_file).open("w", encoding="utf-8") as file:
             file.write(html_content)
-        console_logger.info("Analytics HTML report saved to %s.", report_file)
     except (OSError, UnicodeError):
         error_logger.exception("Failed to save HTML report")
+        return False
+
+    console_logger.info("Analytics HTML report saved to %s.", report_file)
+    return True

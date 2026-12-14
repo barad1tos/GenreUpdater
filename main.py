@@ -117,8 +117,8 @@ def _generate_analytics_report(
     """Generate analytics reports if available."""
     if deps and hasattr(deps, "analytics") and deps.analytics:
         try:
-            deps.analytics.generate_reports(force_mode=hasattr(args, "force") and args.force)
-            if logger_console:
+            report_saved = deps.analytics.generate_reports(force_mode=hasattr(args, "force") and args.force)
+            if report_saved and logger_console:
                 logger_console.info("📊 Analytics HTML report generated")
         except (OSError, RuntimeError, ValueError) as e:
             if logger_error:
