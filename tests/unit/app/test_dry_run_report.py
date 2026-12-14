@@ -173,6 +173,10 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
     await seed_queue.mark_for_verification("Seed artist", "Seed album")
     queue_path = tmp_path / "pending.csv"
     original_queue = queue_path.read_bytes()
+    problematic_report = tmp_path / config.reporting.problematic_albums_path
+    problematic_report.parent.mkdir(parents=True)
+    original_problematic_report = b"Existing report\n"
+    problematic_report.write_bytes(original_problematic_report)
     deps = DependencyContainer("test.yaml", logger, logger, logger, logger, dry_run=args.dry_run, skip_api_validation=True)
     external_api = Mock(spec=ExternalApiOrchestrator)
     external_api.get_album_year = AsyncMock(return_value=(lookup_year, False, 0, {}))
@@ -202,10 +206,12 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
     if not args.dry_run:
         assert [(entry.album, entry.reason.value) for entry in pending] == [("Seed album", "no_year_found"), ("Album", "prerelease")]
         assert queue_path.read_bytes() != original_queue
+        assert problematic_report.read_bytes() != original_problematic_report
         assert not report_path.exists()
         return
 
     assert queue_path.read_bytes() == original_queue
+    assert problematic_report.read_bytes() == original_problematic_report
     assert [entry.album for entry in pending] == ["Seed album"]
     actions = json.loads(report_path.read_text(encoding="utf-8"))
     if args.command == "verify_pending":

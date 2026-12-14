@@ -915,7 +915,7 @@ class PendingVerificationService:
         min_attempts: int = 3,
         report_path: str | None = None,
     ) -> int:
-        """Generate a report of pending albums with enough recorded attempts.
+        """Count pending albums with enough attempts and export them during a live run.
 
         The queue stores the latest attempt date. For multiple attempts the
         first attempt date and its elapsed days are unknown.
@@ -928,15 +928,18 @@ class PendingVerificationService:
             Number of problematic albums found
 
         """
+        async with self._lock:
+            report_entries = [entry for entry in self.pending_albums.values() if entry.attempt_count >= min_attempts]
+
+        if self._dry_run:
+            return len(report_entries)
+
         if report_path is None:
             report_path = get_full_log_path(
                 self.config,
                 "reporting",
                 self.config.reporting.problematic_albums_path,
             )
-
-        async with self._lock:
-            report_entries = [entry for entry in self.pending_albums.values() if entry.attempt_count >= min_attempts]
 
         report_entries.sort(key=lambda entry: entry.attempt_count, reverse=True)
         reported_at = datetime.now(UTC)
