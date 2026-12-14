@@ -359,8 +359,10 @@ class MusicUpdater:
         )
         return True
 
-    async def _verify_single_pending_album(self, artist: str, album: str, year: str | None) -> list[TrackDict] | Literal["locked"] | None:
-        """Write the providers' year to a pending album and take it off the pending list.
+    async def _verify_single_pending_album(
+        self, artist: str, album: str, year: str | None
+    ) -> tuple[list[TrackDict], list[ChangeLogEntry]] | Literal["locked"] | None:
+        """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
             artist: Artist name
@@ -368,8 +370,8 @@ class MusicUpdater:
             year: Year found by providers, if available
 
         Returns:
-            The tracks written, an empty list if the year was already set, "locked" if a lock prevents the write,
-            or None if verification failed.
+            The tracks written and their change entries (both empty if the year was already set),
+            "locked" if a lock prevents the write, or None if verification failed.
 
         """
         tracks = await self.track_processor.fetch_tracks_async(artist=artist) if year else []
@@ -379,21 +381,39 @@ class MusicUpdater:
         if not year or not album_tracks:
             return None
 
-        written, _ = await self.year_retriever.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason="pipeline")
+        written, changes = await self.year_retriever.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason="pipeline")
         # The writer skips prerelease tracks, so only the editable ones say whether the album is done; none means not yet
         editable = [track for track in album_tracks if can_edit_metadata(track.track_status)]
         if not written and (not editable or any(year_text(track.year) != year for track in editable)):
             return None
 
-        if not self.deps.dry_run:
-            await self.deps.pending_verification_service.remove_from_pending(artist, album)
         self.console_logger.debug(
             "  %s %s - %s",
             LogFormat.success(year),
             artist,
             album,
         )
-        return written
+        return written, changes
+
+    async def _persist_pending_results(self, written: list[TrackDict], changes: list[ChangeLogEntry]) -> None:
+        """Keep pending writes in the snapshot and in a separate CSV for this run."""
+        if self.deps.dry_run:
+            return
+
+        try:
+            # The next pipeline run needs the tool's writes to distinguish them from outside changes.
+            if written:
+                await self.snapshot_manager.persist_updates(written)
+        finally:
+            if changes:
+                report_path = Path(self.app_config.logs_base_dir) / "csv" / f"changes_pending_{time.time_ns()}.csv"
+                save_changes_report(
+                    changes,
+                    str(report_path),
+                    console_logger=self.console_logger,
+                    error_logger=self.error_logger,
+                    compact_mode=self.app_config.reporting.change_display_mode == "compact",
+                )
 
     async def run_verify_pending(self, _force: bool = False) -> None:
         """Re-verify albums that are pending year verification.
@@ -444,6 +464,7 @@ class MusicUpdater:
         unavailable_count = 0
         locked_count = 0
         written: list[TrackDict] = []
+        changes: list[ChangeLogEntry] = []
         try:
             for entry in albums_to_verify:
                 if self._skip_locked_pending_album(entry.artist, entry.album):
@@ -459,22 +480,24 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                album_written = await self._verify_single_pending_album(entry.artist, entry.album, year_str)
-                if album_written == "locked":
+                result = await self._verify_single_pending_album(entry.artist, entry.album, year_str)
+                if result == "locked":
                     locked_count += 1
                     continue
-                if album_written is None:
+                if result is None:
                     failed_count += 1
                     if not self.deps.dry_run:
                         await pending_verification.record_recheck(entry.artist, entry.album)
                 else:
                     verified_count += 1
-                    written.extend(album_written)
+                    album_tracks, album_changes = result
+                    written.extend(album_tracks)
+                    changes.extend(album_changes)
+                    if not self.deps.dry_run:
+                        await pending_verification.remove_from_pending(entry.artist, entry.album)
         finally:
-            # The pipeline never saw these writes; without them in the snapshot the next run judges them as outside changes.
-            # One disk round trip for the run, whatever stopped the loop: the snapshot holds the whole library
-            if written and not self.deps.dry_run:
-                await self.snapshot_manager.persist_updates(written)
+            # Keep completed writes even if verification stopped before checking every album.
+            await self._persist_pending_results(written, changes)
 
         checked_count = len(albums_to_verify) - locked_count
         if checked_count == 0:
