@@ -332,23 +332,12 @@ class ExternalApiOrchestrator:
                 timeout_override=timeout_override,
             )
 
-        # Create the scoring function for injection (using initialized scorer)
-        def score_release_func(
-            release: dict[str, Any],
-            artist_norm: str,
-            album_norm: str,
-            artist_context: ArtistContext,
-            source: str = "unknown",
-        ) -> int:
-            """Create the release scoring function with an injected scorer."""
-            return int(self.release_scorer.score_original_release(release, artist_norm, album_norm, artist_context=artist_context, source=source))
-
         # Initialize MusicBrainz client
         self.musicbrainz_client = MusicBrainzClient(
             console_logger=self.console_logger,
             error_logger=self.error_logger,
             make_api_request_func=make_api_request_func,
-            score_release_func=score_release_func,
+            score_release_func=self._score_release_wrapper,
             analytics=self.analytics,
         )
 
@@ -359,7 +348,7 @@ class ExternalApiOrchestrator:
             error_logger=self.error_logger,
             analytics=self.analytics,
             make_api_request_func=make_api_request_func,
-            score_release_func=score_release_func,
+            score_release_func=self._score_release_wrapper,
         )
 
         # Initialize Apple Music Search API client
@@ -367,7 +356,7 @@ class ExternalApiOrchestrator:
             console_logger=self.console_logger,
             error_logger=self.error_logger,
             make_api_request_func=make_api_request_func,
-            score_release_func=score_release_func,
+            score_release_func=self._score_release_wrapper,
             analytics=self.analytics,
         )
 
@@ -1097,9 +1086,9 @@ class ExternalApiOrchestrator:
         album_norm: str,
         artist_context: ArtistContext,
         source: str = "unknown",
-    ) -> float:
-        """Public wrapper for release scoring."""
-        return float(self.release_scorer.score_original_release(release, artist_norm, album_norm, artist_context=artist_context, source=source))
+    ) -> int:
+        """Score a provider release using the shared release scorer."""
+        return int(self.release_scorer.score_original_release(release, artist_norm, album_norm, artist_context=artist_context, source=source))
 
     async def get_artist_activity_period(
         self,
