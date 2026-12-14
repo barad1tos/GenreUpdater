@@ -579,6 +579,18 @@ class PendingVerificationServiceProtocol(Protocol):
         """
         ...
 
+    async def get_verification_batch(self, *, force: bool = False) -> tuple[list[PendingAlbumEntry], int]:
+        """Select albums from a single view of the queue.
+
+        Args:
+            force: Include albums whose recheck date is in the future.
+
+        Returns:
+            Selected entries in queue order and the total number of pending entries.
+
+        """
+        ...
+
     async def generate_problematic_albums_report(
         self,
         min_attempts: int = 3,

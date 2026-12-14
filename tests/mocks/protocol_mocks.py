@@ -553,6 +553,11 @@ class MockPendingVerificationService:
         """
         return self.pending_albums
 
+    async def get_verification_batch(self, *, force: bool = False) -> tuple[list[PendingAlbumEntry], int]:
+        """Return all pending albums as due in the test queue."""
+        del force
+        return self.pending_albums.copy(), len(self.pending_albums)
+
     async def is_verification_needed(self, artist: str, album: str) -> bool:
         """Check if an album needs verification now.
 

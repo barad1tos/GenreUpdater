@@ -7,7 +7,7 @@ import csv
 import os
 import sys
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -374,6 +374,35 @@ class TestMusicUpdaterAllure:
             assert queue_path.read_bytes() == original_queue
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("force", [False, True], ids=["scheduled", "forced"])
+    async def test_verify_pending_uses_one_queue_deadline(self, force: bool) -> None:
+        """Select against a single clock reading even if another album becomes due during the run."""
+        deps = self.create_mock_dependencies()
+        deps.dry_run = True
+        pending = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        deps.pending_verification_service = pending
+        deps.external_api_service.get_album_year_response = (None, False, 0, {})
+        await pending.initialize()
+
+        deadline = datetime(2026, 7, 16, tzinfo=UTC)
+        clock = MagicMock(wraps=datetime)
+        with patch("services.pending_verification.datetime", clock):
+            clock.now.return_value = deadline - timedelta(days=pending.verification_interval_days, hours=1)
+            await pending.mark_for_verification("Artist", "Already due")
+            clock.now.return_value = deadline - timedelta(days=1)
+            await pending.mark_for_verification("Artist", "Due at deadline", reason=VerificationReason.PRERELEASE, recheck_days=1)
+
+            clock.now.side_effect = [deadline - timedelta(seconds=1), deadline]
+            await MusicUpdater(deps).run_verify_pending(_force=force)
+
+        calls = [("Artist", "Already due", None)]
+        if force:
+            calls.append(("Artist", "Due at deadline", None))
+        assert deps.external_api_service.get_album_year_calls == calls
+        skipped = LogFormat.dim("0" if force else "1")
+        assert any(f"skipped: {skipped}" in line for line in deps.console_logger.info_messages)
+
+    @pytest.mark.asyncio
     async def test_fetch_tracks_captures_library_mtime_before_fetch(self) -> None:
         """Test that library_mtime is captured before track fetch to prevent race conditions."""
         from datetime import UTC, datetime
@@ -565,8 +594,7 @@ class TestVerifyPendingUnavailable:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Up", album="Here", reason=VerificationReason.NO_YEAR_FOUND),
         ]
         pending = MagicMock()
-        pending.get_all_pending_albums = AsyncMock(return_value=entries)
-        pending.is_verification_needed = AsyncMock(return_value=True)
+        pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.update_verification_timestamp = AsyncMock()
         pending.remove_from_pending = AsyncMock()
         deps.pending_verification_service = pending
@@ -593,8 +621,7 @@ class TestVerifyPendingUnavailable:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Up", album="Here", reason=VerificationReason.NO_YEAR_FOUND),
         ]
         pending = MagicMock()
-        pending.get_all_pending_albums = AsyncMock(return_value=entries)
-        pending.is_verification_needed = AsyncMock(return_value=True)
+        pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.update_verification_timestamp = AsyncMock()
         pending.remove_from_pending = AsyncMock()
         deps.pending_verification_service = pending
@@ -614,14 +641,14 @@ class TestVerifyPendingUnavailable:
         deps = TestMusicUpdaterAllure.create_mock_dependencies()
         entry = PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Down", album="Gone", reason=VerificationReason.NO_YEAR_FOUND)
         pending = MagicMock()
-        pending.get_all_pending_albums = AsyncMock(return_value=[entry])
-        pending.is_verification_needed = AsyncMock(return_value=not force)
+        pending.get_verification_batch = AsyncMock(return_value=([entry], 1))
         pending.update_verification_timestamp = AsyncMock()
         deps.pending_verification_service = pending
         deps.external_api_service.get_album_year = AsyncMock(side_effect=YearLookupUnavailableError("no provider"))
 
         await MusicUpdater(deps).run_verify_pending(_force=force)
 
+        pending.get_verification_batch.assert_awaited_once_with(force=force)
         messages = deps.console_logger.info_messages
         assert all("no years found" not in message for message in messages)
         assert any("providers unavailable" in message and f"{LogFormat.number(1)} {selection})" in message for message in messages)
@@ -636,8 +663,7 @@ class TestVerifyPendingUnavailable:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Up", album="Here", reason=VerificationReason.NO_YEAR_FOUND),
         ]
         pending = MagicMock()
-        pending.get_all_pending_albums = AsyncMock(return_value=entries)
-        pending.is_verification_needed = AsyncMock(return_value=True)
+        pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.update_verification_timestamp = AsyncMock()
         pending.record_recheck = AsyncMock()
         deps.pending_verification_service = pending
@@ -983,13 +1009,11 @@ class TestPendingVerificationWrites:
     @staticmethod
     def _due(*albums: tuple[str, str]) -> MagicMock:
         pending = MagicMock()
-        pending.get_all_pending_albums = AsyncMock(
-            return_value=[
-                PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist=artist, album=album, reason=VerificationReason.NO_YEAR_FOUND)
-                for artist, album in albums
-            ]
-        )
-        pending.is_verification_needed = AsyncMock(return_value=True)
+        entries = [
+            PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist=artist, album=album, reason=VerificationReason.NO_YEAR_FOUND)
+            for artist, album in albums
+        ]
+        pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.record_recheck = AsyncMock()
         pending.update_verification_timestamp = AsyncMock()
         pending.remove_from_pending = AsyncMock()
@@ -1020,7 +1044,6 @@ class TestPendingVerificationWrites:
     ) -> None:
         deps = TestMusicUpdaterAllure.create_mock_dependencies()
         pending = self._due(("A", "B"))
-        pending.is_verification_needed = AsyncMock(return_value=not force)
         pending.record_recheck = AsyncMock()
         deps.pending_verification_service = pending
         year_result = (provider_year, True, 90, {provider_year: 90}) if provider_year else (None, False, 0, {})

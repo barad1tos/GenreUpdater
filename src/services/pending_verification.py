@@ -50,6 +50,7 @@ from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Iterator
 
     from core.models.track_models import AppConfig
 
@@ -666,6 +667,36 @@ class PendingVerificationService:
             # Return all values from the cache
             return list(self.pending_albums.values())
 
+    async def get_verification_batch(self, *, force: bool = False) -> tuple[list[PendingAlbumEntry], int]:
+        """Select albums and count the queue at the same point in time.
+
+        Args:
+            force: Include albums whose recheck date is in the future.
+
+        Returns:
+            Selected entries in queue order and the total number of pending entries.
+
+        """
+        if force:
+            entries = await self.get_all_pending_albums()
+            return entries, len(entries)
+
+        async with self._lock:
+            now = datetime.now(UTC)
+            return [entry for _, entry in self._due_albums(now)], len(self.pending_albums)
+
+    def _due_albums(self, now: datetime) -> Iterator[tuple[str, PendingAlbumEntry]]:
+        """Iterate over due albums while the caller holds the queue lock.
+
+        Args:
+            now: Time used to evaluate the whole queue.
+
+        Returns:
+            An iterator of due album keys and entries in queue order.
+
+        """
+        return ((key, entry) for key, entry in self.pending_albums.items() if now >= self._recheck_time(entry))
+
     async def get_pending_albums_by_reason(
         self,
         reason: VerificationReason | str,
@@ -697,19 +728,17 @@ class PendingVerificationService:
             Set of album hash keys needing verification
 
         """
-        now = datetime.now(UTC)
         verified_keys: set[str] = set()
 
         # Acquire lock before accessing the in-memory cache
         async with self._lock:
-            for key_hash, entry in self.pending_albums.items():
-                if now >= self._recheck_time(entry):
-                    self.console_logger.info(
-                        "Album '%s - %s' needs verification",
-                        entry.artist,
-                        entry.album,
-                    )
-                    verified_keys.add(key_hash)
+            for key_hash, entry in self._due_albums(datetime.now(UTC)):
+                self.console_logger.info(
+                    "Album '%s - %s' needs verification",
+                    entry.artist,
+                    entry.album,
+                )
+                verified_keys.add(key_hash)
                 # self.console_logger.debug(
 
         return verified_keys
