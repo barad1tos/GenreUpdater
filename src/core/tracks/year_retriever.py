@@ -25,7 +25,7 @@ from .year_utils import normalize_collaboration_artist
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from core.models.protocols import (
         AnalyticsProtocol,
@@ -364,7 +364,14 @@ class YearRetriever:
         return YearDeterminator.extract_release_years(album_tracks)
 
     async def write_album_year(
-        self, artist: str, album: str, *, album_tracks: list[TrackDict], year: str, reason: str
+        self,
+        artist: str,
+        album: str,
+        *,
+        album_tracks: list[TrackDict],
+        year: str,
+        reason: str,
+        before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
     ) -> tuple[list[TrackDict], list[ChangeLogEntry]]:
         """Write `year` to the album's tracks through the pipeline's write path. Delegates to YearBatchProcessor.
 
@@ -374,11 +381,14 @@ class YearRetriever:
             album_tracks: The album's tracks
             year: The year to write
             reason: The changes_report.csv reason
+            before_write: Optional callback to persist candidate changes before writing them
 
         Returns:
             The tracks as written, carrying their year record, and one change entry per track written
         """
-        return await self._batch_processor.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason=reason)
+        return await self._batch_processor.write_album_year(
+            artist, album, album_tracks=album_tracks, year=year, reason=reason, before_write=before_write
+        )
 
     async def update_album_tracks_bulk_async(
         self,

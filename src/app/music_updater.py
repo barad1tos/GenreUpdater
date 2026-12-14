@@ -35,6 +35,7 @@ from metrics.change_reports import (
     sync_track_list_with_current,
 )
 from metrics.pending_reports import PendingReports
+from services.apple.applescript_executor import inherit_script_lock
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 
     from core.models.cache_types import PendingAlbumEntry
     from core.models.track_models import ChangeLogEntry, TrackDict
+    from metrics.pending_reports import PendingWriteJournal
     from services.cache.api_cache import ApiCacheService
     from services.dependency_container import DependencyContainer
 
@@ -362,21 +364,22 @@ class MusicUpdater:
         return True
 
     async def _verify_single_pending_album(
-        self, artist: str, album: str, year: str | None
-    ) -> tuple[list[TrackDict], list[ChangeLogEntry], bool] | Literal["locked"] | None:
+        self, artist: str, album: str, year: str | None, journal: PendingWriteJournal | None
+    ) -> tuple[bool, bool] | Literal["locked"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
             artist: Artist name
             album: Album name
             year: Year found by providers, if available
+            journal: Write-ahead journal for a real verification run
 
         Returns:
-            The tracks written, their change entries, and whether all editable tracks have the target year.
+            Whether any tracks were written and whether all editable tracks have the target year.
             Returns "locked" if a lock prevents the write, or None if no year or tracks were found.
 
         """
-        tracks = await self.track_processor.fetch_tracks_async(artist=artist) if year else []
+        tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=journal is not None) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
         album_tracks_by_id: dict[str, TrackDict] = {}
@@ -388,7 +391,11 @@ class MusicUpdater:
             return None
 
         album_tracks = list(album_tracks_by_id.values())
-        written, changes = await self.year_retriever.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason="pipeline")
+        written, changes = await self.year_retriever.write_album_year(
+            artist, album, album_tracks=album_tracks, year=year, reason="pipeline", before_write=journal.prepare if journal is not None else None
+        )
+        if journal is not None:
+            journal.confirm(changes)
         # Wait for at least one editable track and include confirmed writes returned as copies.
         editable = [track for track in album_tracks if can_edit_metadata(track.track_status)]
         confirmed_ids = {track.id for track in written if year_text(track.year) == year}
@@ -401,23 +408,64 @@ class MusicUpdater:
                 artist,
                 album,
             )
-        return written, changes, complete
+        return bool(written), complete
 
-    async def _persist_pending_results(self, written: list[TrackDict], changes: list[ChangeLogEntry], verified: list[PendingAlbumEntry]) -> bool:
-        """Save successful track writes and acknowledge fully verified albums after saving their report."""
-        if self.deps.dry_run:
+    async def _persist_pending_results(self, verified: list[PendingAlbumEntry], journal: PendingWriteJournal | None) -> bool:
+        """Acknowledge completed albums after making their CSV and snapshot durable."""
+        if journal is None:
             return True
+        outside_edits: set[tuple[str, str]] = set()
+        if journal.state.prepared or journal.state.confirmed:
+            observed = await self.deps.ap_client.fetch_all_track_states()
+            if not observed:
+                self.error_logger.error("Pending year writes remain staged in %s: Music.app returned no track index", journal.path)
+                return False
+            outside_edits = journal.reconcile(observed)
+            if not await self._publish_pending_writes(journal, journal.snapshot_changes(observed)):
+                return False
+        verified[:] = [entry for entry in verified if (entry.artist, entry.album) not in outside_edits]
+        for entry in verified:
+            await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album)
+        return True
 
+    async def _publish_pending_writes(self, journal: PendingWriteJournal, snapshot_changes: list[ChangeLogEntry]) -> bool:
+        changes = journal.state.confirmed
         try:
-            report_saved = not changes or self.pending_reports.save(changes)
-            if report_saved:
-                for entry in verified:
-                    await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album)
+            report_saved = not changes or self.pending_reports.save(changes, journal=journal)
         finally:
-            # The next pipeline run needs the tool's writes to distinguish them from outside changes.
-            if written:
-                await self.snapshot_manager.persist_updates(written)
+            if snapshot_changes:
+                await self.snapshot_manager.persist_pending_years(snapshot_changes)
+        if report_saved:
+            pending = self.deps.pending_verification_service
+            for artist, album in sorted(journal.state.outside_edits):
+                if await pending.is_verification_needed(artist, album):
+                    await pending.record_recheck(artist, album, strict=True)
+            journal.finish()
         return report_saved
+
+    async def _recover_pending_writes(self) -> set[tuple[str, str]] | None:
+        """Recover interrupted writes while holding the pending write lock."""
+        paths = self.pending_reports.journal_paths()
+        if not paths:
+            return set()
+        observed = await self.deps.ap_client.fetch_all_track_states()
+        if not observed:
+            self.error_logger.error("Cannot recover pending year writes: Music.app returned no track index")
+            return None
+
+        outside_edits: set[tuple[str, str]] = set()
+        for path in paths:
+            try:
+                journal = self.pending_reports.load_journal(path)
+                outside_edits.update(journal.reconcile(observed))
+                if not await self._publish_pending_writes(journal, journal.snapshot_changes(observed)):
+                    return None
+            except (OSError, ValueError):
+                self.error_logger.exception("Cannot recover pending year writes from %s", path)
+                return None
+        if outside_edits:
+            self.console_logger.info("Deferred %d pending albums with separately edited years during recovery", len(outside_edits))
+        return outside_edits
 
     async def run_verify_pending(self, _force: bool = False) -> None:
         """Re-verify albums that are pending year verification.
@@ -425,10 +473,25 @@ class MusicUpdater:
         Args:
             _force: Recheck pending albums before their scheduled date
 
+        Raises:
+            RuntimeError: If interrupted pending writes cannot be recovered before verification
+
         """
-        start_time = time.time()
-        if not self.deps.dry_run and not self.pending_reports.retry():
+        if self.deps.dry_run:
+            await self._run_verify_pending(_force, None, set())
             return
+        with self.pending_reports.lock_writes() as descriptor:
+            if descriptor is None or not self.pending_reports.retry():
+                return
+            outside_edits = await self._recover_pending_writes()
+            if outside_edits is None:
+                msg = "Pending year verification stopped because interrupted writes could not be recovered"
+                raise RuntimeError(msg)
+            with inherit_script_lock(descriptor):
+                await self._run_verify_pending(_force, self.pending_reports.new_journal(), outside_edits)
+
+    async def _run_verify_pending(self, force: bool, journal: PendingWriteJournal | None, outside_edits: set[tuple[str, str]]) -> None:
+        start_time = time.time()
         pending_verification = self.deps.pending_verification_service
         pending_albums = await pending_verification.get_all_pending_albums()
 
@@ -442,7 +505,10 @@ class MusicUpdater:
 
         # A forced run also includes albums whose recheck date is in the future.
         albums_to_verify: list[PendingAlbumEntry] = [
-            entry for entry in pending_albums if _force or await pending_verification.is_verification_needed(entry.artist, entry.album)
+            entry
+            for entry in pending_albums
+            if (entry.artist, entry.album) not in outside_edits
+            and (force or await pending_verification.is_verification_needed(entry.artist, entry.album))
         ]
         skipped_count = len(pending_albums) - len(albums_to_verify)
 
@@ -455,7 +521,7 @@ class MusicUpdater:
             )
             return
 
-        selection_label = "forced" if _force else "due"
+        selection_label = "forced" if force else "due"
         self.console_logger.info(
             "%s %s | %s: %s (skipped: %s)",
             LogFormat.label("PENDING"),
@@ -469,8 +535,7 @@ class MusicUpdater:
         failed_count = 0
         unavailable_count = 0
         locked_count = 0
-        written: list[TrackDict] = []
-        changes: list[ChangeLogEntry] = []
+        wrote_tracks = False
         try:
             for entry in albums_to_verify:
                 if self._skip_locked_pending_album(entry.artist, entry.album):
@@ -486,34 +551,37 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                result = await self._verify_single_pending_album(entry.artist, entry.album, year_str)
+                result = await self._verify_single_pending_album(entry.artist, entry.album, year_str, journal)
                 if result == "locked":
                     locked_count += 1
                     continue
                 if result is not None:
-                    album_tracks, album_changes, complete = result
-                    written.extend(album_tracks)
-                    changes.extend(album_changes)
+                    album_written, complete = result
+                    wrote_tracks |= album_written
                     if complete:
                         verified.append(entry)
                         continue
                 failed_count += 1
                 if not self.deps.dry_run:
                     await pending_verification.record_recheck(entry.artist, entry.album)
+
         finally:
             # Keep completed writes even if verification stopped before checking every album.
-            report_saved = await self._persist_pending_results(written, changes, verified)
+            report_saved = await self._persist_pending_results(verified, journal)
 
+        if not report_saved:
+            self.console_logger.warning("Pending verification did not finish publishing its writes; retry to recover the journal")
+            return
         checked_count = len(albums_to_verify) - locked_count
         if checked_count == 0:
             return  # Each lock was already logged. Leave the schedule alone so unlocking allows a check.
 
         # A provider outage must not postpone the next run
-        if unavailable_count == 0 and report_saved and not self.deps.dry_run:
+        if unavailable_count == 0 and not self.deps.dry_run:
             await pending_verification.update_verification_timestamp()
 
         duration = time.time() - start_time
-        if verified or written:
+        if verified or wrote_tracks or (journal is not None and journal.state.confirmed):
             self.console_logger.info(
                 "%s %s | verified: %s failed: %s unavailable: %s %s",
                 LogFormat.label("PENDING"),
@@ -560,6 +628,16 @@ class MusicUpdater:
             removed_count,
         )
 
+    async def prepare_fresh_run(self) -> bool:
+        """Clear caches under the library write lock, retaining a snapshot needed for recovery."""
+        with self.pending_reports.lock_writes() as descriptor:
+            if descriptor is None:
+                return False
+            await self.deps.cache_service.clear()
+            if not self.pending_reports.journal_paths():
+                self.deps.library_snapshot_service.clear_snapshot()
+            return True
+
     async def run_main_pipeline(self, force: bool = False, fresh: bool = False) -> None:
         """Run the main update pipeline: clean names, update genres, update years.
 
@@ -567,7 +645,23 @@ class MusicUpdater:
             force: Force all operations (bypass incremental filtering)
             fresh: Fresh mode - implies force, also invalidates caches
 
+        Raises:
+            RuntimeError: If interrupted pending writes cannot be recovered before running the pipeline
+
         """
+        if self.deps.dry_run:
+            await self._run_main_pipeline(force=force, fresh=fresh)
+            return
+        with self.pending_reports.lock_writes() as descriptor:
+            if descriptor is None:
+                return
+            if await self._recover_pending_writes() is None:
+                msg = "Main pipeline stopped because interrupted pending year writes could not be recovered"
+                raise RuntimeError(msg)
+            with inherit_script_lock(descriptor):
+                await self._run_main_pipeline(force=force, fresh=fresh)
+
+    async def _run_main_pipeline(self, *, force: bool, fresh: bool) -> None:
         # fresh implies force
         if fresh:
             force = True

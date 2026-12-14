@@ -373,7 +373,7 @@ class PendingVerificationService:
                     self._error_callback(f"WARNING: Could not remove temporary pending file {temp_file}: {cleanup_e}")
             raise
 
-    async def _save_pending_albums(self) -> None:
+    async def _save_pending_albums(self, *, strict: bool = False) -> None:
         """Save the current list of pending albums to the CSV file asynchronously.
 
         Saves run one at a time, and each takes its snapshot only once it holds the
@@ -381,8 +381,12 @@ class PendingVerificationService:
         A cancelled save keeps the lock until its executor write finishes, because
         the thread cannot be stopped and would otherwise overlap the next save.
 
+        Args:
+            strict: Propagate save errors when a caller needs durable acknowledgement.
+
         Raises:
             asyncio.CancelledError: If the save is cancelled; raised after the write ends.
+            OSError: If strict mode is enabled and the queue cannot be saved.
         """
         loop = asyncio.get_running_loop()
 
@@ -397,6 +401,9 @@ class PendingVerificationService:
                 await self._finish_cancelled_save(save_future, len(entries))
                 raise
             except (OSError, csv.Error) as e:
+                if strict:
+                    msg = f"Cannot save pending verification file {self.pending_file_path}"
+                    raise OSError(msg) from e
                 self.error_logger.exception("Error saving pending verification file: %s", e)
             else:
                 self.console_logger.info("Saved %d pending albums for verification", len(entries))
@@ -500,12 +507,16 @@ class PendingVerificationService:
         # Save asynchronously after modifying the cache
         await self._save_pending_albums()
 
-    async def record_recheck(self, artist: str, album: str) -> None:
+    async def record_recheck(self, artist: str, album: str, *, strict: bool = False) -> None:
         """Record a completed recheck for an album that is still pending.
 
         Args:
             artist: Artist name
             album: Album name
+            strict: Require the queue update to reach disk before acknowledging the recheck.
+
+        Raises:
+            OSError: If strict mode is enabled and the recheck cannot be saved.
 
         """
         key = self._generate_album_key(artist, album)
@@ -513,9 +524,16 @@ class PendingVerificationService:
             entry = self.pending_albums.get(key)
             if entry is None:
                 return
-            self.pending_albums[key] = replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
+            rechecked = replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
+            self.pending_albums[key] = rechecked
 
-        await self._save_pending_albums()
+        try:
+            await self._save_pending_albums(strict=strict)
+        except OSError:
+            async with self._lock:
+                if self.pending_albums.get(key) is rechecked:
+                    self.pending_albums[key] = entry
+            raise
 
     async def get_entry(self, artist: str, album: str) -> PendingAlbumEntry | None:
         """Get pending entry for artist/album if exists.

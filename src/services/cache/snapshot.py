@@ -65,8 +65,8 @@ class LibrarySnapshotService:
         ensure_directory(str(self._base_cache_path.parent), self.logger)
         await asyncio.to_thread(self._ensure_single_cache_format)
 
-    async def load_snapshot(self) -> list[TrackDict] | None:
-        """Load snapshot from disk."""
+    async def load_snapshot(self, *, strict: bool = False) -> list[TrackDict] | None:
+        """Load snapshot from disk, optionally propagating read and validation failures."""
         snapshot_path = self._snapshot_path
         if not snapshot_path.exists():
             return None
@@ -76,13 +76,19 @@ class LibrarySnapshotService:
             if self.compress:
                 raw_bytes = await asyncio.to_thread(gzip.decompress, raw_bytes)
             payload = loads_json(raw_bytes)
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError) as snapshot_error:
+            if strict:
+                raise
             self.logger.exception("Failed to load library snapshot: %s", snapshot_error)
             return None
 
         try:
             return self._deserialize_tracks(payload)
         except ValueError as validation_error:
+            if strict:
+                raise
             self.logger.exception("Snapshot payload validation failed: %s", validation_error)
             return None
 
@@ -97,7 +103,7 @@ class LibrarySnapshotService:
             snapshot_hash = self.compute_snapshot_hash(payload)
             snapshot_path = self._snapshot_path
 
-            await asyncio.to_thread(self._write_bytes_atomic, snapshot_path, serialized)
+            await self._write_snapshot_file(snapshot_path, serialized)
             await asyncio.to_thread(self._ensure_single_cache_format)
             self.logger.info("Saved library snapshot (%d tracks)", len(payload))
             return snapshot_hash
@@ -174,7 +180,7 @@ class LibrarySnapshotService:
     async def update_snapshot_metadata(self, metadata: LibraryCacheMetadata) -> None:
         """Persist snapshot metadata."""
         data = dumps_json(metadata.to_dict(), indent=True)
-        await asyncio.to_thread(self._write_bytes_atomic, self._metadata_path, data)
+        await self._write_snapshot_file(self._metadata_path, data)
 
     async def load_delta(self) -> LibraryDeltaCache | None:
         """Load delta cache."""
@@ -387,6 +393,21 @@ class LibrarySnapshotService:
             msg = f"Invalid snapshot entry type: {type(item)}"
             raise TypeError(msg)
         return tracks
+
+    async def _write_snapshot_file(self, path: Path, data: bytes) -> None:
+        write = asyncio.create_task(asyncio.to_thread(self._write_bytes_atomic, path, data))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            # A caller may hold a library write lock. Wait until the worker can no longer replace the file.
+            while not write.done():
+                try:
+                    await asyncio.wait({write})
+                except asyncio.CancelledError:
+                    continue
+            if not write.cancelled() and (error := write.exception()) is not None:
+                self.logger.exception("Snapshot write failed during cancellation at %s", path, exc_info=error)
+            raise
 
     def _write_bytes_atomic(self, target_path: Path, data: bytes) -> None:
         ensure_directory(str(target_path.parent), self.logger)

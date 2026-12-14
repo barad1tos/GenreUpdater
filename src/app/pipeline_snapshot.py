@@ -5,16 +5,17 @@ Manages track snapshots during pipeline execution for efficient delta processing
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from core.tracks.track_delta import carry_tool_record
+from core.tracks.track_delta import carry_tool_record, year_text
 
 if TYPE_CHECKING:
     import logging
     from collections.abc import Iterable
     from datetime import datetime
 
-    from core.models.track_models import TrackDict
+    from core.models.track_models import ChangeLogEntry, TrackDict
     from core.tracks.track_delta import TrackDelta
     from core.tracks.track_processor import TrackProcessor
 
@@ -158,6 +159,32 @@ class PipelineSnapshotManager:
         persisted = await self.persist_to_disk()
         self.clear()
         return persisted
+
+    async def persist_pending_years(self, changes: list[ChangeLogEntry]) -> None:
+        """Fold pending year records into an existing snapshot without advancing its library scan time."""
+        snapshot_service = self._track_processor.cache_manager.snapshot_service
+        if not changes or snapshot_service is None or not snapshot_service.is_enabled():
+            return
+        tracks = await snapshot_service.load_snapshot(strict=True) or []
+        by_id = {change.track_id: change for change in changes}
+        existing = {track.id for track in tracks}
+        missing = by_id.keys() - existing
+        if not tracks:
+            tracks = await self._track_processor.fetch_tracks_in_batches(skip_snapshot_check=True)
+        elif missing:
+            additions = await self._track_processor.fetch_tracks_by_ids(sorted(missing))
+            tracks.extend(track for track in additions if track.id in missing)
+        if not by_id.keys() <= {track.id for track in tracks}:
+            msg = "Cannot persist pending year changes: refreshed snapshot is missing written tracks"
+            raise OSError(msg)
+        for track in tracks:
+            if (change := by_id.get(track.id)) is not None and (track.id in existing or year_text(track.year) == change.year_set_by_mgu):
+                track.year_before_mgu = track.year_before_mgu or change.year_before_mgu
+                track.year_set_by_mgu = change.year_set_by_mgu
+                track.year = change.year_set_by_mgu
+        snapshot_hash = await snapshot_service.save_snapshot(tracks)
+        if metadata := await snapshot_service.get_snapshot_metadata():
+            await snapshot_service.update_snapshot_metadata(replace(metadata, snapshot_hash=snapshot_hash, track_count=len(tracks)))
 
     async def merge_smart_delta(
         self,

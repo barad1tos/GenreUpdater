@@ -7,9 +7,11 @@ commands, including timeout handling and process cleanup.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import subprocess
 import time
 import asyncio.subprocess
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
@@ -17,6 +19,7 @@ from core.apple_script_names import FETCH_TRACK_IDS, FETCH_TRACK_LOCATIONS, TRAC
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Generator
 
     from core.retry_handler import DatabaseRetryHandler
     from services.apple.rate_limiter import AppleScriptRateLimiter
@@ -33,6 +36,18 @@ PROCESS_KILL_WAIT_SECONDS: float = 5.0  # time to wait after killing process
 # errno codes that tag AppleScriptExecutionError with the kind of failure; they show in its message as [Errno N]
 ERRNO_CONNECTION_REFUSED: int = 61  # macOS: ECONNREFUSED (non-zero return code)
 ERRNO_CONNECTION_TIMED_OUT: int = 110  # ETIMEDOUT (script timeout)
+
+_WRITE_LOCK_FD: contextvars.ContextVar[int | None] = contextvars.ContextVar("apple_script_write_lock_fd", default=None)
+
+
+@contextmanager
+def inherit_script_lock(descriptor: int) -> Generator[None]:
+    """Keep an active writer's lock held by its subprocess if Python exits first."""
+    token = _WRITE_LOCK_FD.set(descriptor)
+    try:
+        yield
+    finally:
+        _WRITE_LOCK_FD.reset(token)
 
 
 class AppleScriptExecutionError(OSError):
@@ -251,10 +266,12 @@ class AppleScriptExecutor:
             subprocess.SubprocessError: If the subprocess fails with a subprocess-level error
         """
         start_time = time.time()
+        lock_fd = _WRITE_LOCK_FD.get()
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            pass_fds=() if lock_fd is None else (lock_fd,),
         )
 
         try:

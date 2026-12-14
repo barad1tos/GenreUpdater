@@ -40,7 +40,7 @@ from .year_utils import album_group_artist
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from core.models.protocols import AnalyticsProtocol
     from core.models.track_models import AppConfig, ChangeLogEntry, TrackDict
@@ -604,7 +604,14 @@ class YearBatchProcessor:
         return provider_year
 
     async def write_album_year(
-        self, artist: str, album: str, *, album_tracks: list[TrackDict], year: str, reason: str
+        self,
+        artist: str,
+        album: str,
+        *,
+        album_tracks: list[TrackDict],
+        year: str,
+        reason: str,
+        before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
     ) -> tuple[list[TrackDict], list[ChangeLogEntry]]:
         """Write `year` to the album's tracks through the pipeline's write path (commands and the pending check use it).
 
@@ -614,6 +621,7 @@ class YearBatchProcessor:
             album_tracks: The album's tracks
             year: The year to write
             reason: The changes_report.csv reason
+            before_write: Optional callback to persist candidate changes before writing them
 
         Returns:
             The tracks as written, carrying their year record, and one change entry per track written
@@ -621,7 +629,14 @@ class YearBatchProcessor:
         updated_tracks: list[TrackDict] = []
         changes_log: list[ChangeLogEntry] = []
         await self._track_updater.update_tracks_for_album(
-            artist, album, album_tracks=album_tracks, year=year, updated_tracks=updated_tracks, changes_log=changes_log, reason=reason
+            artist,
+            album,
+            album_tracks=album_tracks,
+            year=year,
+            updated_tracks=updated_tracks,
+            changes_log=changes_log,
+            reason=reason,
+            before_write=before_write,
         )
         return updated_tracks, changes_log
 
