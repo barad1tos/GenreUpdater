@@ -49,6 +49,8 @@ class VerificationReason(StrEnum):
     VERY_LOW_CONFIDENCE_NO_EXISTING = "very_low_confidence_no_existing"
     IMPLAUSIBLE_MATCHING_YEAR = "implausible_matching_year"
     IMPLAUSIBLE_PROPOSED_YEAR = "implausible_proposed_year"
+    STALE_API_DATA_FOR_FRESH_ALBUM = "stale_api_data_for_fresh_album"
+    API_CONFLICTS_WITH_RELEASE_YEAR = "api_conflicts_with_release_year"
 
     @classmethod
     def from_string(cls, value: str) -> VerificationReason:

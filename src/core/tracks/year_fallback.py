@@ -416,7 +416,7 @@ class YearFallbackHandler:
             await self.pending_verification.mark_for_verification(
                 artist=artist,
                 album=album,
-                reason="stale_api_data_for_fresh_album",
+                reason=VerificationReason.STALE_API_DATA_FOR_FRESH_ALBUM.value,
                 metadata={
                     "release_year": release_year,
                     "proposed_year": proposed_year,
@@ -752,7 +752,7 @@ class YearFallbackHandler:
             await self.pending_verification.mark_for_verification(
                 artist=artist,
                 album=album,
-                reason="api_conflicts_with_release_year",
+                reason=VerificationReason.API_CONFLICTS_WITH_RELEASE_YEAR.value,
                 metadata={
                     "proposed_year": proposed_year,
                     "release_year": release_year,

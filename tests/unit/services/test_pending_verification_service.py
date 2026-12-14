@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import csv
 import json
 import threading
-import csv
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +13,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from core.models.track_models import TrackDict
+from core.tracks.year_fallback import YearFallbackHandler
 from services.pending_verification import (
     PendingAlbumEntry,
     PendingVerificationService,
@@ -158,6 +160,67 @@ async def test_mark_for_verification_persists_entry(service: PendingVerification
     metadata = json.loads(entry.metadata)
     assert metadata["source"] == "discogs"
     assert metadata.get("recheck_days") == service.prerelease_recheck_days
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("release_year_age", "api_year_age", "expected_reason"),
+    [
+        (0, 1, "stale_api_data_for_fresh_album"),
+        (12, 30, "api_conflicts_with_release_year"),
+    ],
+)
+async def test_reload_preserves_fallback_reason(
+    *,
+    service: PendingVerificationService,
+    console_logger: MagicMock,
+    error_logger: MagicMock,
+    release_year_age: int,
+    api_year_age: int,
+    expected_reason: str,
+) -> None:
+    """Keep the fallback reason and standard recheck deadline across restarts."""
+    await service.initialize()
+    handler = YearFallbackHandler(
+        console_logger=console_logger,
+        pending_verification=service,
+        fallback_enabled=True,
+        absurd_year_threshold=1900,
+        year_difference_threshold=5,
+    )
+    current_year = datetime.now(UTC).year
+    release_year = str(current_year - release_year_age)
+    track = TrackDict(id="1", name="Track", artist="Artist", album="Album", genre="Rock", year=release_year)
+    selected_year = await handler.apply_year_fallback(
+        str(current_year - api_year_age),
+        [track],
+        is_definitive=False,
+        confidence_score=90,
+        artist=track.artist,
+        album=track.album,
+        release_year=release_year,
+    )
+    assert selected_year == release_year
+
+    with Path(service.pending_file_path).open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [row["reason"] for row in rows] == [expected_reason]
+
+    reloaded = PendingVerificationService(service.config, console_logger, error_logger)
+    await reloaded.initialize()
+    entry = await reloaded.get_entry(track.artist, track.album)
+    assert entry is not None
+    assert entry.reason.value == expected_reason
+    assert entry.attempt_count == 1
+
+    deadline = entry.timestamp + timedelta(days=reloaded.verification_interval_days)
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = deadline - timedelta(seconds=1)
+        assert not await reloaded.is_verification_needed(track.artist, track.album)
+        assert not await reloaded.get_verified_album_keys()
+        clock.now.return_value = deadline
+        assert await reloaded.is_verification_needed(track.artist, track.album)
+        assert await reloaded.get_verified_album_keys() == {reloaded.generate_album_key(track.artist, track.album)}
 
 
 @pytest.mark.asyncio
