@@ -188,18 +188,24 @@ async def test_reload_preserves_fallback_reason(
         absurd_year_threshold=1900,
         year_difference_threshold=5,
     )
-    current_year = datetime.now(UTC).year
-    release_year = str(current_year - release_year_age)
+    marked_at = datetime(2026, 7, 15, 12, tzinfo=UTC)
+    release_year = str(marked_at.year - release_year_age)
     track = TrackDict(id="1", name="Track", artist="Artist", album="Album", genre="Rock", year=release_year)
-    selected_year = await handler.apply_year_fallback(
-        str(current_year - api_year_age),
-        [track],
-        is_definitive=False,
-        confidence_score=90,
-        artist=track.artist,
-        album=track.album,
-        release_year=release_year,
-    )
+    clock = MagicMock(wraps=datetime)
+    clock.now.return_value = marked_at
+    with (
+        patch("core.tracks.year_fallback.datetime", clock),
+        patch("services.pending_verification.datetime", clock),
+    ):
+        selected_year = await handler.apply_year_fallback(
+            str(marked_at.year - api_year_age),
+            [track],
+            is_definitive=False,
+            confidence_score=90,
+            artist=track.artist,
+            album=track.album,
+            release_year=release_year,
+        )
     assert selected_year == release_year
 
     with Path(service.pending_file_path).open(encoding="utf-8", newline="") as stream:
@@ -207,14 +213,16 @@ async def test_reload_preserves_fallback_reason(
     assert [row["reason"] for row in rows] == [expected_reason]
 
     reloaded = PendingVerificationService(service.config, console_logger, error_logger)
-    await reloaded.initialize()
-    entry = await reloaded.get_entry(track.artist, track.album)
-    assert entry is not None
-    assert entry.reason.value == expected_reason
-    assert entry.attempt_count == 1
+    deadline = marked_at + timedelta(days=reloaded.verification_interval_days)
+    clock.now.return_value = deadline - timedelta(hours=1)
+    with patch("services.pending_verification.datetime", clock):
+        await reloaded.initialize()
+        entry = await reloaded.get_entry(track.artist, track.album)
+        assert entry is not None
+        assert entry.timestamp == marked_at
+        assert entry.reason.value == expected_reason
+        assert entry.attempt_count == 1
 
-    deadline = entry.timestamp + timedelta(days=reloaded.verification_interval_days)
-    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
         clock.now.return_value = deadline - timedelta(seconds=1)
         assert not await reloaded.is_verification_needed(track.artist, track.album)
         assert not await reloaded.get_verified_album_keys()
