@@ -249,6 +249,10 @@ class CacheOrchestrator(CacheServiceProtocol):
             self.logger.debug("Invalidated caches for track: %s - %s", artist, album)
 
     async def save_all_to_disk(self) -> None:
+        """Save all persistent caches through the cache service interface."""
+        await self.save_cache()
+
+    async def save_cache(self) -> None:
         """Save all persistent caches to disk.
 
         Raises:
@@ -322,10 +326,6 @@ class CacheOrchestrator(CacheServiceProtocol):
         """Load persistent cache data from disk."""
         # Services handle their own loading during initialization
         # This is a no-op for now but maintains protocol compatibility
-
-    async def save_cache(self) -> None:
-        """Save cache data to disk for persistence."""
-        await self.save_all_to_disk()
 
     async def get_last_run_timestamp(self) -> datetime:
         """Get the timestamp of the last cache run.
