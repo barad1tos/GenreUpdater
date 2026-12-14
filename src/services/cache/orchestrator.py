@@ -29,7 +29,7 @@ from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Callable, Sequence
 
     from core.models.cache_types import AlbumCacheEntry
     from core.models.track_models import AppConfig, CachedApiResult, TrackDict
@@ -58,22 +58,20 @@ class CacheOrchestrator(CacheServiceProtocol):
         self._fingerprint_generator = FingerprintGenerator(self.logger)
         self.api_service.event_manager.register_event_handler(CacheEventType.FINGERPRINT_CHANGED, self._handle_fingerprint_changed)
 
-        # Service mapping for routing
-        self._services = {
-            "album": self.album_service,
-            "api": self.api_service,
-            "generic": self.generic_service,
+    @property
+    def _services(self) -> dict[str, AlbumCacheService | ApiCacheService | GenericCacheService]:
+        """Return the current persistent services in lifecycle order, keyed by diagnostic name."""
+        return {
+            "AlbumCacheService": self.album_service,
+            "ApiCacheService": self.api_service,
+            "GenericCacheService": self.generic_service,
         }
 
     async def initialize(self) -> None:
         """Initialize all cache services."""
         self.logger.info("Initializing %s...", LogFormat.entity("CacheOrchestrator"))
 
-        service_tasks: list[tuple[str, Awaitable[Any]]] = [
-            ("AlbumCacheService", self.album_service.initialize()),
-            ("ApiCacheService", self.api_service.initialize()),
-            ("GenericCacheService", self.generic_service.initialize()),
-        ]
+        service_tasks = [(name, service.initialize()) for name, service in self._services.items()]
 
         results = await asyncio.gather(*(task for _, task in service_tasks), return_exceptions=True)
 
@@ -262,11 +260,7 @@ class CacheOrchestrator(CacheServiceProtocol):
         self.logger.info("Saving all caches to disk...")
 
         # Save services that have disk persistence
-        save_tasks: list[tuple[str, Awaitable[Any]]] = [
-            ("AlbumCacheService", self.album_service.save_to_disk()),
-            ("ApiCacheService", self.api_service.save_to_disk()),
-            ("GenericCacheService", self.generic_service.save_to_disk()),
-        ]
+        save_tasks = [(name, service.save_to_disk()) for name, service in self._services.items()]
 
         results = await asyncio.gather(*(task for _, task in save_tasks), return_exceptions=True)
 

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from core.models.track_models import TrackDict
+from services.cache.generic_cache import GenericCacheService
 from services.cache.orchestrator import CacheOrchestrator
 
 from tests.factories import create_test_app_config, release_record
@@ -379,6 +380,20 @@ class TestCacheOrchestrator:
             mock_album.assert_awaited_once()
             mock_api.assert_awaited_once()
             mock_generic.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_uses_replacement_cache(self, tmp_path: Path) -> None:
+        """Initialize and save the generic cache instance currently used for routing."""
+        orchestrator = self.create_orchestrator(create_test_app_config(logs_base_dir=str(tmp_path)))
+        generic_service = MagicMock(spec=GenericCacheService)
+
+        with patch.object(orchestrator, "generic_service", generic_service):
+            await orchestrator.initialize()
+            await orchestrator.save_cache()
+            await orchestrator.shutdown()
+
+        generic_service.initialize.assert_awaited_once()
+        generic_service.save_to_disk.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_get_last_run_timestamp(self) -> None:
