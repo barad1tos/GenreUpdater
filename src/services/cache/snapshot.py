@@ -65,8 +65,8 @@ class LibrarySnapshotService:
         ensure_directory(str(self._base_cache_path.parent), self.logger)
         await asyncio.to_thread(self._ensure_single_cache_format)
 
-    async def load_snapshot(self) -> list[TrackDict] | None:
-        """Load snapshot from disk."""
+    async def load_snapshot(self, *, strict: bool = False) -> list[TrackDict] | None:
+        """Load snapshot from disk, optionally propagating read and validation failures."""
         snapshot_path = self._snapshot_path
         if not snapshot_path.exists():
             return None
@@ -76,13 +76,19 @@ class LibrarySnapshotService:
             if self.compress:
                 raw_bytes = await asyncio.to_thread(gzip.decompress, raw_bytes)
             payload = loads_json(raw_bytes)
+        except FileNotFoundError:
+            return None
         except (OSError, ValueError) as snapshot_error:
+            if strict:
+                raise
             self.logger.exception("Failed to load library snapshot: %s", snapshot_error)
             return None
 
         try:
             return self._deserialize_tracks(payload)
         except ValueError as validation_error:
+            if strict:
+                raise
             self.logger.exception("Snapshot payload validation failed: %s", validation_error)
             return None
 

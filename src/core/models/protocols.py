@@ -651,7 +651,7 @@ class LibrarySnapshotServiceProtocol(Protocol):
     avoiding a direct dependency on the concrete LibrarySnapshotService in services/.
     """
 
-    async def load_snapshot(self) -> list[TrackDict] | None:
+    async def load_snapshot(self, *, strict: bool = False) -> list[TrackDict] | None:
         """Load tracks from persisted snapshot."""
         ...
 

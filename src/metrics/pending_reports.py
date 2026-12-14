@@ -1,27 +1,104 @@
-"""Stage acknowledged year changes for retry when exporting the pending report fails."""
+"""Persist pending verification writes and export their CSV reports."""
 
 from __future__ import annotations
 
+import fcntl
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from core.models.track_models import ChangeLogEntry
+from core.models.track_status import can_edit_metadata
+from core.tracks.track_delta import year_text
 from metrics.change_reports import save_changes_report
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Generator, Mapping
 
     from core.models.track_models import AppConfig
-
+    from core.tracks.track_delta import TrackState
 
 _CHANGES = TypeAdapter(list[ChangeLogEntry])
+
+
+def _replace_durable(path: Path, data: bytes) -> None:
+    """Publish a complete file only after its contents have been flushed."""
+    with TemporaryDirectory(dir=path.parent) as temporary_dir:
+        temporary = Path(temporary_dir) / path.name
+        with temporary.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+
+
+class PendingWriteState(BaseModel):
+    """Confirmed changes and the candidates of the one in-flight album."""
+
+    confirmed: list[ChangeLogEntry] = Field(default_factory=list)
+    prepared: list[ChangeLogEntry] = Field(default_factory=list)
+    outside_edits: set[tuple[str, str]] = Field(default_factory=set)
+
+
+@dataclass
+class PendingWriteJournal:
+    """Record one run's writes under the same report identity across restarts."""
+
+    path: Path
+    state: PendingWriteState
+
+    def _persist(self, state: PendingWriteState) -> None:
+        _replace_durable(self.path, state.model_dump_json().encode())
+        self.state = state
+
+    def prepare(self, changes: list[ChangeLogEntry]) -> None:
+        """Record the album's candidates before its first Music.app write."""
+        self._persist(PendingWriteState(confirmed=self.state.confirmed, prepared=changes))
+
+    def confirm(self, changes: list[ChangeLogEntry]) -> None:
+        """Replace the in-flight candidates with the acknowledged writes."""
+        if self.state.prepared or changes:
+            self._persist(PendingWriteState(confirmed=[*self.state.confirmed, *changes]))
+
+    def reconcile(self, observed: Mapping[str, TrackState]) -> set[tuple[str, str]]:
+        """Confirm in-flight writes whose target year is visible in Music.app."""
+        outside_edits = self.state.outside_edits | _find_outside_edits(self.state, observed)
+        if self.state.prepared or outside_edits != self.state.outside_edits:
+            recovered = [change for change in self.state.prepared if _matches_write(change, observed)]
+            self._persist(PendingWriteState(confirmed=[*self.state.confirmed, *recovered], outside_edits=outside_edits))
+        return outside_edits
+
+    def snapshot_changes(self, observed: Mapping[str, TrackState]) -> list[ChangeLogEntry]:
+        """Select writes still visible on editable tracks."""
+        return [change for change in self.state.confirmed if _matches_write(change, observed)]
+
+    def finish(self) -> None:
+        """Consume the journal after publishing both outputs."""
+        self.path.unlink(missing_ok=True)
+
+
+def _matches_write(change: ChangeLogEntry, observed: Mapping[str, TrackState]) -> bool:
+    track = observed.get(change.track_id)
+    return track is not None and can_edit_metadata(track.status) and track.year == change.year_set_by_mgu
+
+
+def _find_outside_edits(state: PendingWriteState, observed: Mapping[str, TrackState]) -> set[tuple[str, str]]:
+    known_years = {change.track_id: {change.year_set_by_mgu} for change in state.confirmed}
+    for change in state.prepared:
+        known_years[change.track_id] = {year_text(change.year_before_mgu), change.year_set_by_mgu}
+    return {
+        (change.artist, change.album_name)
+        for change in (*state.confirmed, *state.prepared)
+        if (track := observed.get(change.track_id)) is not None and track.year not in known_years[change.track_id]
+    }
 
 
 @dataclass
@@ -36,18 +113,40 @@ class PendingReports:
     def _staging_dir(self) -> Path:
         return Path(self.config.logs_base_dir) / "pending_reports"
 
-    def save(self, changes: list[ChangeLogEntry]) -> bool:
+    @contextmanager
+    def lock_writes(self) -> Generator[bool]:
+        """Prevent a second verification from recovering an active writer."""
+        self._staging_dir.mkdir(parents=True, exist_ok=True)
+        with (self._staging_dir / "writes.lock").open("a+b") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.console_logger.warning("Pending verification writes are already in progress")
+                yield False
+            else:
+                yield True
+
+    def new_journal(self) -> PendingWriteJournal:
+        """Allocate a report identity without staging an empty write."""
+        path = self._staging_dir / f"changes_pending_{time.time_ns()}_{uuid4().hex}.journal"
+        return PendingWriteJournal(path, PendingWriteState())
+
+    def journal_paths(self) -> list[Path]:
+        """Find unfinished journals in the order their runs started."""
+        try:
+            return sorted(path for path in self._staging_dir.iterdir() if path.match("changes_pending_*.journal"))
+        except FileNotFoundError:
+            return []
+
+    @staticmethod
+    def load_journal(path: Path) -> PendingWriteJournal:
+        """Load an unfinished journal without overwriting unreadable data."""
+        return PendingWriteJournal(path, PendingWriteState.model_validate_json(path.read_bytes()))
+
+    def save(self, changes: list[ChangeLogEntry], *, journal: PendingWriteJournal) -> bool:
         """Stage acknowledged changes and try to export their CSV."""
-        directory = self._staging_dir
-        directory.mkdir(parents=True, exist_ok=True)
-        staged = directory / f"changes_pending_{time.time_ns()}_{uuid4().hex}.json"
-        with TemporaryDirectory(dir=directory) as temporary_dir:
-            temporary = Path(temporary_dir) / staged.name
-            with temporary.open("wb") as handle:
-                handle.write(_CHANGES.dump_json(changes))
-                handle.flush()
-                os.fsync(handle.fileno())
-            temporary.replace(staged)
+        staged = journal.path.with_suffix(".json")
+        _replace_durable(staged, _CHANGES.dump_json(changes))
         return self._export(staged)
 
     def retry(self) -> bool:

@@ -5,6 +5,7 @@ Manages track snapshots during pipeline execution for efficient delta processing
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from core.tracks.track_delta import carry_tool_record
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from datetime import datetime
 
-    from core.models.track_models import TrackDict
+    from core.models.track_models import ChangeLogEntry, TrackDict
     from core.tracks.track_delta import TrackDelta
     from core.tracks.track_processor import TrackProcessor
 
@@ -158,6 +159,24 @@ class PipelineSnapshotManager:
         persisted = await self.persist_to_disk()
         self.clear()
         return persisted
+
+    async def persist_pending_years(self, changes: list[ChangeLogEntry]) -> None:
+        """Fold pending year records into an existing snapshot without advancing its library scan time."""
+        snapshot_service = self._track_processor.cache_manager.snapshot_service
+        if not changes or snapshot_service is None or not snapshot_service.is_enabled():
+            return
+        tracks = await snapshot_service.load_snapshot(strict=True)
+        if not tracks:
+            return
+        by_id = {change.track_id: change for change in changes}
+        for track in tracks:
+            if change := by_id.get(track.id):
+                track.year_before_mgu = track.year_before_mgu or change.year_before_mgu
+                track.year_set_by_mgu = change.year_set_by_mgu
+                track.year = change.year_set_by_mgu
+        snapshot_hash = await snapshot_service.save_snapshot(tracks)
+        if metadata := await snapshot_service.get_snapshot_metadata():
+            await snapshot_service.update_snapshot_metadata(replace(metadata, snapshot_hash=snapshot_hash))
 
     async def merge_smart_delta(
         self,

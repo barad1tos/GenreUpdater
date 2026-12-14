@@ -16,7 +16,7 @@ from core.models.validators import is_empty_year
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Coroutine
+    from collections.abc import Callable, Coroutine
 
     from core.models.track_models import AppConfig
     from core.models.types import TrackDict
@@ -58,6 +58,7 @@ class TrackUpdater:
         updated_tracks: list[TrackDict],
         changes_log: list[ChangeLogEntry],
         reason: str,
+        before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
     ) -> None:
         """Update tracks for a specific album and record changes.
 
@@ -69,6 +70,7 @@ class TrackUpdater:
             updated_tracks: List to append updated tracks to
             changes_log: List to append change entries to
             reason: Why the year is written: pipeline, outside_change, lock_restore or recheck (changes_report.csv column)
+            before_write: Optional callback to persist candidate changes before writing them
 
         """
         track_ids, tracks_needing_update = self._collect_tracks_for_update(album_tracks, year)
@@ -82,6 +84,8 @@ class TrackUpdater:
             )
             return
 
+        if before_write is not None:
+            before_write([self._describe_year_change(track, year, artist=artist, album=album, reason=reason) for track in tracks_needing_update])
         updated_ids, _ = await self._apply_year(tracks_needing_update, year=year, artist=artist, album=album)
 
         if updated_ids:
@@ -183,7 +187,23 @@ class TrackUpdater:
         return True
 
     @staticmethod
+    def _describe_year_change(track: TrackDict, year: str, *, artist: str, album: str, reason: str) -> ChangeLogEntry:
+        return ChangeLogEntry(
+            timestamp=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+            change_type="year_update",
+            track_id=track.id,
+            artist=artist,
+            album_name=album,
+            album_artist=artist,
+            track_name=track.name,
+            year_before_mgu=track.year or "",
+            year_set_by_mgu=year,
+            reason=reason,
+        )
+
+    @classmethod
     def record_successful_updates(
+        cls,
         tracks: list[TrackDict],
         *,
         year: str,
@@ -206,25 +226,12 @@ class TrackUpdater:
 
         """
         for track in tracks:
-            old_year_value = track.get("year")
-            changes_log.append(
-                ChangeLogEntry(
-                    timestamp=datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
-                    change_type="year_update",
-                    track_id=str(track.get("id", "")),
-                    artist=artist,
-                    album_name=album,
-                    album_artist=artist,
-                    track_name=str(track.get("name", "")),
-                    year_before_mgu=str(old_year_value) if old_year_value is not None else "",
-                    year_set_by_mgu=year,
-                    reason=reason,
-                )
-            )
+            change = cls._describe_year_change(track, year, artist=artist, album=album, reason=reason)
+            changes_log.append(change)
 
             # Preserve original year in year_before_mgu (only if not already set)
             if not track.year_before_mgu:
-                track.year_before_mgu = str(old_year_value) if old_year_value else ""
+                track.year_before_mgu = change.year_before_mgu
 
             # Keep the in-memory snapshot aligned
             track.year = year
