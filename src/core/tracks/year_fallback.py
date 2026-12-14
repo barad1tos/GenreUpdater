@@ -36,6 +36,12 @@ DEFAULT_MIN_CONFIDENCE_FOR_NEW_YEAR = 30
 # Maximum verification attempts before escalation (accept best result or give up)
 MAX_VERIFICATION_ATTEMPTS = 3
 
+_SPECIAL_ALBUM_REASONS = {
+    AlbumType.COMPILATION: VerificationReason.SPECIAL_ALBUM_COMPILATION,
+    AlbumType.SPECIAL: VerificationReason.SPECIAL_ALBUM_SPECIAL,
+    AlbumType.REISSUE: VerificationReason.SPECIAL_ALBUM_REISSUE,
+}
+
 
 class YearFallbackHandler:
     """Handles fallback logic for year decisions.
@@ -251,7 +257,7 @@ class YearFallbackHandler:
             await self.pending_verification.mark_for_verification(
                 artist=artist,
                 album=album,
-                reason="absurd_year_no_existing",
+                reason=VerificationReason.ABSURD_YEAR_NO_EXISTING,
                 metadata={
                     "proposed_year": proposed_year,
                     "absurd_threshold": self.absurd_year_threshold,
@@ -440,12 +446,10 @@ class YearFallbackHandler:
         if album_info.album_type == AlbumType.NORMAL:
             return None  # Continue to next rule
 
-        album_type_name = album_info.album_type.name.lower()
-        reason = f"special_album_{album_type_name}"
         await self.pending_verification.mark_for_verification(
             artist=artist,
             album=album,
-            reason=reason,
+            reason=_SPECIAL_ALBUM_REASONS[album_info.album_type],
             metadata={
                 "existing_year": existing_year,
                 "proposed_year": proposed_year,
@@ -818,7 +822,7 @@ class YearFallbackHandler:
             await self.pending_verification.mark_for_verification(
                 artist=artist,
                 album=album,
-                reason="implausible_existing_year",
+                reason=VerificationReason.IMPLAUSIBLE_EXISTING_YEAR,
                 metadata={
                     "existing_year": existing_year,
                     "proposed_year": proposed_year,
@@ -832,7 +836,7 @@ class YearFallbackHandler:
         await self.pending_verification.mark_for_verification(
             artist=artist,
             album=album,
-            reason="suspicious_year_change",
+            reason=VerificationReason.SUSPICIOUS_YEAR_CHANGE,
             metadata={
                 "existing_year": existing_year,
                 "proposed_year": proposed_year,
