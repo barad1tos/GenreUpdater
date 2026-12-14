@@ -132,7 +132,7 @@ class YearFallbackHandler:
 
         # Early exit: No change needed if existing year equals proposed year
         # Delegate to helper to keep main function return count under limit
-        if existing_year is not None and existing_year == proposed_year:
+        if existing_year == proposed_year:
             return await self._handle_matching_year(proposed_year, proposed_year, artist, album)
 
         # Rule 2: Absurd year detection (when no existing year to compare)
