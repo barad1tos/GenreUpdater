@@ -32,14 +32,21 @@ ancestor() {
 }
 
 passed_gate() {
-    local sha="$1" runs run_id jobs gate
-    runs=$(github "actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$sha&per_page=1") \
-        || die "Could not read CI runs for $sha"
-    run_id=$(jq -r --arg sha "$sha" '.workflow_runs[0] // empty | select(.head_sha == $sha) | .id' <<< "$runs") \
-        || die "Unexpected CI response for $sha"
+    local sha="$1" event="${2:-push}" run_id="${3:-}" runs jobs gate
+    if [[ -n "$run_id" ]]; then
+        runs=$(github "actions/runs/$run_id") || die "Could not read CI run $run_id"
+        run_id=$(jq -r --arg sha "$sha" --arg event "$event" '
+            select(.head_sha == $sha and .event == $event and .head_branch == "main") | .id' <<< "$runs") \
+            || die "Unexpected CI response for $sha"
+    else
+        runs=$(github "actions/workflows/ci.yml/runs?event=$event&branch=main&head_sha=$sha&per_page=1") \
+            || die "Could not read CI runs for $sha"
+        run_id=$(jq -r --arg sha "$sha" '.workflow_runs[0] // empty | select(.head_sha == $sha) | .id' <<< "$runs") \
+            || die "Unexpected CI response for $sha"
+    fi
     [[ -n "$run_id" ]] || return 1
-    jobs=$(github "actions/runs/$run_id/jobs?filter=latest&per_page=100") || die "Could not read Gate (push) for $sha"
-    gate=$(jq 'any(.jobs[]; .name == "Gate (push)" and .conclusion == "success")' <<< "$jobs") \
+    jobs=$(github "actions/runs/$run_id/jobs?filter=latest&per_page=100") || die "Could not read Gate ($event) for $sha"
+    gate=$(jq --arg name "Gate ($event)" 'any(.jobs[]; .name == $name and .conclusion == "success")' <<< "$jobs") \
         || die "Unexpected Gate response for $sha"
     [[ "$gate" == true ]]
 }
@@ -54,7 +61,7 @@ runtime_requirements() {
 }
 
 release_bump() {
-    local before="$1" sha="$2" pull_number="$3" pull files hints hints_count bump old_requirements new_requirements
+    local before="$1" sha="$2" pull_number="$3" pull paths hints hints_count bump old_requirements new_requirements
     pull=$(github "pulls/$pull_number") || die "Could not read PR #$pull_number"
     hints=$(jq -c '[.labels[].name | select(. == "release:patch" or . == "release:minor" or . == "release:major" or . == "release:skip")]' <<< "$pull") \
         || die "Unexpected label response for PR #$pull_number"
@@ -65,15 +72,9 @@ release_bump() {
     bump=$(jq -r '.[0] // "release:patch" | ltrimstr("release:")' <<< "$hints")
     [[ "$bump" != skip ]] || return 0
 
-    files=$(github "pulls/$pull_number/files?per_page=100" --paginate --slurp | jq -c '[.[][]]') \
-        || die "Could not read files for PR #$pull_number"
-    if [[ "$(jq 'length' <<< "$files")" != "$(jq '.changed_files' <<< "$pull")" ]]; then
-        die "Incomplete file list for PR #$pull_number"
-    fi
-
-    local paths
-    paths=$(jq -c '[.[] | .filename, (.previous_filename // empty)]' <<< "$files")
-    if jq -e 'any(.[]; . == "main.py" or (test("^(src|applescripts)/") and (test("\\.(md|pyi)$") | not)))' <<< "$paths" > /dev/null; then
+    paths=$(git diff --no-renames --name-only -z "$before" "$sha" | jq -Rcs 'split("\u0000")') \
+        || die "Could not read changed paths for PR #$pull_number ($before..$sha)"
+    if jq -e 'any(.[]; . == "main.py" or . == "config.yaml" or (test("^(src|applescripts)/") and (test("\\.(md|pyi)$") | not)))' <<< "$paths" > /dev/null; then
         printf '%s\n' "$bump"
     elif jq -e 'any(.[]; . == "uv.lock" or . == "pyproject.toml")' <<< "$paths" > /dev/null; then
         old_requirements=$(runtime_requirements "$before") || return 1
@@ -102,8 +103,8 @@ write_release() {
     elif [[ "$result" != *"(HTTP 404)"* ]]; then
         die "Could not check GitHub Release $name: $result"
     fi
-    if [[ "$verify_gate" == true ]] && ! passed_gate "$sha"; then
-        die "Missing Gate (push) for existing automatic tag $name"
+    if [[ "$verify_gate" == true ]] && ! passed_gate "$sha" && ! passed_gate "$sha" workflow_dispatch; then
+        die "Missing successful Gate for existing automatic tag $name"
     fi
     payload=$(jq -cn --arg tag "$name" --arg sha "$sha" \
         '{tag_name:$tag, target_commitish:$sha, generate_release_notes:true, make_latest:"true"}')
@@ -111,7 +112,7 @@ write_release() {
 }
 
 publish_tag() {
-    local name="$1" sha="$2" annotation payload
+    local name="$1" sha="$2" annotation payload result
     printf '%s: %s at %s\n' "$mode" "$name" "$sha"
     [[ "$mode" != plan ]] || return 0
     payload=$(jq -cn --arg tag "$name" --arg sha "$sha" --arg message "$tag_message" \
@@ -119,7 +120,15 @@ publish_tag() {
           tagger:{name:"github-actions[bot]", email:"41898282+github-actions[bot]@users.noreply.github.com"}}')
     annotation=$(github git/tags --method POST --input - <<< "$payload" | jq -er '.sha')
     payload=$(jq -cn --arg ref "refs/tags/$name" --arg sha "$annotation" '{ref:$ref, sha:$sha}')
-    github git/refs --method POST --input - <<< "$payload" > /dev/null
+    if ! result=$(github git/refs --method POST --input - <<< "$payload" 2>&1); then
+        if [[ "${RELEASE_TAG_RETRY:-true}" == true && "$result" == *"(HTTP 422)"* ]] && github "git/ref/tags/$name" > /dev/null; then
+            printf 'Tag %s was claimed concurrently. Refreshing tags and retrying once.\n' "$name" >&2
+            git fetch origin 'refs/tags/v*:refs/tags/v*'
+            RELEASE_TAG_RETRY=false bash "$0" "$mode"
+            exit 0
+        fi
+        die "Could not create stable tag $name: $result"
+    fi
     write_release "$name" "$sha"
 }
 
@@ -131,11 +140,23 @@ esac
 scratch=$(mktemp -d) || die "Could not prepare temporary release workspace"
 trap 'rm -rf "$scratch"' EXIT
 
-latest=$(git tag --list 'v*' --sort=-v:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !found { print; found = 1 }')
-[[ "$latest" =~ $stable_pattern ]] || die "A stable release tag is required as a version baseline"
-base=$(git rev-parse "refs/tags/$latest^{commit}")
 main=$(git rev-parse refs/remotes/origin/main)
-ancestor "$base" "$main" || die "Latest stable tag $latest is outside main history"
+# Every stable tag reserves its version, while only a tag on main's first-parent
+# history can mark which merges were already released.
+git rev-list --first-parent "$main" > "$scratch/main-history"
+tags=$(git tag --list 'v*' --sort=-v:refname)
+latest='' baseline=''
+while IFS= read -r tag; do
+    [[ "$tag" =~ $stable_pattern ]] || continue
+    latest="${latest:-$tag}"
+    tag_sha=$(git rev-parse "refs/tags/$tag^{commit}")
+    if grep -Fxq "$tag_sha" "$scratch/main-history"; then
+        baseline="$tag"
+        base="$tag_sha"
+        break
+    fi
+done <<< "$tags"
+[[ -n "$baseline" ]] || die "A stable main tag is required as a release baseline"
 target="$main"
 if [[ "$mode" == plan || "$mode" == bootstrap ]]; then
     target="${GITHUB_SHA:?GITHUB_SHA is required}"
@@ -143,17 +164,20 @@ if [[ "$mode" == plan || "$mode" == bootstrap ]]; then
         die "Requested SHA is outside main history"
     fi
 fi
-if [[ "$mode" == bootstrap ]] && { [[ "$target" != "$main" ]] || ! passed_gate "$target"; }; then
-    die "Bootstrap requires the current main SHA and its successful Gate (push)"
+if [[ "$mode" == bootstrap ]]; then
+    [[ "$target" == "$main" ]] || die "Bootstrap requires the current main SHA"
+    if ! passed_gate "$target" && ! passed_gate "$target" workflow_dispatch "${GITHUB_RUN_ID:?GITHUB_RUN_ID is required}"; then
+        die "Bootstrap requires a successful Gate for main at $target"
+    fi
 fi
 
 # A retry may find the exact tag already present if the GitHub Release request had failed.
-if [[ "$mode" != plan && "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$latest")" == "tag $tag_message" ]]; then
-    write_release "$latest" "$base" true
+if [[ "$mode" != plan && "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$baseline")" == "tag $tag_message" ]]; then
+    write_release "$baseline" "$base" true
 fi
 
 if [[ "$mode" == bootstrap ]]; then
-    if [[ "$target" != "$base" ]]; then
+    if [[ "$target" != "$base" || "$latest" != "$baseline" ]]; then
         publish_tag "$(next_version "$latest" "$requested_bump")" "$target"
     fi
     exit 0
@@ -174,6 +198,7 @@ fi
 # The serialized publisher rechecks all untagged releases in first-parent order.
 # Resolve the merge SHA so a multi-commit or rebased PR still gets exactly one tag.
 history=$(git rev-list --first-parent --reverse "$base..$target")
+previous_merge="$base"
 while IFS= read -r sha; do
     [[ -n "$sha" ]] || continue
     pull_number=$(github "commits/$sha/pulls?per_page=100" --paginate --slurp | jq -r --arg sha "$sha" '
@@ -185,7 +210,8 @@ while IFS= read -r sha; do
           end
     ')
     [[ -n "$pull_number" ]] || continue
-    bump=$(release_bump "$base" "$sha" "$pull_number")
+    bump=$(release_bump "$previous_merge" "$sha" "$pull_number")
+    previous_merge="$sha"
     [[ -n "$bump" ]] || continue
     if ! passed_gate "$sha"; then
         printf 'Waiting for Gate (push) on %s from PR #%s\n' "$sha" "$pull_number"
@@ -193,5 +219,4 @@ while IFS= read -r sha; do
     fi
     latest=$(next_version "$latest" "$bump")
     publish_tag "$latest" "$sha"
-    base="$sha"
 done <<< "$history"

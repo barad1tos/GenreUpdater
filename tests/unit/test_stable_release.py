@@ -20,13 +20,17 @@ BASH = shutil.which("bash")
 
 
 @pytest.mark.parametrize("job_name", ["plan-stable-release", "publish-stable-release"])
-def test_release_job_uses_gate_even_when_pr_only_checks_are_skipped(job_name: str) -> None:
-    """Require a green Gate after GitHub skips PR-only jobs on main pushes."""
+def test_release_job_uses_verified_history(job_name: str) -> None:
+    """Use a green Gate and read the latest main without moving the checked-out SHA."""
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     job = workflow["jobs"][job_name]
 
     assert job["needs"] == "gate"
     assert job["if"].startswith("!cancelled() && needs.gate.result == 'success' &&")
+    checkout = job["steps"][0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["ref"] == "${{ github.sha }}"
+    assert checkout["with"]["fetch-depth"] == 0
 
 
 @dataclass
@@ -46,8 +50,7 @@ class ReleaseScenario:
         """Simulate a squash merge and its API records."""
         sha = self.add(path, str(number) if content is None else content)
         self.responses[f"commits/{sha}/pulls"] = [{"number": number, "merge_commit_sha": sha, "merged_at": "today", "base": {"ref": "main"}}]
-        self.responses[f"pulls/{number}"] = {"changed_files": 1, "labels": [{"name": label} for label in labels]}
-        self.responses[f"pulls/{number}/files"] = [{"filename": path}]
+        self.responses[f"pulls/{number}"] = {"labels": [{"name": label} for label in labels]}
         self.responses[f"actions/workflows/ci.yml/runs@{sha}"] = {"workflow_runs": [{"id": number, "head_sha": sha}]}
         self.responses[f"actions/runs/{number}/jobs"] = {"jobs": [{"name": "Gate (push)", "conclusion": "success" if green else "failure"}]}
         return sha
@@ -80,6 +83,7 @@ class ReleaseScenario:
                 "GITHUB_REPOSITORY": "owner/project",
                 "GITHUB_REF": "refs/heads/main",
                 "GITHUB_SHA": head or self.git("rev-parse", "HEAD"),
+                "GITHUB_RUN_ID": "99",
                 "RELEASE_GH": str(self.directory / "fake-gh"),
             },
             capture_output=True,
@@ -110,8 +114,14 @@ assert command == "api", sys.argv
 url = urlsplit(resource)
 endpoint = url.path.removeprefix("repos/owner/project/")
 if "--method" in args:
+    payload = json.load(sys.stdin)
     with Path("writes.log").open("a") as log:
-        log.write(json.dumps([endpoint, json.load(sys.stdin)]) + "\\n")
+        log.write(json.dumps([endpoint, payload]) + "\\n")
+    conflict = Path("tag-conflict")
+    if endpoint == "git/refs" and conflict.is_file() and payload["ref"] == conflict.read_text():
+        conflict.unlink()
+        print("gh: Reference already exists (HTTP 422)", file=sys.stderr)
+        sys.exit(1)
     print('{{"sha": "annotated-tag-object"}}')
     sys.exit()
 if endpoint.startswith("releases/tags/"):
@@ -144,13 +154,18 @@ def test_two_merges_get_ordered_versions_and_docs_are_skipped(scenario: ReleaseS
 
 def test_release_waits_for_the_earliest_eligible_gate(scenario: ReleaseScenario) -> None:
     waiting = scenario.merge(12, "main.py", green=False)
-    scenario.merge(13, "src/app/music_updater.py")
+    later = scenario.merge(13, "src/app/music_updater.py")
 
     result = scenario.run("publish")
 
     assert result.returncode == 0, result.stderr
     assert f"Waiting for Gate (push) on {waiting}" in result.stdout
     assert not (scenario.directory / "writes.log").exists()
+
+    scenario.responses["actions/runs/12/jobs"] = {"jobs": [{"name": "Gate (push)", "conclusion": "success"}]}
+    resumed = scenario.run("publish", head=waiting)
+
+    assert resumed.stdout.splitlines() == [f"publish: v3.2.1 at {waiting}", f"publish: v3.2.2 at {later}"]
 
 
 def test_rerun_uses_original_tag_and_repairs_its_release(scenario: ReleaseScenario) -> None:
@@ -202,9 +217,75 @@ def test_bootstrap_groups_the_existing_backlog_at_current_main(scenario: Release
     assert writes[2][1]["target_commitish"] == current
 
 
+@pytest.mark.parametrize("verified", [True, False])
+def test_bootstrap_uses_dispatch_gate_after_docs_only_merge(scenario: ReleaseScenario, verified: bool) -> None:
+    current = scenario.add("README.md", "Documentation only")
+    scenario.responses[f"actions/workflows/ci.yml/runs@{current}"] = {"workflow_runs": []}
+    scenario.responses["actions/runs/99"] = {
+        "id": 99,
+        "event": "workflow_dispatch",
+        "head_branch": "main",
+        "head_sha": current if verified else scenario.baseline,
+    }
+    scenario.responses["actions/runs/99/jobs"] = {"jobs": [{"name": "Gate (workflow_dispatch)", "conclusion": "success"}]}
+
+    result = scenario.run("bootstrap", check=verified)
+
+    if verified:
+        assert result.stdout.splitlines() == [f"bootstrap: v3.2.1 at {current}"]
+    else:
+        assert result.returncode != 0
+        assert "requires a successful Gate" in result.stderr
+        assert not (scenario.directory / "writes.log").exists()
+
+
+def test_off_main_tag_sets_version_floor_but_preserves_main_history(scenario: ReleaseScenario) -> None:
+    off_main = scenario.git("commit-tree", f"{scenario.baseline}^{{tree}}", "-p", scenario.baseline, "-m", "Manual release")
+    scenario.git("tag", "v3.2.1", off_main)
+    current = scenario.merge(12, "main.py")
+
+    result = scenario.run()
+
+    assert result.stdout.splitlines() == [f"plan: v3.2.2 at {current}"]
+
+
+def test_publish_recovers_when_a_manual_tag_claims_the_next_version(scenario: ReleaseScenario) -> None:
+    current = scenario.merge(12, "main.py")
+    remote = scenario.directory / "remote.git"
+    scenario.git("init", "--bare", str(remote))
+    scenario.git("remote", "add", "origin", str(remote))
+    scenario.git("push", "origin", f"{scenario.baseline}:refs/tags/v3.2.1")
+    scenario.responses["git/ref/tags/v3.2.1"] = {"ref": "refs/tags/v3.2.1"}
+    (scenario.directory / "tag-conflict").write_text("refs/tags/v3.2.1")
+
+    result = scenario.run("publish")
+
+    assert result.stdout.splitlines()[-1] == f"publish: v3.2.2 at {current}"
+    writes = [json.loads(line) for line in (scenario.directory / "writes.log").read_text().splitlines()]
+    assert [payload["tag_name"] for endpoint, payload in writes if endpoint == "releases"] == ["v3.2.2"]
+
+
+def test_runtime_config_triggers_release(scenario: ReleaseScenario) -> None:
+    current = scenario.merge(12, "config.yaml")
+
+    result = scenario.run()
+
+    assert result.stdout.splitlines() == [f"plan: v3.2.1 at {current}"]
+
+
+def test_release_classifies_git_diff_even_if_github_caps_the_file_list(scenario: ReleaseScenario) -> None:
+    current = scenario.merge(12, "main.py")
+    scenario.responses["pulls/12"] = {"changed_files": 3001, "labels": []}
+    scenario.responses["pulls/12/files"] = [{"filename": f"docs/file{i}.md"} for i in range(3000)]
+
+    result = scenario.run()
+
+    assert result.stdout.splitlines() == [f"plan: v3.2.1 at {current}"]
+
+
 def test_rebased_pr_gets_a_tag_only_for_its_last_commit(scenario: ReleaseScenario) -> None:
     intermediate = scenario.add("src/app/music_updater.py", "first PR commit")
-    last = scenario.merge(12, "main.py")
+    last = scenario.merge(12, "README.md")
     scenario.responses[f"commits/{intermediate}/pulls"] = scenario.responses[f"commits/{last}/pulls"]
 
     result = scenario.run()
