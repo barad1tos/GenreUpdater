@@ -968,6 +968,47 @@ class TestPendingVerificationWrites:
         return pending
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("force", "lock_during_lookup", "provider_year"),
+        [(False, False, "2004"), (True, False, "2004"), (False, True, "2004"), (False, True, None)],
+        ids=["due", "forced", "locked-during-lookup", "locked-with-no-year"],
+    )
+    async def test_locked_pending_album_keeps_its_year_and_queue_entry(
+        self, force: bool, lock_during_lookup: bool, provider_year: str | None
+    ) -> None:
+        deps = TestMusicUpdaterAllure.create_mock_dependencies()
+        pending = self._due(("A", "B"))
+        pending.is_verification_needed = AsyncMock(return_value=not force)
+        pending.record_recheck = AsyncMock()
+        deps.pending_verification_service = pending
+        year_result = (provider_year, True, 90, {provider_year: 90}) if provider_year else (None, False, 0, {})
+        lookup = AsyncMock(return_value=year_result)
+        deps.external_api_service.get_album_year = lookup
+        deps.year_lock_service.get_locked_year = MagicMock(return_value="1999", side_effect=[None, "1999"] if lock_during_lookup else None)
+        updater = MusicUpdater(deps)
+        track = TrackDict(id="1", name="T", artist="A", album="B", year="1999")
+        fetch = AsyncMock(return_value=[track])
+        updater.track_processor.fetch_tracks_async = fetch
+        write = AsyncMock(return_value=([track.copy(year="2004")], []))
+        persist = AsyncMock()
+        updater.year_retriever.write_album_year = write
+        updater.snapshot_manager.persist_updates = persist
+
+        await updater.run_verify_pending(_force=force)
+
+        if lock_during_lookup:
+            lookup.assert_awaited_once_with("A", "B", update_pending=False)
+        else:
+            lookup.assert_not_awaited()
+        if not provider_year:
+            fetch.assert_not_awaited()
+        write.assert_not_awaited()
+        persist.assert_not_awaited()
+        pending.remove_from_pending.assert_not_awaited()
+        pending.record_recheck.assert_not_awaited()
+        pending.update_verification_timestamp.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_a_verified_album_reports_what_it_wrote(self) -> None:
         track = TrackDict(id="1", name="T", artist="A", album="B", year="")
         written = [track.copy(year="2004", year_set_by_mgu="2004")]
@@ -976,6 +1017,28 @@ class TestPendingVerificationWrites:
         assert await updater._verify_single_pending_album("A", "B", "2004") == written
 
         remove.assert_awaited_once_with("A", "B")
+
+    @pytest.mark.asyncio
+    async def test_pending_verify_writes_only_the_matching_album_group(self) -> None:
+        deps = TestMusicUpdaterAllure.create_mock_dependencies()
+        pending = self._due(("A", "B"))
+        deps.pending_verification_service = pending
+        deps.external_api_service.get_album_year = AsyncMock(return_value=("2004", True, 90, {"2004": 90}))
+        deps.year_lock_service.get_locked_year = MagicMock(side_effect=lambda artist, album: "1999" if (artist, album) == ("Other", "B") else None)
+        updater = MusicUpdater(deps)
+        solo = TrackDict(id="1", name="Solo", artist="A", album="B", year="")
+        collaboration = TrackDict(id="2", name="Duet", artist="Guest", album_artist="A", album="B", year="")
+        compilation = TrackDict(id="3", name="Compilation", artist="A", album_artist="Other", album="B", year="1999")
+        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[solo, collaboration, compilation])
+        written = [track.copy(year="2004") for track in (solo, collaboration)]
+        write = AsyncMock(return_value=(written, []))
+        updater.year_retriever.write_album_year = write
+        updater.snapshot_manager.persist_updates = AsyncMock()
+
+        await updater.run_verify_pending()
+
+        write.assert_awaited_once_with("A", "B", album_tracks=[solo, collaboration], year="2004", reason="pipeline")
+        pending.remove_from_pending.assert_awaited_once_with("A", "B")
 
     @pytest.mark.asyncio
     async def test_the_run_folds_every_write_into_the_snapshot_once(self) -> None:
