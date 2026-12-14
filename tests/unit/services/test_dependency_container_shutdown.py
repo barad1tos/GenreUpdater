@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from core.apple_script_names import FETCH_TRACK_IDS, UPDATE_PROPERTY
+from services.apple.applescript_executor import AppleScriptExecutor
 from services.cache.orchestrator import CacheOrchestrator
 from services.dependency_container import DependencyContainer
 from tests.factories import create_test_app_config
@@ -135,6 +138,66 @@ class TestDependencyContainerShutdown:
 
         # Should not raise
         await container.close()
+
+    @pytest.mark.parametrize(
+        ("dry_run", "rate_limit_enabled", "run_read"),
+        [
+            pytest.param(False, True, True, id="live-read"),
+            pytest.param(True, True, True, id="dry-run-read"),
+            pytest.param(False, False, True, id="limiter-disabled"),
+            pytest.param(False, True, False, id="limiter-unused"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_close_reports_apple_script_rate_limits(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        *,
+        dry_run: bool,
+        rate_limit_enabled: bool,
+        run_read: bool,
+    ) -> None:
+        """Report actual AppleScript requests once, including real reads during a dry run."""
+        logger = logging.getLogger(__name__)
+        caplog.set_level(logging.INFO, logger=logger.name)
+        config = create_test_app_config(
+            apple_scripts_dir=str(Path(__file__).resolve().parents[3] / "applescripts"),
+            logs_base_dir=str(tmp_path),
+            apple_script_rate_limit={"enabled": rate_limit_enabled, "requests_per_window": 5, "window_size_seconds": 60.0},
+        )
+        container = DependencyContainer(
+            config_path="config.yaml",
+            console_logger=logger,
+            error_logger=logger,
+            analytics_logger=logger,
+            db_verify_logger=logger,
+            dry_run=dry_run,
+            skip_api_validation=True,
+        )
+        with (
+            patch("services.dependency_container.load_config", return_value=config),
+            patch("services.dependency_container.create_external_api_orchestrator") as create_api,
+            patch.object(AppleScriptExecutor, "handle_subprocess_execution", new_callable=AsyncMock, return_value="index") as run_script,
+        ):
+            create_api.return_value.initialize = AsyncMock()
+            create_api.return_value.close = AsyncMock()
+            try:
+                await container.initialize()
+                if run_read:
+                    assert await container.ap_client.run_script(FETCH_TRACK_IDS) == "index"
+                if dry_run:
+                    await container.ap_client.run_script(UPDATE_PROPERTY, ["123", "year", "2020"])
+                assert not any(message.startswith("AppleScript rate limit:") for message in caplog.messages)
+            finally:
+                await container.close()
+
+        assert run_script.await_count == int(run_read)
+        summaries = [message for message in caplog.messages if message.startswith("AppleScript rate limit:")]
+        if rate_limit_enabled and run_read:
+            assert summaries == ["AppleScript rate limit: requests=1, average wait=0.000s, current window=1/5 over 60s"]
+        else:
+            assert not summaries
 
     @pytest.mark.asyncio
     async def test_close_handles_cache_save_failure(self, container: DependencyContainer) -> None:
