@@ -30,6 +30,8 @@ from typing import TYPE_CHECKING, Literal
 from rich.console import Console
 from rich.logging import RichHandler
 
+from core.core_config import LOG_LEVELS
+
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
@@ -860,16 +862,8 @@ def get_log_levels_from_config(config: AppConfig) -> dict[str, int]:
     """
     levels_config = config.logging.levels
 
-    log_levels: dict[str, int] = {
-        "CRITICAL": logging.CRITICAL,
-        "FATAL": logging.FATAL,
-        "ERROR": logging.ERROR,
-        "WARNING": logging.WARNING,
-        "WARN": logging.WARNING,
-        "INFO": logging.INFO,
-        "DEBUG": logging.DEBUG,
-        "NOTSET": logging.NOTSET,
-    }
+    log_levels: dict[str, int] = {name: getattr(logging, name) for name in LOG_LEVELS}
+    log_levels.update(FATAL=logging.FATAL, WARN=logging.WARNING)
 
     def get_level_from_config(level_name: str | int | None, default_level: int = logging.INFO) -> int:
         """Get logging level constant from a string name, with fallback."""
