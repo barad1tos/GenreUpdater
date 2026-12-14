@@ -156,7 +156,8 @@ def release_record(**fields: Any) -> ReleaseRecord:
         "label": None,
         "source": "musicbrainz",
     }
-    return {**record, **fields}
+    record.update(**fields)
+    return record
 
 
 async def fetch_and_score(
