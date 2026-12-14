@@ -50,7 +50,7 @@ class TestCacheOrchestrator:
 
     @pytest.mark.asyncio
     async def test_initialize_calls_all_services(self) -> None:
-        """Test that initialize() calls initialize on all services."""
+        """Concurrent startup calls share one initialization of each cache service."""
         orchestrator = self.create_orchestrator()
 
         with (
@@ -58,11 +58,11 @@ class TestCacheOrchestrator:
             patch.object(orchestrator.api_service, "initialize", new_callable=AsyncMock) as mock_api,
             patch.object(orchestrator.generic_service, "initialize", new_callable=AsyncMock) as mock_generic,
         ):
-            await orchestrator.initialize()
+            await asyncio.gather(orchestrator.initialize(), orchestrator.load_cache(), orchestrator.initialize())
 
-            mock_album.assert_called_once()
-            mock_api.assert_called_once()
-            mock_generic.assert_called_once()
+            mock_album.assert_awaited_once()
+            mock_api.assert_awaited_once()
+            mock_generic.assert_awaited_once()
 
     @pytest.mark.parametrize(
         "error",
@@ -73,17 +73,21 @@ class TestCacheOrchestrator:
     )
     @pytest.mark.asyncio
     async def test_initialize_handles_service_failure(self, error: BaseException) -> None:
-        """Initialization raises RuntimeError and logs the service when it fails or its initialization is cancelled."""
+        """Initialization logs the failure and can be retried after an error or a cancelled service."""
         logger = MagicMock(spec=logging.Logger)
         orchestrator = CacheOrchestrator(create_test_app_config(), logger)
 
         with (
-            patch.object(orchestrator.album_service, "initialize", new_callable=AsyncMock, side_effect=error),
+            patch.object(orchestrator.album_service, "initialize", new_callable=AsyncMock, side_effect=error) as mock_album,
             patch.object(orchestrator.api_service, "initialize", new_callable=AsyncMock),
             patch.object(orchestrator.generic_service, "initialize", new_callable=AsyncMock),
-            pytest.raises(RuntimeError, match="Cache service initialization failed"),
         ):
-            await orchestrator.initialize()
+            with pytest.raises(RuntimeError, match="Cache service initialization failed"):
+                await orchestrator.initialize()
+
+            mock_album.side_effect = None
+            await orchestrator.load_cache()
+            assert mock_album.await_count == 2
 
         logger.error.assert_called_once()
         assert "AlbumCacheService" in logger.error.call_args.args[1]
@@ -387,12 +391,35 @@ class TestCacheOrchestrator:
     # Protocol methods tests
 
     @pytest.mark.asyncio
-    async def test_load_cache_noop(self) -> None:
-        """Test that load_cache is a no-op (services load during init)."""
-        orchestrator = self.create_orchestrator()
+    async def test_loads_cache_once(self, tmp_path: Path) -> None:
+        """Read the three persisted caches at startup and preserve later in-memory edits."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        cache = self.create_orchestrator(config)
+        records = [release_record(title="Album", year="2024", artist="Artist")]
+        await cache.initialize()
+        try:
+            await cache.store_album_year("Artist", "Album", "2024", 90)
+            await cache.set_cached_api_result("Artist", "Album", source="musicbrainz", records=records)
+            cache.set("key", "saved")
+            await cache.save_cache()
+        finally:
+            await cache.shutdown()
 
-        # Should not raise
-        await orchestrator.load_cache()
+        reloaded = self.create_orchestrator(config)
+        try:
+            await reloaded.load_cache()
+            assert await reloaded.get_album_year("Artist", "Album") == "2024"
+            entry = await reloaded.get_cached_api_result("Artist", "Album", "musicbrainz")
+            assert entry is not None
+            assert entry.api_response == {"records": records}
+            assert reloaded.get("key") == "saved"
+
+            reloaded.set("key", "pending edit")
+            await reloaded.initialize()
+            await reloaded.load_cache()
+            assert reloaded.get("key") == "pending edit"
+        finally:
+            await reloaded.shutdown()
 
     @pytest.mark.asyncio
     async def test_save_cache_persists_all_services(self) -> None:
