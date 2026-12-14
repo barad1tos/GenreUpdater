@@ -12,7 +12,6 @@ import pytest
 
 from core.models.normalization import search_names
 from core.models.track_models import CachedApiResult
-from core.models.release_record import ReleaseRecord
 from services.cache.api_cache import ApiCacheService
 from services.cache.cache_config import CacheContentType, CacheEvent, CacheEventType
 from services.cache.hash_service import UnifiedHashService
@@ -557,15 +556,25 @@ class TestCacheFileShape:
         service = ApiCacheService(config, MagicMock())
         service.api_cache_file.parent.mkdir(parents=True, exist_ok=True)
         entry = {"artist": "artist", "album": "album", "year": None, "source": "itunes", "timestamp": 0.0, "ttl": None, "metadata": {}}
-        current = dict.fromkeys(ReleaseRecord.__required_keys__) | {"title": "Album", "source": "itunes"}
+        current = release_record(source="itunes")
         older = {"title": "Album", "artist": "Artist", "year": "1999", "album_type": "Album", "copyright": "", "genre": "Rock", "disambiguation": ""}
+        missing_label = {key: value for key, value in current.items() if key != "label"}
         # MusicBrainz and Discogs records of the older format carried extra fields on top of the shared ones
-        with_extras = {**current, "source": "discogs", "catalog_number": None, "barcode": None, "disambiguation": None}
+        with_extras = {
+            **current,
+            "source": "discogs",
+            "catalog_number": None,
+            "barcode": None,
+            "disambiguation": None,
+            "genre": "Rock",
+            "releasegroup_first_date": "2000",
+        }
         service.api_cache_file.write_text(
             json.dumps(
                 {
                     "current": {**entry, "api_response": {"records": [current]}},
                     "older": {**entry, "api_response": {"records": [older]}},
+                    "missing_label": {**entry, "api_response": {"records": [missing_label]}},
                     "with_extras": {**entry, "api_response": {"records": [with_extras]}},
                 }
             ),
@@ -575,6 +584,7 @@ class TestCacheFileShape:
         await service.initialize()
 
         assert list(service.api_cache) == ["current", "with_extras"]
+        assert service.api_cache["with_extras"].api_response == {"records": [with_extras]}
 
     def test_stats_do_not_claim_a_ttl_for_found_records(self) -> None:
         """Found records are kept for good, so the stats name no TTL for them."""

@@ -22,13 +22,14 @@ from typing import TYPE_CHECKING, Any
 
 from core.logger import LogFormat, ensure_directory, get_full_log_path
 from core.models.normalization import normalize_for_matching, search_names
-from core.models.release_record import ReleaseRecord
+from core.models.release_record import RELEASE_RECORD_REQUIRED_KEYS
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from core.models.track_models import CachedApiResult
 from services.cache.cache_config import CacheContentType, CacheEvent, CacheEventType, EventDrivenCacheManager, SmartCacheConfig
 from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
+    from core.models.release_record import ReleaseRecord
     from core.models.track_models import AppConfig
 
 
@@ -346,7 +347,7 @@ class ApiCacheService:
             self.logger.warning("Skipping API cache entry %s without records", key)
             return None
         # A record without the shared release fields is from an older format; dropping it fetches it again
-        if not all(isinstance(record, dict) and ReleaseRecord.__required_keys__ <= record.keys() for record in response["records"]):
+        if not all(isinstance(record, dict) and record.keys() >= RELEASE_RECORD_REQUIRED_KEYS for record in response["records"]):
             self.logger.info("Skipping API cache entry %s with records in an older format", key)
             return None
         try:
