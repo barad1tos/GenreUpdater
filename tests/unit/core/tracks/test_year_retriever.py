@@ -258,7 +258,8 @@ class TestYearRetrieverAllure:
         pending = MockPendingVerificationService()
         config = create_test_app_config()
         retriever = self.create_year_retriever(pending_verification=pending, config=config)
-        future_year = datetime.now(UTC).year + config.year_retrieval.processing.future_year_threshold + 1
+        # Keep the year above the threshold even if UTC rolls over during the test.
+        future_year = datetime.now(UTC).year + config.year_retrieval.processing.future_year_threshold + 2
         tracks = [
             _DummyTrackData.create(track_id="bad-year", year=invalid_year).copy(track_status="subscription"),
             _DummyTrackData.create(track_id="future", year=f"{future_year}.0").copy(track_status="subscription"),
