@@ -68,9 +68,13 @@ class AppleScriptFileValidator:
 
             return True
 
-        except (SecurityValidationError, OSError, ValueError, TypeError, RuntimeError) as error:
+        except SecurityValidationError as error:
+            rejection = str(error)
+        except (OSError, ValueError, TypeError, RuntimeError) as error:
             self.error_logger.exception("Invalid script path %s: %s", script_path, error)
             return False
+        self.error_logger.error("Invalid script path %s: %s", script_path, rejection)
+        return False
 
     def validate_script_file_access(self, script_path: str) -> bool:
         """Validate script file exists and is accessible.
@@ -84,28 +88,25 @@ class AppleScriptFileValidator:
         Returns:
             True if the file is valid and accessible
         """
-        script_file = Path(script_path)
-
-        # Reject symlinks to prevent path traversal attacks
-        if script_file.is_symlink():
-            self.error_logger.error("Symlinks not allowed: %s", script_path)
-            return False
-
         # Resolve the path and check for symlinks in parent directories
         try:
+            script_file = Path(script_path).expanduser()
+            if script_file.is_symlink():
+                self.error_logger.error("Symlinks not allowed: %s", script_path)
+                return False
+
             resolved_path = script_file.resolve(strict=True)
             # Verify resolved path is within allowed directory
-            if self.apple_scripts_directory:
-                allowed_dir = Path(self.apple_scripts_directory).resolve()
-                if not resolved_path.is_relative_to(allowed_dir):
-                    self.error_logger.error(
-                        "Resolved path escapes allowed directory: %s -> %s",
-                        script_path,
-                        resolved_path,
-                    )
-                    return False
-        except (OSError, ValueError) as e:
-            self.error_logger.exception("Could not resolve script path %s: %s", script_path, e)
+            allowed_dir = Path(self.apple_scripts_directory).expanduser().resolve() if self.apple_scripts_directory else None
+            if allowed_dir is not None and not resolved_path.is_relative_to(allowed_dir):
+                self.error_logger.error(
+                    "Resolved path escapes allowed directory: %s -> %s",
+                    script_path,
+                    resolved_path,
+                )
+                return False
+        except (OSError, ValueError, RuntimeError) as error:
+            self.error_logger.exception("Could not resolve script path %s: %s", script_path, error)
             return False
 
         # Check if file exists (without following symlinks)
@@ -114,8 +115,8 @@ class AppleScriptFileValidator:
 
             # List directory contents for debugging
             try:
-                if self.apple_scripts_directory:
-                    directory_contents = [f.name for f in Path(self.apple_scripts_directory).iterdir()]
+                if allowed_dir is not None:
+                    directory_contents = [entry.name for entry in allowed_dir.iterdir()]
                     self.console_logger.debug("Directory contents: %s", directory_contents)
             except OSError as e:
                 self.console_logger.debug("Could not list directory contents: %s", e)

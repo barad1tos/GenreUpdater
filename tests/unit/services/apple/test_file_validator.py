@@ -57,8 +57,9 @@ class TestValidateScriptPathOutsideDirectory:
         result = validator.validate_script_path("/etc/passwd")
 
         assert result is False
-        mock_error_logger.exception.assert_called_once()
-        assert "not within allowed base paths" in str(mock_error_logger.exception.call_args.args[-1])
+        mock_error_logger.error.assert_called_once()
+        assert "not within allowed base paths" in str(mock_error_logger.error.call_args.args[-1])
+        mock_error_logger.exception.assert_not_called()
 
     def test_sibling_directory_path_returns_false(
         self,
@@ -66,16 +67,16 @@ class TestValidateScriptPathOutsideDirectory:
         mock_error_logger: MagicMock,
         tmp_path: Path,
     ) -> None:
-        """Test that a sibling directory path returns False."""
-        sibling = tmp_path / "other_dir"
+        """Reject the sibling directory that shares the configured prefix."""
+        sibling = tmp_path / "applescripts-archive"
         sibling.mkdir()
-        script = sibling / "evil.scpt"
-        script.write_text("-- evil")
+        script = sibling / "archived.scpt"
+        script.write_text("-- Archived script", encoding="utf-8")
 
         result = validator.validate_script_path(str(script))
 
         assert result is False
-        mock_error_logger.exception.assert_called_once()
+        mock_error_logger.error.assert_called_once()
 
 
 class TestValidateScriptPathHiddenComponents:
@@ -119,6 +120,17 @@ class TestValidateScriptPathHiddenComponents:
 
         assert validator.validate_script_path(str(script)) is True
         assert validator.validate_script_file_access(str(script)) is True
+
+    def test_home_relative_script_path_is_readable(self, scripts_dir: Path, tmp_path: Path) -> None:
+        """Apply home expansion to the script and directory in both checks."""
+        script = scripts_dir / "read.applescript"
+        script.write_text("-- Read-only fixture", encoding="utf-8")
+        logger = logging.getLogger(__name__)
+        validator = AppleScriptFileValidator("~/applescripts", logger, logger)
+
+        with patch("os.path.expanduser", return_value=str(tmp_path)):
+            assert validator.validate_script_path("~/applescripts/read.applescript") is True
+            assert validator.validate_script_file_access("~/applescripts/read.applescript") is True
 
 
 class TestValidateScriptFileAccessResolvedPathEscape:
