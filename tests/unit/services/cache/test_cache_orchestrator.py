@@ -365,18 +365,20 @@ class TestCacheOrchestrator:
         await orchestrator.load_cache()
 
     @pytest.mark.asyncio
-    async def test_save_cache_delegates(self) -> None:
-        """Test that save_cache delegates to save_all_to_disk."""
+    async def test_save_cache_persists_all_services(self) -> None:
+        """Save each persistent cache through the cache service interface."""
         orchestrator = self.create_orchestrator()
 
         with (
             patch.object(orchestrator.album_service, "save_to_disk", new_callable=AsyncMock) as mock_album,
-            patch.object(orchestrator.api_service, "save_to_disk", new_callable=AsyncMock),
-            patch.object(orchestrator.generic_service, "save_to_disk", new_callable=AsyncMock),
+            patch.object(orchestrator.api_service, "save_to_disk", new_callable=AsyncMock) as mock_api,
+            patch.object(orchestrator.generic_service, "save_to_disk", new_callable=AsyncMock) as mock_generic,
         ):
             await orchestrator.save_cache()
 
-            mock_album.assert_called_once()
+            mock_album.assert_awaited_once()
+            mock_api.assert_awaited_once()
+            mock_generic.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_get_last_run_timestamp(self) -> None:
