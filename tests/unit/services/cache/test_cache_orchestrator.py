@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import pytest
 
 from core.models.track_models import TrackDict
+from services.cache.album_cache import AlbumCacheService
 from services.cache.api_cache import ApiCacheService
 from services.cache.cache_config import CacheEvent, CacheEventType
 from services.cache.generic_cache import GenericCacheService
@@ -44,9 +45,9 @@ class TestCacheOrchestrator:
         """Test that initialization creates all required services."""
         orchestrator = self.create_orchestrator()
 
-        assert orchestrator.album_service is not None
-        assert orchestrator.api_service is not None
-        assert orchestrator.generic_service is not None
+        assert isinstance(orchestrator._services.get("AlbumCacheService"), AlbumCacheService)
+        assert isinstance(orchestrator._services.get("ApiCacheService"), ApiCacheService)
+        assert isinstance(orchestrator._services.get("GenericCacheService"), GenericCacheService)
         assert len(orchestrator._services) == 3
 
     @pytest.mark.asyncio
@@ -292,20 +293,22 @@ class TestCacheOrchestrator:
 
     @pytest.mark.asyncio
     async def test_save_all_to_disk(self) -> None:
-        """Test that save_all_to_disk saves all services and reports success."""
+        """Save all services through the sync contract and report success."""
         logger = MagicMock(spec=logging.Logger)
         orchestrator = CacheOrchestrator(create_test_app_config(), logger)
 
         with (
+            patch.object(orchestrator, "sync_cache", wraps=orchestrator.sync_cache) as sync_cache,
             patch.object(orchestrator.album_service, "save_to_disk", new_callable=AsyncMock) as mock_album,
             patch.object(orchestrator.api_service, "save_to_disk", new_callable=AsyncMock) as mock_api,
             patch.object(orchestrator.generic_service, "save_to_disk", new_callable=AsyncMock) as mock_generic,
         ):
             await orchestrator.save_all_to_disk()
 
-            mock_album.assert_called_once()
-            mock_api.assert_called_once()
-            mock_generic.assert_called_once()
+            sync_cache.assert_awaited_once_with()
+            mock_album.assert_awaited_once_with()
+            mock_api.assert_awaited_once_with()
+            mock_generic.assert_awaited_once_with()
 
         logger.info.assert_any_call("All caches saved to disk")
 
@@ -444,6 +447,7 @@ class TestCacheOrchestrator:
         original_open = Path.open
 
         def read_cache(path: Path, *, encoding: str) -> TextIO:
+            """Fail reads of the selected cache file during startup."""
             if path == cache_dir / filename:
                 msg = "Temporary cache read failure"
                 raise PermissionError(msg)

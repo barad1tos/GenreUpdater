@@ -270,8 +270,8 @@ class CacheOrchestrator(CacheServiceProtocol):
             self.logger.debug("Invalidated caches for track: %s - %s", artist, album)
 
     async def save_all_to_disk(self) -> None:
-        """Save all persistent caches through the cache service interface."""
-        await self.save_cache()
+        """Synchronize the registered caches during container shutdown."""
+        await self.sync_cache()
 
     async def save_cache(self) -> None:
         """Save all persistent caches to disk.
@@ -376,7 +376,7 @@ class CacheOrchestrator(CacheServiceProtocol):
 
     async def sync_cache(self) -> None:
         """Synchronize cache to persistent storage."""
-        await self.save_all_to_disk()
+        await self.save_cache()
 
     async def get_cached_api_result(
         self,
