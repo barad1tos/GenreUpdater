@@ -379,10 +379,15 @@ class MusicUpdater:
         tracks = await self.track_processor.fetch_tracks_async(artist=artist) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
-        album_tracks = [track for track in tracks if track.album == album and album_group_artist(track) == artist]
-        if not year or not album_tracks:
+        album_tracks_by_id: dict[str, TrackDict] = {}
+        for track in tracks:
+            if track.id.strip() and track.album == album and album_group_artist(track) == artist:
+                # The year writer uses the first row it sees for each ID.
+                album_tracks_by_id.setdefault(track.id, track)
+        if not year or not album_tracks_by_id:
             return None
 
+        album_tracks = list(album_tracks_by_id.values())
         written, changes = await self.year_retriever.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason="pipeline")
         # Wait for at least one editable track and include confirmed writes returned as copies.
         editable = [track for track in album_tracks if can_edit_metadata(track.track_status)]

@@ -1231,6 +1231,17 @@ class TestPendingVerificationWrites:
             remove.assert_awaited_once_with("A", "B")
 
     @pytest.mark.asyncio
+    async def test_duplicate_and_empty_ids_do_not_keep_an_album_pending(self) -> None:
+        track = TrackDict(id="1", name="T", artist="A", album="B", year="2004")
+        updater, persist, remove = self._updater(track, [])
+        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track, track.copy(year="1999"), track.copy(id="", year="1999")])
+
+        await updater.run_verify_pending()
+
+        remove.assert_awaited_once_with("A", "B")
+        persist.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_a_prerelease_track_does_not_keep_the_album_pending(self) -> None:
         """The writer never touches a prerelease track, so its year must not count as unfinished work."""
         updater, _, remove = self._updater(TrackDict(id="1", name="T", artist="A", album="B", year="2004"), [])
