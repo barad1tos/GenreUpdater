@@ -15,7 +15,6 @@ from uuid import uuid4
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from core.models.track_models import ChangeLogEntry
-from core.models.track_status import can_edit_metadata
 from core.tracks.track_delta import year_text
 from metrics.change_reports import save_changes_report
 
@@ -41,7 +40,7 @@ def _replace_durable(path: Path, data: bytes) -> None:
 
 
 class PendingWriteState(BaseModel):
-    """Confirmed changes and the candidates of the one in-flight album."""
+    """Confirmed changes and candidates whose writes have no acknowledgement."""
 
     confirmed: list[ChangeLogEntry] = Field(default_factory=list)
     prepared: list[ChangeLogEntry] = Field(default_factory=list)
@@ -61,12 +60,14 @@ class PendingWriteJournal:
 
     def prepare(self, changes: list[ChangeLogEntry]) -> None:
         """Record the album's candidates before its first Music.app write."""
-        self._persist(PendingWriteState(confirmed=self.state.confirmed, prepared=changes))
+        self._persist(PendingWriteState(confirmed=self.state.confirmed, prepared=[*self.state.prepared, *changes]))
 
     def confirm(self, changes: list[ChangeLogEntry]) -> None:
-        """Replace the in-flight candidates with the acknowledged writes."""
-        if self.state.prepared or changes:
-            self._persist(PendingWriteState(confirmed=[*self.state.confirmed, *changes]))
+        """Record acknowledgements and retain all candidates without a reply."""
+        if changes:
+            acknowledged = {_write_key(change) for change in changes}
+            unconfirmed = [change for change in self.state.prepared if _write_key(change) not in acknowledged]
+            self._persist(PendingWriteState(confirmed=[*self.state.confirmed, *changes], prepared=unconfirmed))
 
     def reconcile(self, observed: Mapping[str, TrackState]) -> set[tuple[str, str]]:
         """Confirm in-flight writes whose target year is visible in Music.app."""
@@ -77,7 +78,7 @@ class PendingWriteJournal:
         return outside_edits
 
     def snapshot_changes(self, observed: Mapping[str, TrackState]) -> list[ChangeLogEntry]:
-        """Select writes still visible on editable tracks."""
+        """Select confirmed years still visible in Music.app for the local snapshot."""
         return [change for change in self.state.confirmed if _matches_write(change, observed)]
 
     def finish(self) -> None:
@@ -87,7 +88,11 @@ class PendingWriteJournal:
 
 def _matches_write(change: ChangeLogEntry, observed: Mapping[str, TrackState]) -> bool:
     track = observed.get(change.track_id)
-    return track is not None and can_edit_metadata(track.status) and track.year == change.year_set_by_mgu
+    return track is not None and track.year == change.year_set_by_mgu
+
+
+def _write_key(change: ChangeLogEntry) -> tuple[str, str | None, str | None]:
+    return change.track_id, change.year_before_mgu, change.year_set_by_mgu
 
 
 def _find_outside_edits(state: PendingWriteState, observed: Mapping[str, TrackState]) -> set[tuple[str, str]]:
@@ -114,17 +119,17 @@ class PendingReports:
         return Path(self.config.logs_base_dir) / "pending_reports"
 
     @contextmanager
-    def lock_writes(self) -> Generator[bool]:
+    def lock_writes(self) -> Generator[int | None]:
         """Prevent a second verification from recovering an active writer."""
         self._staging_dir.mkdir(parents=True, exist_ok=True)
         with (self._staging_dir / "writes.lock").open("a+b") as handle:
             try:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                self.console_logger.warning("Pending verification writes are already in progress")
-                yield False
+                self.console_logger.warning("Another library update is holding the pending write lock at %s", self._staging_dir)
+                yield None
             else:
-                yield True
+                yield handle.fileno()
 
     def new_journal(self) -> PendingWriteJournal:
         """Allocate a report identity without staging an empty write."""

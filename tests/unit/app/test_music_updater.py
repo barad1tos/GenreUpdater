@@ -23,6 +23,8 @@ from core.models.protocols import YearLookupFailedError, YearLookupUnavailableEr
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
 from core.tracks.track_delta import TrackDelta, TrackState
+from metrics.pending_reports import PendingWriteJournal, PendingWriteState
+from services.apple.applescript_executor import AppleScriptExecutor
 from services.cache.snapshot import LibrarySnapshotService
 from services.pending_verification import PendingVerificationService
 from tests.factories import create_test_app_config
@@ -967,6 +969,7 @@ class TestPendingVerificationWrites:
         deps.dry_run = dry_run
         deps.pending_verification_service = self._due((track.artist, track.album))
         deps.external_api_service.get_album_year = AsyncMock(return_value=("2004", True, 90, {"2004": 90}))
+        deps.ap_client.fetch_all_track_states = AsyncMock(return_value={track.id: TrackState("2004", "purchased")})
         updater = MusicUpdater(deps)
         persist = AsyncMock(return_value=True)
         remove = AsyncMock()
@@ -1073,7 +1076,7 @@ class TestPendingVerificationWrites:
         assert pipeline_report.read_text(encoding="utf-8") == "previous pipeline report\n"
 
     @pytest.mark.asyncio
-    async def test_partial_pending_write_is_saved_and_retried(self, tmp_path: Path) -> None:
+    async def test_partial_pending_write_is_saved_and_retried(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         first = TrackDict(id="1", name="First", artist="A", album="B", year="1999")
         second = TrackDict(id="2", name="Second", artist="A", album="B", year="1999")
         first_written = first.copy(year="2004", year_set_by_mgu="2004")
@@ -1081,6 +1084,8 @@ class TestPendingVerificationWrites:
         updater, persist, remove = self._updater(first, [first_written])
         updater.app_config.logs_base_dir = str(tmp_path)
         updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[first, second], [first_written, second]])
+        index = {track.id: TrackState("2004", "purchased") for track in (first, second)}
+        monkeypatch.setattr(updater.deps.ap_client, "fetch_all_track_states", AsyncMock(return_value=index))
         updater.year_retriever.write_album_year = AsyncMock(
             side_effect=[([first_written], [self._year_change(first, "2004")]), ([second_written], [self._year_change(second, "2004")])]
         )
@@ -1214,6 +1219,9 @@ class TestPendingVerificationWrites:
         second = TrackDict(id="2", name="U", artist="C", album="D", year="1995")
         first_change = self._year_change(first, "2004")
         second_change = self._year_change(second, "1999")
+        deps.ap_client.fetch_all_track_states = AsyncMock(
+            return_value={first.id: TrackState("2004", "purchased"), second.id: TrackState("1999", "purchased")}
+        )
         updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[first], [second]])
         updater.year_retriever.write_album_year = AsyncMock(
             side_effect=[([first.copy(year="2004")], [first_change]), ([second.copy(year="1999")], [second_change])]
@@ -1348,7 +1356,8 @@ async def pending_recovery_updater(directory: Path, interruption: str = "") -> M
     ]
     library = directory / "library"
     if interruption:
-        await snapshot.save_snapshot(tracks)
+        if interruption != "no-snapshot":
+            await snapshot.save_snapshot(tracks)
         await pending.mark_for_verification("Artist", "Album")
         library.write_text("1999", encoding="utf-8")
 
@@ -1360,16 +1369,45 @@ async def pending_recovery_updater(directory: Path, interruption: str = "") -> M
 
     async def read_states() -> dict[str, TrackState]:
         """Return a fresh library index for recovery."""
-        return {track.id: TrackState(track.year or "", track.track_status or "") for track in await read_tracks()}
+        pending_tracks = await read_tracks()
+        if (directory / "now-readonly").exists():
+            pending_tracks[0].track_status = "prerelease"
+        return {track.id: TrackState(track.year or "", track.track_status or "") for track in pending_tracks}
 
     async def write_year(*, track_id: str, new_year: str, **_context: object) -> bool:
         """Persist a simulated Music.app write before losing the process."""
+        if interruption == "lost-ack" and track_id == tracks[1].id:
+            (directory / "outside-year").write_text(new_year, encoding="utf-8")
+            return True
         if track_id != tracks[0].id:
             return False
-        library.write_text(new_year, encoding="utf-8")
-        if interruption == "music-write":
+        if interruption == "child-writes":
+            executor = AppleScriptExecutor(
+                semaphore=None, apple_scripts_directory=None, console_logger=deps.console_logger, error_logger=deps.error_logger
+            )
+            source = (
+                "import sys,time\nfrom pathlib import Path\n"
+                "library=Path(sys.argv[1]); directory=library.parent\n"
+                "(directory/'writer-started').touch()\n"
+                "for _ in range(800):\n"
+                "    if (directory/'allow-write').exists():\n"
+                "        library.write_text(sys.argv[2], encoding='utf-8')\n"
+                "        (directory/'writer-done').touch()\n"
+                "        break\n"
+                "    time.sleep(0.01)\n"
+            )
+            script = asyncio.create_task(
+                executor.handle_subprocess_execution([sys.executable, "-c", source, str(library), new_year], "test write", 10)
+            )
+            async with asyncio.timeout(5):
+                while not (directory / "writer-started").exists() and not script.done():
+                    await asyncio.sleep(0.01)
+            assert not script.done()
             os._exit(70)
-        return True
+        library.write_text(new_year, encoding="utf-8")
+        if interruption in {"music-write", "status-change", "no-snapshot"}:
+            os._exit(70)
+        return interruption != "lost-ack"
 
     async def retry(operation: object, _operation_id: str) -> bool:
         """Call the write operation once."""
@@ -1380,9 +1418,10 @@ async def pending_recovery_updater(directory: Path, interruption: str = "") -> M
         os._exit(70)
 
     deps.retry_handler.execute_with_retry = AsyncMock(side_effect=retry)
-    deps.ap_client.fetch_all_track_states = AsyncMock(side_effect=read_states)
+    deps.ap_client.fetch_all_track_states = AsyncMock(return_value={}) if interruption == "lost-ack" else AsyncMock(side_effect=read_states)
     updater = MusicUpdater(deps)
     updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=read_tracks)
+    updater.track_processor.fetch_tracks_in_batches = AsyncMock(side_effect=read_tracks)
     updater.track_processor.update_track_async = AsyncMock(side_effect=write_year)
     if interruption == "snapshot":
         snapshot.save_snapshot = AsyncMock(side_effect=stop_before_snapshot)
@@ -1390,7 +1429,7 @@ async def pending_recovery_updater(directory: Path, interruption: str = "") -> M
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interruption", ["music-write", "snapshot"])
+@pytest.mark.parametrize("interruption", ["music-write", "snapshot", "lost-ack", "child-writes", "status-change", "no-snapshot"])
 async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, interruption: str) -> None:
     child = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -1406,7 +1445,7 @@ async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, 
         interruption,
     )
     try:
-        assert await asyncio.wait_for(child.wait(), timeout=30) == 70
+        assert await asyncio.wait_for(child.wait(), timeout=30) == (0 if interruption == "lost-ack" else 70)
     finally:
         if child.returncode is None:
             child.kill()
@@ -1414,18 +1453,43 @@ async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, 
 
     (journal,) = (tmp_path / "pending_reports").glob("changes_pending_*.journal")
     updater = await pending_recovery_updater(tmp_path)
-    with updater.pending_reports.lock_writes() as acquired:
-        assert acquired
-        await updater.run_verify_pending(_force=True)
+    if interruption == "child-writes":
+        try:
+            with updater.pending_reports.lock_writes() as descriptor:
+                assert descriptor is None
+            await updater.run_verify_pending(_force=True)
+            assert journal.exists()
+        finally:
+            (tmp_path / "allow-write").touch()
+        async with asyncio.timeout(5):
+            while not (tmp_path / "writer-done").exists():
+                await asyncio.sleep(0.01)
+            while True:
+                with updater.pending_reports.lock_writes() as descriptor:
+                    if descriptor is not None:
+                        break
+                await asyncio.sleep(0.01)
+    else:
+        with updater.pending_reports.lock_writes() as descriptor:
+            assert descriptor is not None
+            await updater.run_verify_pending(_force=True)
     assert journal.exists()
-    with patch.object(updater.deps.ap_client, "fetch_all_track_states", AsyncMock(return_value={})):
-        await updater.run_verify_pending(_force=True)
+    with (
+        patch.object(updater.deps.ap_client, "fetch_all_track_states", AsyncMock(return_value={})),
+        pytest.raises(RuntimeError, match="interrupted pending year writes could not be recovered"),
+    ):
+        await updater.run_main_pipeline()
     assert journal.exists()
 
     if interruption == "music-write":
         (tmp_path / "outside-year").write_text("2012", encoding="utf-8")
-        await updater.run_verify_pending(_force=True)
+        pending = updater.deps.pending_verification_service
+        with patch.object(pending, "is_verification_needed", AsyncMock(return_value=True)):
+            await updater.run_verify_pending(_force=True)
+        assert await pending.get_attempt_count("Artist", "Album") == 2
     else:
+        if interruption == "status-change":
+            (tmp_path / "now-readonly").touch()
         with (
             patch.object(updater, "_fetch_tracks_for_pipeline_mode", AsyncMock(return_value=[])),
             patch.object(updater, "_handle_empty_library_fetch", AsyncMock()),
@@ -1435,11 +1499,71 @@ async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, 
 
     (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
     with report.open(encoding="utf-8", newline="") as report_file:
-        (row,) = csv.DictReader(report_file)
-    assert (row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) == ("Applied", "1999", "2004")
+        exported = sorted((row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) for row in csv.DictReader(report_file))
+    expected = [("Applied", "1999", "2004")]
+    if interruption == "lost-ack":
+        expected.append(("Unwritten", "1999", "2004"))
+    assert exported == expected
     tracks = await updater.deps.library_snapshot_service.load_snapshot()
     assert tracks is not None
-    assert [(track.year, track.year_set_by_mgu) for track in tracks] == [("2004", "2004"), ("1999", None), ("1999", None)]
+    second_year = ("2004", "2004") if interruption == "lost-ack" else ("1999", None)
+    assert [(track.year, track.year_set_by_mgu) for track in tracks] == [("2004", "2004"), second_year, ("1999", None)]
     assert await updater.deps.pending_verification_service.get_entry("Artist", "Album") is not None
     cast(AsyncMock, updater.track_processor.update_track_async).assert_not_awaited()
     assert not journal.exists()
+
+
+@pytest.mark.asyncio
+async def test_pending_snapshot_cancellation_preserves_writer_lock(tmp_path: Path) -> None:
+    updater = await pending_recovery_updater(tmp_path, "initialize")
+    snapshot = updater.deps.library_snapshot_service
+    save = snapshot.save_snapshot
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def save_later(tracks: list[TrackDict]) -> str:
+        """Hold snapshot publication until cancellation has reached the caller."""
+        started.set()
+        await release.wait()
+        return await save(tracks)
+
+    with patch.object(snapshot, "save_snapshot", side_effect=save_later):
+        verification = asyncio.create_task(updater.run_verify_pending(_force=True))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            verification.cancel()
+            await asyncio.sleep(0)
+            with updater.pending_reports.lock_writes() as descriptor:
+                assert descriptor is None
+            assert not verification.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await verification
+
+    await updater.run_verify_pending()
+    assert len(list((tmp_path / "csv").glob("changes_pending_*.csv"))) == 1
+    assert not list((tmp_path / "pending_reports").glob("changes_pending_*.journal"))
+
+
+@pytest.mark.parametrize(
+    ("observed", "applied", "deferred"),
+    [(None, False, False), ("1999", False, False), ("2004", True, False), ("2012", False, True)],
+)
+def test_pending_write_reconciliation(tmp_path: Path, observed: str | None, applied: bool, deferred: bool) -> None:
+    change = ChangeLogEntry(
+        timestamp="2026-01-01T00:00:00Z",
+        change_type="year_update",
+        track_id="1",
+        artist="Artist",
+        album_name="Album",
+        year_before_mgu="1999",
+        year_set_by_mgu="2004",
+    )
+    journal = PendingWriteJournal(tmp_path / "test.journal", PendingWriteState())
+    journal.prepare([change])
+    states = {} if observed is None else {"1": TrackState(observed, "prerelease")}
+
+    assert journal.reconcile(states) == ({("Artist", "Album")} if deferred else set())
+    assert journal.state.confirmed == ([change] if applied else [])
+    assert journal.snapshot_changes(states) == ([change] if applied else [])
