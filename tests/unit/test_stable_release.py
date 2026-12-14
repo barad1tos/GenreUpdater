@@ -1,4 +1,4 @@
-"""Exercise the release workflow's shell entry point with real Git history."""
+"""Exercise stable release planning, publication, and workflow wiring."""
 
 from __future__ import annotations
 
@@ -11,10 +11,22 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+import yaml
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "stable-release.sh"
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "stable-release.sh"
 GIT = shutil.which("git")
 BASH = shutil.which("bash")
+
+
+@pytest.mark.parametrize("job_name", ["plan-stable-release", "publish-stable-release"])
+def test_release_job_uses_gate_even_when_pr_only_checks_are_skipped(job_name: str) -> None:
+    """Require a green Gate after GitHub skips PR-only jobs on main pushes."""
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    job = workflow["jobs"][job_name]
+
+    assert job["needs"] == "gate"
+    assert job["if"].startswith("!cancelled() && needs.gate.result == 'success' &&")
 
 
 @dataclass
