@@ -540,11 +540,14 @@ class Analytics(AnalyticsProtocol):
         other.decorator_overhead.clear()
 
     # Reports
-    def generate_reports(self, force_mode: bool = False) -> None:
+    def generate_reports(self, force_mode: bool = False) -> bool:
         """Generate analytics reports.
 
         Args:
-            force_mode: Force report generation even if criteria not met
+            force_mode: Format the report for a full library run.
+
+        Returns:
+            Whether the HTML report was written successfully.
 
         Note:
             Garbage collection is triggered after report generation if enabled
@@ -553,15 +556,15 @@ class Analytics(AnalyticsProtocol):
         """
         # Skip report generation if analytics is disabled
         if not self.enabled:
-            return
+            return False
 
         if not self.events and not self.call_counts:
             self.console_logger.warning("No analytics data; skipping report")
-            return
+            return False
 
         self.log_summary()
 
-        save_html_report(
+        report_saved = save_html_report(
             self.events,
             call_counts=self.call_counts,
             success_counts=self.success_counts,
@@ -575,6 +578,8 @@ class Analytics(AnalyticsProtocol):
 
         if len(self.events) > self.GC_COLLECTION_THRESHOLD and self.enable_gc_collect:
             gc.collect()
+
+        return report_saved
 
     # Utilities
     @staticmethod

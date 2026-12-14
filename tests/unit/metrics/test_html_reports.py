@@ -416,7 +416,7 @@ class TestSaveHtmlReport:
         success_counts = {"process_track": 1, "fetch_data": 1, "save_result": 0}
         decorator_overhead = {"process_track": 0.01}
 
-        save_html_report(
+        saved = save_html_report(
             events=sample_events,
             call_counts=call_counts,
             success_counts=success_counts,
@@ -425,13 +425,14 @@ class TestSaveHtmlReport:
         )
 
         report_file = tmp_path / "analytics" / "analytics_incremental.html"
+        assert saved
         assert report_file.exists()
 
     def test_creates_empty_template_when_no_data(self, tmp_path: Path) -> None:
         """Should create empty template when no events or counts."""
         config = create_test_app_config(logs_base_dir=str(tmp_path))
 
-        save_html_report(
+        saved = save_html_report(
             events=[],
             call_counts={},
             success_counts={},
@@ -440,6 +441,7 @@ class TestSaveHtmlReport:
         )
 
         report_file = tmp_path / "analytics" / "analytics_incremental.html"
+        assert saved
         assert report_file.exists()
         content = report_file.read_text()
         assert "No analytics data was collected" in content
@@ -522,7 +524,7 @@ class TestSaveHtmlReport:
         config = create_test_app_config(logs_base_dir=str(tmp_path))
 
         with patch("metrics.html_reports.Path.open", side_effect=OSError("Write error")):
-            save_html_report(
+            saved = save_html_report(
                 events=sample_events,
                 call_counts={"func": 1},
                 success_counts={"func": 1},
@@ -530,3 +532,21 @@ class TestSaveHtmlReport:
                 config=config,
                 error_logger=error_logger,
             )
+
+        assert saved is False
+
+    def test_handles_empty_report_save_error(self, tmp_path: Path) -> None:
+        """Return false when the empty template cannot be saved."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        report_file = tmp_path / "analytics" / "analytics_incremental.html"
+        report_file.mkdir(parents=True)
+
+        saved = save_html_report(
+            events=[],
+            call_counts={},
+            success_counts={},
+            decorator_overhead={},
+            config=config,
+        )
+
+        assert saved is False
