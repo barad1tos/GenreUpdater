@@ -108,7 +108,7 @@ class TrackDelta:
     def is_empty(self) -> bool:
         """Return True when no changes were detected."""
 
-        return not (self.new_ids or self.updated_ids or self.removed_ids)
+        return not (self.has_updates() or self.has_removals())
 
 
 def _field_changed(current: str, stored: str) -> bool:
