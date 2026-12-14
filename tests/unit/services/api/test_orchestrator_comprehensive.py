@@ -10,6 +10,7 @@ import pytest
 
 from core.models.normalization import normalize_search_name
 from services.api.orchestrator import ExternalApiOrchestrator
+from services.api.year_scoring import ArtistContext, ReleaseScorer
 from tests.factories import create_test_app_config
 
 if TYPE_CHECKING:
@@ -247,6 +248,29 @@ class TestExternalApiOrchestrator:
         """Test scoring system initialization."""
         assert hasattr(orchestrator, "release_scorer")
         assert orchestrator.release_scorer is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("client_class", "source"),
+        [("MusicBrainzClient", "musicbrainz"), ("DiscogsClient", "discogs"), ("AppleMusicClient", "itunes")],
+    )
+    async def test_client_release_scoring(self, orchestrator: ExternalApiOrchestrator, client_class: str, source: str) -> None:
+        """Pass each provider's context and source to the scorer and return an integer score."""
+        release = {"title": "Album", "artist": "Artist", "year": "2001"}
+        context = ArtistContext(region="GB")
+
+        with (
+            patch(f"services.api.orchestrator.{client_class}", autospec=True) as client_factory,
+            patch.object(ReleaseScorer, "score_original_release", autospec=True, return_value=73.75) as score_release,
+        ):
+            await orchestrator.initialize()
+            assert client_factory.call_args is not None
+            score_callback = client_factory.call_args.kwargs["score_release_func"]
+            score = score_callback(release, "artist", "album", context, source=source)
+
+        assert isinstance(score, int)
+        assert score == 73
+        score_release.assert_called_once_with(orchestrator.release_scorer, release, "artist", "album", artist_context=context, source=source)
 
     @pytest.mark.asyncio
     async def test_api_client_initialization(self, orchestrator: ExternalApiOrchestrator) -> None:
