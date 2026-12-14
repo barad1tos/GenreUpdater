@@ -72,8 +72,16 @@ async def test_bulk_track_index_logs_the_parsed_id_count(client: AppleScriptClie
     assert [message for message in caplog.messages if message.startswith("Fetched ")] == ["Fetched 2 unique track IDs"]
 
 
-@pytest.mark.parametrize("raw_index", ["\n", "ERROR:Music.app index columns changed\n"])
-async def test_unavailable_bulk_index_has_no_success_count(client: AppleScriptClient, caplog: pytest.LogCaptureFixture, raw_index: str) -> None:
+@pytest.mark.parametrize(
+    ("raw_index", "level", "diagnostic"),
+    [
+        ("\n", logging.WARNING, "No track IDs returned from Music.app"),
+        ("ERROR:Music.app index columns changed\n", logging.ERROR, "AppleScript error: Music.app index columns changed"),
+    ],
+)
+async def test_unavailable_bulk_index_has_no_success_count(
+    client: AppleScriptClient, caplog: pytest.LogCaptureFixture, raw_index: str, level: int, diagnostic: str
+) -> None:
     """An empty or failed index is never logged as a successful read of one ID."""
     scripts_dir = client.apple_scripts_dir
     assert scripts_dir is not None
@@ -83,6 +91,7 @@ async def test_unavailable_bulk_index_has_no_success_count(client: AppleScriptCl
     with patch.object(AppleScriptExecutor, "run_osascript", return_value=raw_index), caplog.at_level(logging.INFO):
         assert await client.fetch_all_track_states() == {}
 
+    assert [(record.levelno, record.getMessage().rstrip()) for record in caplog.records if record.levelno >= logging.WARNING] == [(level, diagnostic)]
     assert not any(message.startswith("Fetched ") for message in caplog.messages)
 
 
