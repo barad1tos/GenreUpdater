@@ -7,12 +7,14 @@ import asyncio
 import csv
 import json
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from app.cli import CLI
 from app.features.verify.database_verifier import DatabaseVerifier
 from app.music_updater import MusicUpdater
 from app.orchestrator import Orchestrator
@@ -23,6 +25,10 @@ from core.models.track_models import TrackDict
 from core.retry_handler import DatabaseRetryHandler
 from core.tracks.track_processor import TrackProcessor
 from core.tracks.year_retriever import YearRetriever
+from services.api.orchestrator import ExternalApiOrchestrator
+from services.apple.applescript_client import AppleScriptClient
+from services.dependency_container import DependencyContainer
+from services.pending_verification import PendingVerificationService
 from services.year_locks import YearLockService
 from tests.factories import create_test_app_config
 
@@ -44,6 +50,7 @@ def _make_orchestrator(logs_dir: Path, report_file: str, *, dry_run: bool = True
     deps = Mock(app_config=config, console_logger=logger, error_logger=logger, dry_run=dry_run)
     deps.retry_handler = DatabaseRetryHandler(logger)
     deps.ap_client = DryRunAppleScriptClient(client, config, logger, logger) if dry_run else client
+    deps.pending_verification_service = PendingVerificationService(config, logger, logger, dry_run=dry_run)
     if year_locks is not None:
         deps.year_lock_service = year_locks
     return Orchestrator(deps)
@@ -138,6 +145,72 @@ async def test_year_retriever_updates_reach_the_report(tmp_path: Path) -> None:
 
     actions = json.loads(report.read_text(encoding="utf-8"))
     assert [(action["track_id"], action["updates"]["year"]) for action in actions] == [(track.id, "2001")]
+
+
+@pytest.mark.parametrize(
+    "command_line",
+    [
+        ["--dry-run", "update_years", "--artist", "Artist"],
+        ["update_years", "--artist", "Artist"],
+        ["--force", "--dry-run", "verify_pending"],
+    ],
+    ids=["prerelease-preview", "prerelease-live", "forced-verification-preview"],
+)
+async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, command_line: list[str]) -> None:
+    """Run the year commands against a real queue, snapshot and report without Music.app or providers."""
+    args = CLI().parse_args(command_line)
+    config = create_test_app_config(logs_base_dir=str(tmp_path), apple_scripts_dir=str(tmp_path))
+    config.year_retrieval.enabled = True
+    config.year_retrieval.processing.prerelease_recheck_days = 7
+    config.logging.pending_verification_file = "pending.csv"
+    config.logging.dry_run_report_file = "preview.json"
+    snapshot_path = tmp_path / "library.json"
+    config.caching.library_snapshot.cache_file = str(snapshot_path)
+    config.caching.library_snapshot.compress = False
+    logger = logging.getLogger(__name__)
+    seed_queue = PendingVerificationService(config, logger, logger)
+    await seed_queue.mark_for_verification("Seed artist", "Seed album")
+    queue_path = tmp_path / "pending.csv"
+    original_queue = queue_path.read_bytes()
+    deps = DependencyContainer("test.yaml", logger, logger, logger, logger, dry_run=args.dry_run, skip_api_validation=True)
+    external_api = Mock(spec=ExternalApiOrchestrator)
+    external_api.get_album_year = AsyncMock(return_value=(None, False, 0, {}))
+    track = TrackDict(
+        id="AABBCCDDEEFF0011", name="Track", artist="Artist", album="Album", year=str(datetime.now(UTC).year), track_status="prerelease"
+    )
+
+    with (
+        patch("services.dependency_container.load_config", return_value=config),
+        patch("services.dependency_container.create_external_api_orchestrator", return_value=external_api),
+        patch.object(AppleScriptClient, "initialize"),
+        patch.object(TrackProcessor, "fetch_tracks_async", return_value=[track]),
+    ):
+        await deps.initialize()
+        try:
+            await deps.library_snapshot_service.save_snapshot([track])
+            original_snapshot = snapshot_path.read_bytes()
+            assert await Orchestrator(deps).run_command(args) == 0
+            pending = await deps.pending_verification_service.get_all_pending_albums()
+        finally:
+            await deps.close()
+
+    assert snapshot_path.read_bytes() == original_snapshot
+    report_path = tmp_path / "preview.json"
+    if not args.dry_run:
+        assert [(entry.album, entry.reason.value) for entry in pending] == [("Seed album", "no_year_found"), ("Album", "prerelease")]
+        assert queue_path.read_bytes() != original_queue
+        assert not report_path.exists()
+        return
+
+    assert queue_path.read_bytes() == original_queue
+    assert [entry.album for entry in pending] == ["Seed album"]
+    actions = json.loads(report_path.read_text(encoding="utf-8"))
+    if args.command == "verify_pending":
+        external_api.get_album_year.assert_awaited_once_with("Seed artist", "Seed album", update_pending=False)
+        assert actions == []
+    else:
+        external_api.get_album_year.assert_not_awaited()
+        assert actions == [{"action": "mark_for_verification", "artist": "Artist", "album": "Album", "reason": "prerelease", "recheck_days": 7}]
 
 
 async def test_repeated_previews_on_one_orchestrator_report_only_current_actions(tmp_path: Path) -> None:

@@ -327,7 +327,7 @@ class DependencyContainer:
             self._library_snapshot_service = LibrarySnapshotService(self.app_config, self._console_logger)
         pending_verification = self._pending_verification_service
         if pending_verification is None:
-            pending_verification = PendingVerificationService(self.app_config, self._console_logger, self._error_logger)
+            pending_verification = PendingVerificationService(self.app_config, self._console_logger, self._error_logger, dry_run=self._dry_run)
             self._pending_verification_service = pending_verification
         if self._year_lock_service is None:
             self._year_lock_service = YearLockService(self.app_config, self._console_logger, self._error_logger)

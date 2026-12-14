@@ -337,6 +337,24 @@ async def test_remove_from_pending_removes_entry(service: PendingVerificationSer
     assert await service.get_all_pending_albums() == []
 
 
+async def test_dry_run_reports_removal_without_changing_the_queue(
+    service: PendingVerificationService, config: AppConfig, console_logger: MagicMock, error_logger: MagicMock
+) -> None:
+    await service.mark_for_verification("Artist", "Album")
+    queue_path = Path(service.pending_file_path)
+    original_queue = queue_path.read_bytes()
+    preview = PendingVerificationService(config, console_logger, error_logger, dry_run=True)
+    await preview.initialize()
+
+    await preview.record_recheck("Artist", "Album")
+    await preview.remove_from_pending("Artist", "Missing")
+    await preview.remove_from_pending("Artist", "Album")
+
+    assert queue_path.read_bytes() == original_queue
+    assert [entry.album for entry in await preview.get_all_pending_albums()] == ["Album"]
+    assert preview.get_dry_run_actions() == [{"action": "remove_from_pending", "artist": "Artist", "album": "Album"}]
+
+
 @pytest.mark.asyncio
 async def test_get_pending_albums_by_reason_filters_results(
     service: PendingVerificationService,

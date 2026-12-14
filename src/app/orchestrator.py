@@ -171,6 +171,7 @@ class Orchestrator:
             self.music_updater.track_processor.get_dry_run_actions,
             self.music_updater.database_verifier.get_dry_run_actions,
             self.music_updater.year_service.get_dry_run_actions,
+            self.deps.pending_verification_service.get_dry_run_actions,
         ]
         apple_client = self.deps.ap_client
         if isinstance(apple_client, DryRunAppleScriptClient):

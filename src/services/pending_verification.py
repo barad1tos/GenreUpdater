@@ -80,6 +80,7 @@ class PendingVerificationService:
         config: Typed application configuration
         console_logger: Logger for console output
         error_logger: Logger for error logging.
+        dry_run: Record proposed queue edits for the preview instead of writing the CSV.
 
     """
 
@@ -88,10 +89,14 @@ class PendingVerificationService:
         config: AppConfig,
         console_logger: logging.Logger,
         error_logger: logging.Logger,
+        *,
+        dry_run: bool = False,
     ) -> None:
         self.config = config
         self.console_logger = console_logger
         self.error_logger = error_logger
+        self._dry_run = dry_run
+        self._dry_run_actions: list[dict[str, str | int]] = []
 
         # Get verification interval from config or use default (30 days)
         processing_config = config.year_retrieval.processing
@@ -427,6 +432,9 @@ class PendingVerificationService:
             asyncio.CancelledError: If the save is cancelled; raised after the write ends.
             OSError: If strict mode is enabled and the queue cannot be saved.
         """
+        if self._dry_run:
+            return False
+
         loop = asyncio.get_running_loop()
 
         async with self._lock:
@@ -470,7 +478,7 @@ class PendingVerificationService:
     ) -> None:
         """Mark an album for future verification with reason and optional metadata.
 
-        Uses a hash key for storage. Saves asynchronously.
+        Uses a hash key for storage. Saves asynchronously or records the proposed mark in dry-run mode.
         If the album is already pending and its recheck is not due yet, the reason and metadata are replaced but the
         attempt count and the time of the attempt stay; otherwise the attempt counter goes up and the recheck restarts.
 
@@ -488,6 +496,19 @@ class PendingVerificationService:
         interval_override = self._normalize_recheck_days(recheck_days)
         if interval_override is None and reason_enum == VerificationReason.PRERELEASE:
             interval_override = self.prerelease_recheck_days
+        effective_interval = interval_override if interval_override is not None else self.verification_interval_days
+
+        if self._dry_run:
+            self._dry_run_actions.append(
+                {
+                    "action": "mark_for_verification",
+                    "artist": artist.strip(),
+                    "album": album.strip(),
+                    "reason": reason_enum.value,
+                    "recheck_days": effective_interval,
+                }
+            )
+            return
 
         key_hash = self._generate_album_key(artist, album)
         metadata_payload: dict[str, Any] = {}
@@ -523,7 +544,6 @@ class PendingVerificationService:
             return
 
         saved_attempts = self.pending_albums[key_hash].attempt_count
-        effective_interval = interval_override if interval_override is not None else self.verification_interval_days
 
         if reason_enum == VerificationReason.PRERELEASE:
             self.console_logger.info(
@@ -542,6 +562,10 @@ class PendingVerificationService:
                 reason_enum.value,
                 saved_attempts,
             )
+
+    def get_dry_run_actions(self) -> list[dict[str, str | int]]:
+        """Return queue edits recorded for the dry-run report."""
+        return self._dry_run_actions
 
     async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Record a completed recheck for an album that is still pending.
@@ -681,7 +705,7 @@ class PendingVerificationService:
         return entry.timestamp + timedelta(days=interval_days)
 
     async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
-        """Remove an album from the pending verification list.
+        """Remove an album from the pending list or preview its removal in dry-run mode.
 
         Args:
             artist: Artist name
@@ -690,6 +714,12 @@ class PendingVerificationService:
 
         """
         key = self._generate_album_key(artist, album)
+
+        if self._dry_run:
+            queued_album = self.pending_albums.get(key)
+            if queued_album is not None and (expected_entry is None or queued_album == expected_entry):
+                self._dry_run_actions.append({"action": "remove_from_pending", "artist": queued_album.artist, "album": queued_album.album})
+            return
 
         def remove_album(entries: PendingQueue) -> bool:
             """Remove the selected album if its persisted entry matches."""
