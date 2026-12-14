@@ -493,9 +493,9 @@ class MusicUpdater:
     async def _run_verify_pending(self, force: bool, journal: PendingWriteJournal | None, outside_edits: set[tuple[str, str]]) -> None:
         start_time = time.time()
         pending_verification = self.deps.pending_verification_service
-        pending_albums = await pending_verification.get_all_pending_albums()
+        candidates, pending_count = await pending_verification.get_verification_batch(force=force)
 
-        if not pending_albums:
+        if not pending_count:
             self.console_logger.info(
                 "%s %s | no albums pending",
                 LogFormat.label("PENDING"),
@@ -503,21 +503,15 @@ class MusicUpdater:
             )
             return
 
-        # A forced run also includes albums whose recheck date is in the future.
-        albums_to_verify: list[PendingAlbumEntry] = [
-            entry
-            for entry in pending_albums
-            if (entry.artist, entry.album) not in outside_edits
-            and (force or await pending_verification.is_verification_needed(entry.artist, entry.album))
-        ]
-        skipped_count = len(pending_albums) - len(albums_to_verify)
+        albums_to_verify = [entry for entry in candidates if (entry.artist, entry.album) not in outside_edits]
+        skipped_count = pending_count - len(albums_to_verify)
 
         if not albums_to_verify:
             self.console_logger.info(
                 "%s %s | %s pending, none due yet",
                 LogFormat.label("PENDING"),
                 LogFormat.dim("SKIP"),
-                LogFormat.number(len(pending_albums)),
+                LogFormat.number(pending_count),
             )
             return
 
