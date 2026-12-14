@@ -263,9 +263,8 @@ class DependencyContainer:
             elapsed = time.monotonic() - start
             self._console_logger.debug(" %s initialized in %.2fs", LogFormat.entity(service_name), elapsed)
 
-        except (TypeError, ValueError, AttributeError, RuntimeError, OSError) as e:
-            elapsed = time.monotonic() - start
-            self._error_logger.exception(" Failed to initialize %s after %.2fs: %s", LogFormat.entity(service_name), elapsed, e)
+        except (TypeError, ValueError, AttributeError, RuntimeError, OSError) as error:
+            self._handle_initialization_errors(error, service_name, start)
             raise
 
     def _initialize_apple_script_client(self, dry_run: bool) -> None:
@@ -485,25 +484,21 @@ class DependencyContainer:
         error: Exception,
         service_name: str,
         start_time: float,
-        error_type: str,
     ) -> None:
-        """Handle and log service initialization errors.
+        """Log an active service initialization failure with its traceback.
 
         Args:
             error: The exception that was raised
             service_name: Name of the service that failed to initialize
             start_time: When the initialization started (from time.monotonic())
-            error_type: Type/category of the error
 
         """
         elapsed = time.monotonic() - start_time
-        self._error_logger.error(
-            " %s initializing %s after %.2fs: %s",
-            error_type,
+        self._error_logger.exception(
+            " Failed to initialize %s after %.2fs: %s",
             LogFormat.entity(service_name),
             elapsed,
             error,
-            exc_info=not isinstance(error, KeyboardInterrupt | SystemExit),
         )
 
     def _log_apple_scripts_dir(
