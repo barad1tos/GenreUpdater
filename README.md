@@ -196,6 +196,26 @@ uv run mkdocs serve
 prek run --all-files
 ```
 
+### Stable releases
+
+The launchd agent checks out the highest stable `vX.Y.Z` tag on each run. CI plans
+stable tags for merged PRs that affect application code or the locked production
+dependencies. Test, documentation, tooling, and launchd-only changes skip publication.
+`release:patch`, `release:minor`, and `release:major` set the version increment for qualifying PRs.
+`release:skip` excludes an individual PR from automatic publication.
+
+1. Run **CI** on `main` with `release_mode=plan` to preview tags. Planning has read-only access.
+2. Run **CI** on `main` with `release_mode=bootstrap` and the desired `release_bump`
+   to publish one initial release covering the existing backlog. The current main SHA
+   must have a successful **Gate (push)**.
+3. Set the repository Actions variable `GENREUPDATER_AUTO_RELEASE` to `true` for
+   subsequent merges. Publication processes the verified prefix of main in order
+   and resumes after a failed or pending Gate when the checks pass.
+
+Pause automation by setting `GENREUPDATER_AUTO_RELEASE` to `false` and check for
+any publication runs already in progress. If rolling back a release by retiring
+its tag, bootstrap at the corrected main SHA before enabling automation again.
+
 ## Documentation
 
 Full documentation: **[barad1tos.github.io/GenreUpdater](https://barad1tos.github.io/GenreUpdater/)**
