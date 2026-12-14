@@ -300,13 +300,15 @@ async def test_is_verification_needed_false_within_prerelease_window(
         (VerificationReason.NO_YEAR_FOUND, None, 2, True),
         (VerificationReason.PRERELEASE, None, 2, False),
         (VerificationReason.PRERELEASE, 1, 2, True),
+        (VerificationReason.PRERELEASE, "1", 2, True),
+        (VerificationReason.PRERELEASE, "invalid", 2, False),
         (VerificationReason.PRERELEASE, 14, 8, False),
     ],
 )
 async def test_due_keys_follow_the_same_recheck_rule(
     service: PendingVerificationService,
     reason: VerificationReason,
-    recheck_days: int | None,
+    recheck_days: int | str | None,
     age_days: int,
     due: bool,
 ) -> None:
