@@ -94,6 +94,7 @@ class DependencyContainer:
         self._config_path = config_path
         self._app_config: AppConfig | None = None
         self._analytics: Analytics | None = None
+        self._apple_script_client: AppleScriptClient | None = None
         self._ap_client: AppleScriptClientProtocol | None = None
         self._cache_service: CacheOrchestrator | None = None
         self._library_snapshot_service: LibrarySnapshotService | None = None
@@ -268,38 +269,29 @@ class DependencyContainer:
             raise
 
     def _initialize_apple_script_client(self, dry_run: bool) -> None:
-        """Initialize the appropriate AppleScript client based on the dry-run flag."""
+        """Build the AppleScript client and wrap it for dry-run commands."""
         if self._analytics is None:
             msg = "Analytics must be initialized before AppleScript client"
             raise RuntimeError(msg)
 
-        # Type assertion after None check to help type checker
-        analytics = self._analytics
+        apple_script_client = AppleScriptClient(
+            self.app_config,
+            self._analytics,
+            self._console_logger,
+            self._error_logger,
+            retry_handler=self._retry_handler,
+        )
+        self._apple_script_client = apple_script_client
         if dry_run:
-            # Create the real client first
-            real_client = AppleScriptClient(
-                self.app_config,
-                analytics,
-                self._console_logger,
-                self._error_logger,
-                retry_handler=self._retry_handler,
-            )
-            # Then wrap it with DryRunAppleScriptClient
             self._ap_client = DryRunAppleScriptClient(
-                real_client,
+                apple_script_client,
                 self.app_config,
                 self._console_logger,
                 self._error_logger,
             )
             self._console_logger.info("Dry run enabled - using %s", LogFormat.entity("DryRunAppleScriptClient"))
         else:
-            self._ap_client = AppleScriptClient(
-                self.app_config,
-                analytics,
-                self._console_logger,
-                self._error_logger,
-                retry_handler=self._retry_handler,
-            )
+            self._ap_client = apple_script_client
 
         self._log_apple_scripts_dir(self._ap_client, dry_run)
 
@@ -416,9 +408,20 @@ class DependencyContainer:
 
         Order: API first (to flush pending tasks), then cache (to persist data).
         This prevents API orchestrator from writing to a closed cache during shutdown.
+        The AppleScript client logs its rate-limit summary before the logging listener stops.
         """
         self._console_logger.debug("Closing %s...", LogFormat.entity("DependencyContainer"))
 
+        try:
+            await self._close_services()
+        finally:
+            if self._apple_script_client is not None:
+                self._apple_script_client.log_rate_limit_summary()
+
+        self._console_logger.debug("%s closed.", LogFormat.entity("DependencyContainer"))
+
+    async def _close_services(self) -> None:
+        """Flush API tasks before persisting and closing the cache."""
         # 1. FIRST: Close API orchestrator (flushes pending tasks)
         if self._api_orchestrator is not None:
             if not hasattr(self._api_orchestrator, "close"):
@@ -442,8 +445,6 @@ class DependencyContainer:
                     await self._cache_service.shutdown()
                 except (OSError, RuntimeError, asyncio.CancelledError) as e:
                     self._console_logger.warning("Failed to shutdown cache services: %s", e)
-
-        self._console_logger.debug("%s closed.", LogFormat.entity("DependencyContainer"))
 
     def shutdown(self) -> None:
         """Clean up non-async resources and stop services."""

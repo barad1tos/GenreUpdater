@@ -213,6 +213,21 @@ class AppleScriptClient(AppleScriptClientProtocol):
         else:
             self.console_logger.debug("Semaphore already initialized")
 
+    def log_rate_limit_summary(self) -> None:
+        """Log rate-limit activity after the application's AppleScript requests finish."""
+        if self.rate_limiter is None:
+            return
+        stats = self.rate_limiter.get_stats()
+        if stats["total_requests"]:
+            self.console_logger.info(
+                "AppleScript rate limit: requests=%d, average wait=%.3fs, current window=%d/%d over %gs",
+                stats["total_requests"],
+                stats["avg_wait_time"],
+                stats["current_calls_in_window"],
+                stats["requests_per_window"],
+                stats["window_seconds"],
+            )
+
     @staticmethod
     def _build_command_with_args(script_path: str, arguments: list[str] | None) -> list[str] | None:
         """Build osascript command with validated arguments.
