@@ -1099,6 +1099,33 @@ class TestPendingVerificationWrites:
         else:
             remove.assert_not_awaited()
             update_timestamp.assert_not_awaited()
+            (staged,) = (tmp_path / "pending_reports").glob("changes_pending_*.json")
+            staged_data = staged.read_bytes()
+            lookup = AsyncMock()
+            with patch.object(updater.deps.external_api_service, "get_album_year", lookup):
+                await updater.run_verify_pending()
+            lookup.assert_not_awaited()
+            assert staged.read_bytes() == staged_data
+            (tmp_path / "csv").rename(tmp_path / "csv-blocker")
+
+            # A fresh invocation already sees the new year, so the writer has no old value to report.
+            restarted, _, remove_after_retry = self._updater(track.copy(year="2004"), [])
+            restarted.app_config.logs_base_dir = str(tmp_path)
+            await restarted.run_verify_pending()
+            remove_after_retry.assert_awaited_once_with("A", "B")
+            (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
+            with report.open(encoding="utf-8", newline="") as report_file:
+                (row,) = csv.DictReader(report_file)
+            assert (row["year_before_mgu"], row["year_set_by_mgu"]) == ("1999", "2004")
+            assert not staged.exists()
+
+            # A previously published report can still have a staging file after an interruption.
+            published_data = report.read_bytes()
+            staged.write_bytes(staged_data)
+            await restarted.run_verify_pending()
+            assert list((tmp_path / "csv").glob("changes_pending_*.csv")) == [report]
+            assert report.read_bytes() == published_data
+            assert not staged.exists()
 
     @pytest.mark.asyncio
     async def test_pending_verify_writes_only_the_matching_album_group(self) -> None:

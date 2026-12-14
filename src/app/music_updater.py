@@ -34,6 +34,7 @@ from metrics.change_reports import (
     save_changes_report,
     sync_track_list_with_current,
 )
+from metrics.pending_reports import PendingReports
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -70,6 +71,7 @@ class MusicUpdater:
         self.console_logger = deps.console_logger
         self.error_logger = deps.error_logger
         self.analytics = deps.analytics
+        self.pending_reports = PendingReports(self.app_config, self.console_logger, self.error_logger)
 
         # Initialize components
         self.track_processor: TrackProcessor = TrackProcessor(
@@ -400,27 +402,15 @@ class MusicUpdater:
         if self.deps.dry_run:
             return True
 
-        report_saved = True
         try:
-            # The next pipeline run needs the tool's writes to distinguish them from outside changes.
-            if written:
-                await self.snapshot_manager.persist_updates(written)
-        finally:
-            if changes:
-                report_path = Path(self.app_config.logs_base_dir) / "csv" / f"changes_pending_{time.time_ns()}.csv"
-                report_saved = save_changes_report(
-                    changes,
-                    str(report_path),
-                    console_logger=self.console_logger,
-                    error_logger=self.error_logger,
-                    compact_mode=self.app_config.reporting.change_display_mode == "compact",
-                    spreadsheet_safe=True,
-                )
-                if report_saved:
-                    self.console_logger.info("To revert these years, pass %s to revert_years with --backup-csv.", report_path)
+            report_saved = not changes or self.pending_reports.save(changes)
             if report_saved:
                 for entry in verified:
                     await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album)
+        finally:
+            # The next pipeline run needs the tool's writes to distinguish them from outside changes.
+            if written:
+                await self.snapshot_manager.persist_updates(written)
         return report_saved
 
     async def run_verify_pending(self, _force: bool = False) -> None:
@@ -431,6 +421,8 @@ class MusicUpdater:
 
         """
         start_time = time.time()
+        if not self.deps.dry_run and not self.pending_reports.retry():
+            return
         pending_verification = self.deps.pending_verification_service
         pending_albums = await pending_verification.get_all_pending_albums()
 
