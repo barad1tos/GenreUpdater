@@ -5,6 +5,7 @@ This module handles the high-level coordination of all operations.
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,11 +16,15 @@ import yaml
 from app.id_migration import migrate_to_persistent_ids
 from app.features.batch.batch_processor import BatchProcessor
 from app.music_updater import MusicUpdater
+from core.dry_run import DryRunAppleScriptClient
+from core.logger import get_full_log_path
 from core.models.metadata_utils import is_music_app_running, reset_cleaning_exceptions_log
+from metrics.dry_run_report import write_dry_run_report
 from stubs.cryptography.secure_config import SecureConfig, SecurityConfigError
 
 if TYPE_CHECKING:
     import argparse
+    from collections.abc import Callable, Mapping, Sequence
     from services.dependency_container import DependencyContainer
 
 
@@ -54,15 +59,41 @@ class Orchestrator:
         self.config = deps.app_config
         self.console_logger = deps.console_logger
         self.error_logger = deps.error_logger
+        self._dry_run_lock = asyncio.Lock()
 
     async def run_command(self, args: argparse.Namespace) -> int:
         """Execute the appropriate command based on arguments.
+
+        A command that requires Music.app raises MusicAppNotRunningError if it is closed.
+        If writing the preview fails after a successful dry run, a RuntimeError is raised.
 
         Args:
             args: Parsed command-line arguments from argparse.
 
         Returns:
             Zero on success, or one when a year lock command had nothing to do.
+
+        """
+        if not self.deps.dry_run or getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
+            return await self._run_command(args)
+
+        async with self._dry_run_lock:
+            sources = self._dry_run_sources()
+            offsets = [len(collect()) for collect in sources]
+            status = await self._run_command(args)
+            if status == 0:
+                actions = [action for collect, offset in zip(sources, offsets, strict=True) for action in collect()[offset:]]
+                await self._save_dry_run_report(actions)
+            return status
+
+    async def _run_command(self, args: argparse.Namespace) -> int:
+        """Apply startup checks and dispatch the requested command.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            The command exit status.
 
         Raises:
             MusicAppNotRunningError: The command needs Music.app and it is not running.
@@ -129,10 +160,34 @@ class Orchestrator:
                 await self._run_batch(args)
             case "rotate_keys" | "rotate-keys":
                 self._run_rotate_encryption_keys(args)
+                return 0
             case _:
                 await self._run_main_workflow(args)
 
         return 0
+
+    def _dry_run_sources(self) -> list[Callable[[], Sequence[Mapping[str, object]]]]:
+        """Find the action collectors used by the dispatcher."""
+        sources: list[Callable[[], Sequence[Mapping[str, object]]]] = [
+            self.music_updater.track_processor.get_dry_run_actions,
+            self.music_updater.database_verifier.get_dry_run_actions,
+            self.music_updater.year_service.get_dry_run_actions,
+        ]
+        apple_client = self.deps.ap_client
+        if isinstance(apple_client, DryRunAppleScriptClient):
+            sources.append(apple_client.get_actions)
+        return sources
+
+    async def _save_dry_run_report(self, actions: Sequence[Mapping[str, object]]) -> None:
+        """Persist the actions collected by a completed dry-run command."""
+        report_path = Path(get_full_log_path(self.config, "dry_run_report_file", "reports/dry_run_report.html", self.error_logger))
+        try:
+            await asyncio.to_thread(write_dry_run_report, report_path, actions)
+        except (OSError, TypeError, ValueError) as report_error:
+            message = f"Could not write dry-run report to {report_path} ({len(actions)} actions)"
+            raise RuntimeError(message) from report_error
+
+        self.console_logger.info("Dry-run report saved to %s (%d actions)", report_path, len(actions))
 
     def _requires_music_app(self, command: str | None) -> bool:
         """Determine whether the given command depends on Music.app being available."""
