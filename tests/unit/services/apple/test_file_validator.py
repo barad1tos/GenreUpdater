@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from core.models.validators import SecurityValidationError, SecurityValidator
 from services.apple.file_validator import AppleScriptFileValidator
 
 
@@ -33,6 +34,17 @@ def validator(
     )
 
 
+def test_shared_validator_matches_directory_components(scripts_dir: Path, tmp_path: Path) -> None:
+    """Use path components for the common allowed-directory check."""
+    path_validator = SecurityValidator()
+    script = scripts_dir / "read.scpt"
+    assert path_validator.validate_file_path(str(script), [str(scripts_dir)]) == str(script.resolve())
+
+    other_script = tmp_path / "applescripts-archive" / "read.scpt"
+    with pytest.raises(SecurityValidationError, match="not within allowed base paths"):
+        path_validator.validate_file_path(str(other_script), [str(scripts_dir)])
+
+
 class TestValidateScriptPathOutsideDirectory:
     """Tests for validate_script_path with paths outside allowed directory."""
 
@@ -46,7 +58,8 @@ class TestValidateScriptPathOutsideDirectory:
 
         assert result is False
         mock_error_logger.error.assert_called_once()
-        assert "outside allowed directory" in mock_error_logger.error.call_args[0][0]
+        assert "not within allowed base paths" in str(mock_error_logger.error.call_args.args[-1])
+        mock_error_logger.exception.assert_not_called()
 
     def test_sibling_directory_path_returns_false(
         self,
@@ -54,11 +67,11 @@ class TestValidateScriptPathOutsideDirectory:
         mock_error_logger: MagicMock,
         tmp_path: Path,
     ) -> None:
-        """Test that a sibling directory path returns False."""
-        sibling = tmp_path / "other_dir"
+        """Reject the sibling directory that shares the configured prefix."""
+        sibling = tmp_path / "applescripts-archive"
         sibling.mkdir()
-        script = sibling / "evil.scpt"
-        script.write_text("-- evil")
+        script = sibling / "archived.scpt"
+        script.write_text("-- Archived script", encoding="utf-8")
 
         result = validator.validate_script_path(str(script))
 
@@ -97,6 +110,27 @@ class TestValidateScriptPathHiddenComponents:
 
         assert validator.validate_script_path(str(hidden)) is False
         assert "Suspicious script path" in mock_error_logger.error.call_args[0][0]
+
+    def test_deep_script_path_is_allowed(self, validator: AppleScriptFileValidator, scripts_dir: Path) -> None:
+        """Preserve valid macOS script paths longer than the generic path limit."""
+        directory = scripts_dir / ("first" * 24) / ("second" * 24)
+        directory.mkdir(parents=True)
+        script = directory / "read.applescript"
+        script.write_text("-- Read-only fixture", encoding="utf-8")
+
+        assert validator.validate_script_path(str(script)) is True
+        assert validator.validate_script_file_access(str(script)) is True
+
+    def test_home_relative_script_path_is_readable(self, scripts_dir: Path, tmp_path: Path) -> None:
+        """Apply home expansion to the script and directory in both checks."""
+        script = scripts_dir / "read.applescript"
+        script.write_text("-- Read-only fixture", encoding="utf-8")
+        logger = logging.getLogger(__name__)
+        validator = AppleScriptFileValidator("~/applescripts", logger, logger)
+
+        with patch("os.path.expanduser", return_value=str(tmp_path)):
+            assert validator.validate_script_path("~/applescripts/read.applescript") is True
+            assert validator.validate_script_file_access("~/applescripts/read.applescript") is True
 
 
 class TestValidateScriptFileAccessResolvedPathEscape:
