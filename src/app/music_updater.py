@@ -363,7 +363,7 @@ class MusicUpdater:
 
     async def _verify_single_pending_album(
         self, artist: str, album: str, year: str | None
-    ) -> tuple[list[TrackDict], list[ChangeLogEntry]] | Literal["locked"] | None:
+    ) -> tuple[list[TrackDict], list[ChangeLogEntry], bool] | Literal["locked"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
@@ -372,8 +372,8 @@ class MusicUpdater:
             year: Year found by providers, if available
 
         Returns:
-            The tracks written and their change entries (both empty if the year was already set),
-            "locked" if a lock prevents the write, or None if verification failed.
+            The tracks written, their change entries, and whether all editable tracks have the target year.
+            Returns "locked" if a lock prevents the write, or None if no year or tracks were found.
 
         """
         tracks = await self.track_processor.fetch_tracks_async(artist=artist) if year else []
@@ -384,21 +384,22 @@ class MusicUpdater:
             return None
 
         written, changes = await self.year_retriever.write_album_year(artist, album, album_tracks=album_tracks, year=year, reason="pipeline")
-        # The writer skips prerelease tracks, so only the editable ones say whether the album is done; none means not yet
+        # Wait for at least one editable track and include confirmed writes returned as copies.
         editable = [track for track in album_tracks if can_edit_metadata(track.track_status)]
-        if not written and (not editable or any(year_text(track.year) != year for track in editable)):
-            return None
+        confirmed_ids = {track.id for track in written if year_text(track.year) == year}
+        complete = bool(editable) and all(track.id in confirmed_ids or year_text(track.year) == year for track in editable)
 
-        self.console_logger.debug(
-            "  %s %s - %s",
-            LogFormat.success(year),
-            artist,
-            album,
-        )
-        return written, changes
+        if complete:
+            self.console_logger.debug(
+                "  %s %s - %s",
+                LogFormat.success(year),
+                artist,
+                album,
+            )
+        return written, changes, complete
 
     async def _persist_pending_results(self, written: list[TrackDict], changes: list[ChangeLogEntry], verified: list[PendingAlbumEntry]) -> bool:
-        """Save completed pending writes before acknowledging them in the queue."""
+        """Save successful track writes and acknowledge fully verified albums after saving their report."""
         if self.deps.dry_run:
             return True
 
@@ -484,15 +485,16 @@ class MusicUpdater:
                 if result == "locked":
                     locked_count += 1
                     continue
-                if result is None:
-                    failed_count += 1
-                    if not self.deps.dry_run:
-                        await pending_verification.record_recheck(entry.artist, entry.album)
-                else:
-                    verified.append(entry)
-                    album_tracks, album_changes = result
+                if result is not None:
+                    album_tracks, album_changes, complete = result
                     written.extend(album_tracks)
                     changes.extend(album_changes)
+                    if complete:
+                        verified.append(entry)
+                        continue
+                failed_count += 1
+                if not self.deps.dry_run:
+                    await pending_verification.record_recheck(entry.artist, entry.album)
         finally:
             # Keep completed writes even if verification stopped before checking every album.
             report_saved = await self._persist_pending_results(written, changes, verified)
@@ -506,7 +508,7 @@ class MusicUpdater:
             await pending_verification.update_verification_timestamp()
 
         duration = time.time() - start_time
-        if verified:
+        if verified or written:
             self.console_logger.info(
                 "%s %s | verified: %s failed: %s unavailable: %s %s",
                 LogFormat.label("PENDING"),
