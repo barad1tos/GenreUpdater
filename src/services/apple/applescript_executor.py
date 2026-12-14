@@ -149,13 +149,11 @@ class AppleScriptExecutor:
                 elapsed,
             )
         elif label.startswith(FETCH_TRACK_IDS):
-            # Just show count of IDs fetched - no preview needed
-            id_count = script_result.count(",") + 1 if script_result.strip() else 0
+            # The client counts IDs after parsing the index.
             size_kb = len(script_result.encode()) / 1024
             self.console_logger.info(
-                "◁ %s: %d IDs (%.1fKB, %.1fs)",
+                "◁ %s: index response (%.1fKB, %.1fs)",
                 label,
-                id_count,
                 size_kb,
                 elapsed,
             )
