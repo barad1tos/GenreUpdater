@@ -1306,26 +1306,34 @@ class TestProcessSingleAlbumIntegration:
     async def test_skips_prerelease_albums(
         self,
         year_retriever: YearRetriever,
+        mock_pending_verification: AsyncMock,
+        config: AppConfig,
     ) -> None:
-        """Test skips albums where all tracks are prerelease."""
-        _tracks = [
-            TrackDict(id="1", name="T1", artist="A", album="Al", genre="R", year="2030", track_status="Prerelease"),
-        ]
-        # Need a subscription track for the function to not skip early
-        tracks_with_subscription = [
-            TrackDict(id="1", name="T1", artist="A", album="Al", genre="R", year="2030", track_status="subscription"),
-        ]
-
+        """Queue an all-prerelease album even when the track year is the current year."""
+        track = TrackDict(
+            id="1",
+            name="Song",
+            artist="Artist",
+            album="Album",
+            year=str(datetime.now(UTC).year),
+            track_status="prerelease",
+        )
         updated_tracks: list[TrackDict] = []
-        changes_log: list[Any] = []
+        changes_log: list[ChangeLogEntry] = []
 
-        # Make check_prerelease_status return True (now in YearDeterminator)
-        with unittest.mock.patch.object(year_retriever._year_determinator, "check_prerelease_status", AsyncMock(return_value=True)):
-            await year_retriever._batch_processor._process_single_album(
-                "Artist", "Album", album_tracks=tracks_with_subscription, updated_tracks=updated_tracks, changes_log=changes_log
-            )
-            assert not updated_tracks
-            assert not changes_log
+        await year_retriever._batch_processor._process_single_album(
+            track.artist, track.album, album_tracks=[track], updated_tracks=updated_tracks, changes_log=changes_log
+        )
+
+        mock_pending_verification.mark_for_verification.assert_awaited_once_with(
+            track.artist,
+            track.album,
+            reason="prerelease",
+            metadata={"track_count": "1", "prerelease_count": "1", "all_prerelease": "true"},
+            recheck_days=config.year_retrieval.processing.prerelease_recheck_days,
+        )
+        assert not updated_tracks
+        assert not changes_log
 
     @pytest.mark.asyncio
     async def test_handles_future_years(
