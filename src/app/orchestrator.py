@@ -24,7 +24,7 @@ from stubs.cryptography.secure_config import SecureConfig, SecurityConfigError
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping, Sequence
     from services.dependency_container import DependencyContainer
 
 
@@ -59,15 +59,41 @@ class Orchestrator:
         self.config = deps.app_config
         self.console_logger = deps.console_logger
         self.error_logger = deps.error_logger
+        self._dry_run_lock = asyncio.Lock()
 
     async def run_command(self, args: argparse.Namespace) -> int:
         """Execute the appropriate command based on arguments.
+
+        A command that requires Music.app raises MusicAppNotRunningError if it is closed.
+        If writing the preview fails after a successful dry run, a RuntimeError is raised.
 
         Args:
             args: Parsed command-line arguments from argparse.
 
         Returns:
             Zero on success, or one when a year lock command had nothing to do.
+
+        """
+        if not self.deps.dry_run or getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
+            return await self._run_command(args)
+
+        async with self._dry_run_lock:
+            sources = self._dry_run_sources()
+            offsets = [len(collect()) for collect in sources]
+            status = await self._run_command(args)
+            if status == 0:
+                actions = [action for collect, offset in zip(sources, offsets, strict=True) for action in collect()[offset:]]
+                await self._save_dry_run_report(actions)
+            return status
+
+    async def _run_command(self, args: argparse.Namespace) -> int:
+        """Apply startup checks and dispatch the requested command.
+
+        Args:
+            args: Parsed command-line arguments.
+
+        Returns:
+            The command exit status.
 
         Raises:
             MusicAppNotRunningError: The command needs Music.app and it is not running.
@@ -127,8 +153,7 @@ class Orchestrator:
             case "verify_pending" | "pending":
                 await self._run_verify_pending(args)
             case "lock_year":
-                if not await self.music_updater.run_lock_year(args.artist, args.album, args.year):
-                    return 1
+                return 0 if await self.music_updater.run_lock_year(args.artist, args.album, args.year) else 1
             case "unlock_year":
                 return 0 if await self.music_updater.run_unlock_year(args.artist, args.album) else 1
             case "batch":
@@ -139,20 +164,22 @@ class Orchestrator:
             case _:
                 await self._run_main_workflow(args)
 
-        if self.deps.dry_run:
-            await self._save_dry_run_report()
         return 0
 
-    async def _save_dry_run_report(self) -> None:
-        """Persist the actions collected by a completed dry-run command."""
-        actions: list[Mapping[str, object]] = [
-            *self.music_updater.track_processor.get_dry_run_actions(),
-            *self.music_updater.database_verifier.get_dry_run_actions(),
+    def _dry_run_sources(self) -> list[Callable[[], Sequence[Mapping[str, object]]]]:
+        """Find the action collectors used by the dispatcher."""
+        sources: list[Callable[[], Sequence[Mapping[str, object]]]] = [
+            self.music_updater.track_processor.get_dry_run_actions,
+            self.music_updater.database_verifier.get_dry_run_actions,
+            self.music_updater.year_service.get_dry_run_actions,
         ]
         apple_client = self.deps.ap_client
         if isinstance(apple_client, DryRunAppleScriptClient):
-            actions.extend(apple_client.get_actions())
+            sources.append(apple_client.get_actions)
+        return sources
 
+    async def _save_dry_run_report(self, actions: Sequence[Mapping[str, object]]) -> None:
+        """Persist the actions collected by a completed dry-run command."""
         report_path = Path(get_full_log_path(self.config, "dry_run_report_file", "reports/dry_run_report.html", self.error_logger))
         try:
             await asyncio.to_thread(write_dry_run_report, report_path, actions)

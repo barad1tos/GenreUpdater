@@ -53,8 +53,12 @@ class LockFile(NamedTuple):
         """
         if self.header == FIELDNAMES[: len(self.header)]:
             return row.fields
-        by_name = dict(zip(self.header, row.fields, strict=False))
+        by_name = _fields_by_name(self.header, row.fields)
         return [by_name.get(name, "") for name in FIELDNAMES] + row.fields[len(self.header) :]
+
+
+def _fields_by_name(header: list[str], fields: list[str]) -> dict[str, str]:
+    return {header[index]: field for index, field in enumerate(fields[: len(header)])}
 
 
 def album_key(artist: str, album: str) -> AlbumKey:
@@ -145,6 +149,12 @@ class YearLockService:
         self.console_logger.info("Unlocked '%s - %s'", key[0], key[1], extra=PLAIN_TEXT)
         return True
 
+    async def preview_unlock(self, artist: str, album: str) -> bool:
+        """Check whether the current lock file contains the album without writing it."""
+        async with self._guard:
+            current = await self._reread()
+        return album_key(artist, album) in current.locks
+
     async def _reread(self) -> LockFile:
         """Read the file again before a change, so a hand edit made since the last read survives; refuse when it cannot be read."""
         loaded = await asyncio.to_thread(self._read)
@@ -188,7 +198,7 @@ class YearLockService:
         for line_number, fields in enumerate(rows[1:], start=2):
             if not any(field.strip() for field in fields):
                 continue
-            row = dict(zip(header, fields, strict=False))
+            row = _fields_by_name(header, fields)
             try:
                 lock = self._parse_row(row)
             except ValueError as error:
@@ -223,15 +233,19 @@ class YearLockService:
         path = Path(self.locks_file_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         temp_path = path.with_suffix(".csv.tmp")
-        with temp_path.open("w", newline="", encoding="utf-8") as handle:
+        self._write_synced_file(temp_path, content)
+        temp_path.replace(path)
+        # The file is under the tool's header now
+        self._locks, self._unreadable = content.locks, content.unreadable
+
+    @staticmethod
+    def _write_synced_file(path: Path, content: LockFile) -> None:
+        """Sync the new lock file before replacement so a power loss cannot leave the destination empty."""
+        with path.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
             writer.writerow(FIELDNAMES)
             for lock in content.locks.values():
                 writer.writerow([lock.artist, lock.album, lock.year, lock.locked_at.strftime(TIMESTAMP_FORMAT), lock.source.value])
             writer.writerows(content.standard_fields(row) for row in content.unreadable)
-            # The new file must be on disk before it replaces the old one, or a power loss leaves an empty lock file
             handle.flush()
             _sync_to_disk(handle.fileno())
-        temp_path.replace(path)
-        # The file is under the tool's header now
-        self._locks, self._unreadable = content.locks, content.unreadable

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import csv
 import json
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -15,13 +17,17 @@ from app.features.verify.database_verifier import DatabaseVerifier
 from app.music_updater import MusicUpdater
 from app.orchestrator import Orchestrator
 from core.dry_run import DryRunAppleScriptClient
+from core.models.cache_types import LockSource
 from core.models.protocols import AppleScriptClientProtocol
+from core.models.track_models import TrackDict
+from core.retry_handler import DatabaseRetryHandler
 from core.tracks.track_processor import TrackProcessor
+from core.tracks.year_retriever import YearRetriever
+from services.year_locks import YearLockService
 from tests.factories import create_test_app_config
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 
 @pytest.fixture(autouse=True)
@@ -30,18 +36,21 @@ def _mock_music_library() -> Iterator[None]:
         yield
 
 
-def _make_orchestrator(logs_dir: Path, report_file: str, *, dry_run: bool = True) -> Orchestrator:
+def _make_orchestrator(logs_dir: Path, report_file: str, *, dry_run: bool = True, year_locks: YearLockService | None = None) -> Orchestrator:
     config = create_test_app_config(logs_base_dir=str(logs_dir))
     config.logging.dry_run_report_file = report_file
     logger = logging.getLogger(__name__)
     client = Mock(spec=AppleScriptClientProtocol)
     deps = Mock(app_config=config, console_logger=logger, error_logger=logger, dry_run=dry_run)
+    deps.retry_handler = DatabaseRetryHandler(logger)
     deps.ap_client = DryRunAppleScriptClient(client, config, logger, logger) if dry_run else client
+    if year_locks is not None:
+        deps.year_lock_service = year_locks
     return Orchestrator(deps)
 
 
-def _genre_args(*, dry_run: bool = True) -> argparse.Namespace:
-    return argparse.Namespace(command="genres", artist=None, force=False, dry_run=dry_run, test_mode=False, fresh=False)
+def _genre_args(*, dry_run: bool = True, artist: str | None = None) -> argparse.Namespace:
+    return argparse.Namespace(command="genres", artist=artist, force=False, dry_run=dry_run, test_mode=False, fresh=False)
 
 
 async def test_dry_run_writes_escaped_html_after_dispatch(tmp_path: Path) -> None:
@@ -50,25 +59,21 @@ async def test_dry_run_writes_escaped_html_after_dispatch(tmp_path: Path) -> Non
     orchestrator = _make_orchestrator(logs_dir, report_file)
     dry_client = orchestrator.deps.ap_client
     assert isinstance(dry_client, DryRunAppleScriptClient)
+    track_actions: list[dict[str, object]] = []
+    verification_actions: list[dict[str, object]] = []
 
     async def simulate_update(*, artist: str | None, force: bool) -> None:
         """Record a simulated AppleScript write during command dispatch."""
         assert artist is None
         assert not force
+        track_actions.append({"action": "update_track", "track_id": "A1", "updates": {"name": "Пісня <Live>"}})
+        verification_actions.append({"action": "remove_invalid_tracks", "count": 1, "track_ids": ["B2"]})
         await dry_client.run_script("update_property.applescript", ["C3", "year", "2001"])
 
     with (
         patch.object(MusicUpdater, "run_update_genres", side_effect=simulate_update),
-        patch.object(
-            TrackProcessor,
-            "get_dry_run_actions",
-            return_value=[{"action": "update_track", "track_id": "A1", "updates": {"name": "Пісня <Live>"}}],
-        ),
-        patch.object(
-            DatabaseVerifier,
-            "get_dry_run_actions",
-            return_value=[{"action": "remove_invalid_tracks", "count": 1, "track_ids": ["B2"]}],
-        ),
+        patch.object(TrackProcessor, "get_dry_run_actions", return_value=track_actions),
+        patch.object(DatabaseVerifier, "get_dry_run_actions", return_value=verification_actions),
     ):
         assert await orchestrator.run_command(_genre_args()) == 0
 
@@ -84,8 +89,17 @@ async def test_dry_run_writes_escaped_html_after_dispatch(tmp_path: Path) -> Non
 async def test_dry_run_uses_configured_absolute_path_and_format(tmp_path: Path, extension: str) -> None:
     report_path = tmp_path / "exports" / f"preview.{extension}"
     orchestrator = _make_orchestrator(tmp_path / "logs", str(report_path))
-    action = {"action": "update_track", "track_id": "A1", "updates": {"genre": "Рок"}}
-    with patch.object(MusicUpdater, "run_update_genres", AsyncMock()), patch.object(TrackProcessor, "get_dry_run_actions", return_value=[action]):
+    action: dict[str, object] = {"action": "update_track", "track_id": "A1", "updates": {"genre": "Рок"}}
+    track_actions: list[dict[str, object]] = []
+
+    async def simulate_update(**_kwargs: object) -> None:
+        """Record a track update during command dispatch."""
+        track_actions.append(action)
+
+    with (
+        patch.object(MusicUpdater, "run_update_genres", side_effect=simulate_update),
+        patch.object(TrackProcessor, "get_dry_run_actions", return_value=track_actions),
+    ):
         assert await orchestrator.run_command(_genre_args()) == 0
 
     if extension == "json":
@@ -103,7 +117,56 @@ async def test_empty_dry_run_replaces_previous_preview(tmp_path: Path) -> None:
     with patch.object(MusicUpdater, "run_update_genres", AsyncMock()):
         assert await orchestrator.run_command(_genre_args()) == 0
 
-    assert "No changes to report" in report.read_text(encoding="utf-8")
+    contents = report.read_text(encoding="utf-8")
+    assert "No changes to report" in contents
+    assert "previous preview" not in contents
+
+
+async def test_year_retriever_updates_reach_the_report(tmp_path: Path) -> None:
+    report = tmp_path / "preview.json"
+    orchestrator = _make_orchestrator(tmp_path, report.name)
+    retriever = orchestrator.music_updater.year_retriever
+    track = TrackDict(id="AABBCCDDEEFF0011", name="Track", artist="Artist", album="Album", year="1999", track_status="subscription")
+
+    async def simulate_year_update(**_kwargs: object) -> None:
+        """Feed a known year to the real album update path."""
+        await retriever.write_album_year("Artist", "Album", album_tracks=[track], year="2001", reason="pipeline")
+
+    args = argparse.Namespace(command="years", artist="Artist", dry_run=True, force=False, test_mode=False, fresh=False)
+    with patch.object(MusicUpdater, "run_update_years", side_effect=simulate_year_update):
+        assert await orchestrator.run_command(args) == 0
+
+    actions = json.loads(report.read_text(encoding="utf-8"))
+    assert [(action["track_id"], action["updates"]["year"]) for action in actions] == [(track.id, "2001")]
+
+
+async def test_repeated_previews_on_one_orchestrator_report_only_current_actions(tmp_path: Path) -> None:
+    report = tmp_path / "preview.json"
+    orchestrator = _make_orchestrator(tmp_path, report.name)
+    recorded: list[dict[str, str]] = []
+
+    async def simulate_update(*, artist: str, force: bool) -> None:
+        """Interleave if possible and retain simulated actions even on failure."""
+        assert force is False
+        await asyncio.sleep(0)
+        recorded.append({"action": "update_track", "artist": artist})
+        if artist == "Failed":
+            message = "update failed"
+            raise RuntimeError(message)
+
+    with (
+        patch.object(MusicUpdater, "run_update_genres", side_effect=simulate_update),
+        patch.object(TrackProcessor, "get_dry_run_actions", return_value=recorded),
+    ):
+        with pytest.raises(RuntimeError, match="update failed"):
+            await orchestrator.run_command(_genre_args(artist="Failed"))
+
+        assert await asyncio.gather(
+            orchestrator.run_command(_genre_args(artist="First")),
+            orchestrator.run_command(_genre_args(artist="Second")),
+        ) == [0, 0]
+
+    assert json.loads(report.read_text(encoding="utf-8")) == [{"action": "update_track", "artist": "Second"}]
 
 
 @pytest.mark.parametrize(("locked", "exit_status"), [(True, 0), (False, 1)])
@@ -111,17 +174,65 @@ async def test_lock_year_reports_only_successful_previews(tmp_path: Path, locked
     report = tmp_path / "preview.json"
     orchestrator = _make_orchestrator(tmp_path, report.name)
     args = argparse.Namespace(command="lock_year", artist="Artist", album="Album", year="2001", dry_run=True, test_mode=False, fresh=False)
-    action = {"action": "update_track", "track_id": "A1", "updates": {"year": "2001"}}
+    action: dict[str, object] = {"action": "update_track", "track_id": "A1", "updates": {"year": "2001"}}
+    track_actions: list[dict[str, object]] = []
+
+    async def simulate_lock(*_args: object) -> bool:
+        """Record a pending track update and return the lock command status."""
+        track_actions.append(action)
+        return locked
 
     with (
-        patch.object(MusicUpdater, "run_lock_year", AsyncMock(return_value=locked)),
-        patch.object(TrackProcessor, "get_dry_run_actions", return_value=[action]),
+        patch.object(MusicUpdater, "run_lock_year", side_effect=simulate_lock),
+        patch.object(TrackProcessor, "get_dry_run_actions", return_value=track_actions),
     ):
         assert await orchestrator.run_command(args) == exit_status
 
     assert report.exists() is locked
     if locked:
         assert json.loads(report.read_text(encoding="utf-8")) == [action]
+
+
+async def test_lock_preview_records_lock_even_when_track_year_is_unchanged(tmp_path: Path) -> None:
+    config = create_test_app_config(logs_base_dir=str(tmp_path / "state"))
+    logger = logging.getLogger(__name__)
+    locks = YearLockService(config, logger, logger)
+    report = tmp_path / "preview.json"
+    orchestrator = _make_orchestrator(tmp_path, report.name, year_locks=locks)
+    args = argparse.Namespace(command="lock_year", artist="Artist", album="Album", year="2001", dry_run=True, test_mode=False, fresh=False)
+    track = TrackDict(id="A1", name="Track", artist="Artist", album="Album", year="2001")
+
+    with (
+        patch.object(TrackProcessor, "fetch_tracks_async", return_value=[track]),
+        patch.object(YearRetriever, "write_album_year", return_value=([], [])),
+    ):
+        assert await orchestrator.run_command(args) == 0
+
+    assert not Path(locks.locks_file_path).exists()
+    assert json.loads(report.read_text(encoding="utf-8")) == [{"action": "lock_year", "artist": "Artist", "album": "Album", "year": "2001"}]
+
+
+@pytest.mark.parametrize(("album", "exit_status"), [("Album", 0), ("Removed", 1)])
+async def test_unlock_preview_reads_external_edits_and_preserves_lock_file(tmp_path: Path, album: str, exit_status: int) -> None:
+    config = create_test_app_config(logs_base_dir=str(tmp_path / "state"))
+    logger = logging.getLogger(__name__)
+    locks = YearLockService(config, logger, logger)
+    await locks.lock("Artist", "Removed", "2001", source=LockSource.COMMAND)
+    external_locks = YearLockService(config, logger, logger)
+    await external_locks.lock("Artist", "Album", "2001", source=LockSource.COMMAND)
+    assert await external_locks.unlock("Artist", "Removed")
+    locks_path = Path(locks.locks_file_path)
+    original = locks_path.read_bytes()
+    report = tmp_path / "preview.json"
+    orchestrator = _make_orchestrator(tmp_path, report.name, year_locks=locks)
+    args = argparse.Namespace(command="unlock_year", artist="Artist", album=album, dry_run=True, test_mode=False, fresh=False)
+
+    assert await orchestrator.run_command(args) == exit_status
+    assert locks_path.read_bytes() == original
+    if exit_status == 0:
+        assert json.loads(report.read_text(encoding="utf-8")) == [{"action": "unlock_year", "artist": "Artist", "album": "Album"}]
+    else:
+        assert not report.exists()
 
 
 @pytest.mark.parametrize("dry_run", [False, True], ids=["live-success", "failed-preview"])
@@ -151,4 +262,27 @@ async def test_report_write_failure_is_visible_and_preserves_existing_files(tmp_
         await orchestrator.run_command(_genre_args())
 
     assert existing.read_text(encoding="utf-8") == "keep"
+    assert list(tmp_path.iterdir()) == [report]
+
+
+async def test_serialization_failure_preserves_previous_report(tmp_path: Path) -> None:
+    report = tmp_path / "preview.json"
+    original = b'[{"action": "previous"}]\n'
+    report.write_bytes(original)
+    orchestrator = _make_orchestrator(tmp_path, report.name)
+    track_actions: list[dict[str, object]] = []
+
+    async def simulate_update(**_kwargs: object) -> None:
+        """Record a value that causes JSON encoding to fail mid-write."""
+        track_actions.append({"action": "update_track", "updates": object()})
+
+    with (
+        patch.object(MusicUpdater, "run_update_genres", side_effect=simulate_update),
+        patch.object(TrackProcessor, "get_dry_run_actions", return_value=track_actions),
+        pytest.raises(RuntimeError, match=r"preview\.json") as failure,
+    ):
+        await orchestrator.run_command(_genre_args())
+
+    assert isinstance(failure.value.__cause__, TypeError)
+    assert report.read_bytes() == original
     assert list(tmp_path.iterdir()) == [report]

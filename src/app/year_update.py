@@ -67,6 +67,7 @@ class YearUpdateService:
         self._track_processor = track_processor
         self._year_locks = year_locks
         self._dry_run = dry_run
+        self._dry_run_actions: list[dict[str, str]] = []
         self._year_retriever = year_retriever
         self._snapshot_manager = snapshot_manager
         self._config = config
@@ -500,9 +501,14 @@ class YearUpdateService:
 
         """
         _, cleaned_album = clean_names(artist, "", album, config=self._config, console_logger=self._console_logger, error_logger=self._error_logger)
+        unlock = self._year_locks.preview_unlock if self._dry_run else self._year_locks.unlock
         for candidate in dict.fromkeys((album, cleaned_album)):
-            if await self._year_locks.unlock(artist, candidate):
-                self._console_logger.info("'%s - %s' unlocked; the year step may change it again", artist, candidate, extra=PLAIN_TEXT)
+            if await unlock(artist, candidate):
+                if self._dry_run:
+                    self._dry_run_actions.append({"action": "unlock_year", "artist": artist, "album": candidate})
+                    self._console_logger.info("DRY-RUN: would unlock '%s - %s'", artist, candidate, extra=PLAIN_TEXT)
+                else:
+                    self._console_logger.info("'%s - %s' unlocked; the year step may change it again", artist, candidate, extra=PLAIN_TEXT)
                 return True
         wanted = {album.strip().casefold(), cleaned_album.strip().casefold()}
         elsewhere = [lock for lock in self._year_locks.all_locks() if lock.album.casefold() in wanted]
@@ -518,6 +524,10 @@ class YearUpdateService:
         if not elsewhere:
             self._console_logger.warning("'%s - %s' is not locked", artist, album, extra=PLAIN_TEXT)
         return False
+
+    def get_dry_run_actions(self) -> list[dict[str, str]]:
+        """Return the simulated year-lock changes for the report."""
+        return self._dry_run_actions.copy()
 
     async def _album_tracks(self, artist: str, album: str) -> list[TrackDict]:
         """Return the artist's tracks whose album is `album`, by its given or cleaned name."""
@@ -559,6 +569,7 @@ class YearUpdateService:
     async def _lock_album(self, artist: str, album: str, year: str) -> None:
         """Record a command's lock, or in a dry run only say what would be locked."""
         if self._dry_run:
+            self._dry_run_actions.append({"action": "lock_year", "artist": artist, "album": album, "year": year})
             self._console_logger.info("DRY-RUN: would lock '%s - %s' at %s", artist, album, year, extra=PLAIN_TEXT)
             return
         await self._year_locks.lock(artist, album, year, source=LockSource.COMMAND)

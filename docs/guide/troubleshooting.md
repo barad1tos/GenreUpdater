@@ -53,7 +53,7 @@ All paths relative to `logs_base_dir` in config:
 | `analytics/reports/analytics.html` | Visual performance dashboard            |
 
 Set `logging.dry_run_report_file` to change the report path. Relative paths are resolved under `logs_base_dir` and absolute paths are used directly.
-Use a `.csv` or `.json` extension to export the same actions in that format. A successful dry run with no actions writes an empty report.
+Use a `.csv` or `.json` extension to export the same actions in that format. The file contains the last successfully written preview. A successful dry run with no actions writes an empty report.
 
 ## Performance Issues
 
