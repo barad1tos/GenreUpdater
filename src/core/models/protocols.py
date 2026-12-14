@@ -506,12 +506,13 @@ class PendingVerificationServiceProtocol(Protocol):
         """
         ...
 
-    async def record_recheck(self, artist: str, album: str) -> None:
+    async def record_recheck(self, artist: str, album: str, *, strict: bool = False) -> None:
         """Record a completed recheck for an album that is still pending.
 
         Args:
             artist: Artist name
             album: Album name
+            strict: Require the queue update to reach disk before acknowledging the recheck.
 
         """
         ...

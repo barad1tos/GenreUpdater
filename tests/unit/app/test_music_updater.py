@@ -6,6 +6,7 @@ import asyncio
 import csv
 import os
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -1361,7 +1362,7 @@ async def pending_recovery_updater(directory: Path, interruption: str = "") -> M
         await pending.mark_for_verification("Artist", "Album")
         library.write_text("1999", encoding="utf-8")
 
-    async def read_tracks(**_options: object) -> list[TrackDict]:
+    async def read_tracks(*_ids: object, **_options: object) -> list[TrackDict]:
         """Read years from the Music.app stand-in."""
         outside_year = directory / "outside-year"
         second = tracks[1].copy(year=outside_year.read_text(encoding="utf-8")) if outside_year.exists() else tracks[1]
@@ -1422,6 +1423,7 @@ async def pending_recovery_updater(directory: Path, interruption: str = "") -> M
     updater = MusicUpdater(deps)
     updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=read_tracks)
     updater.track_processor.fetch_tracks_in_batches = AsyncMock(side_effect=read_tracks)
+    updater.track_processor.fetch_tracks_by_ids = AsyncMock(side_effect=read_tracks)
     updater.track_processor.update_track_async = AsyncMock(side_effect=write_year)
     if interruption == "snapshot":
         snapshot.save_snapshot = AsyncMock(side_effect=stop_before_snapshot)
@@ -1517,17 +1519,18 @@ async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, 
 async def test_pending_snapshot_cancellation_preserves_writer_lock(tmp_path: Path) -> None:
     updater = await pending_recovery_updater(tmp_path, "initialize")
     snapshot = updater.deps.library_snapshot_service
-    save = snapshot.save_snapshot
+    save = vars(type(snapshot))["_write_bytes_atomic"]
+    loop = asyncio.get_running_loop()
     started = asyncio.Event()
-    release = asyncio.Event()
+    release = threading.Event()
 
-    async def save_later(tracks: list[TrackDict]) -> str:
+    def save_later(path: Path, data: bytes) -> None:
         """Hold snapshot publication until cancellation has reached the caller."""
-        started.set()
-        await release.wait()
-        return await save(tracks)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        save(snapshot, path, data)
 
-    with patch.object(snapshot, "save_snapshot", side_effect=save_later):
+    with patch.object(snapshot, "_write_bytes_atomic", side_effect=save_later):
         verification = asyncio.create_task(updater.run_verify_pending(_force=True))
         try:
             await asyncio.wait_for(started.wait(), timeout=5)

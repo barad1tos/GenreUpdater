@@ -104,10 +104,9 @@ class Orchestrator:
 
         # Handle --fresh flag: clear all caches and snapshots
         if getattr(args, "fresh", False):
-            self.console_logger.info("--fresh flag set: clearing all caches and snapshots...")
-            await self.deps.cache_service.clear()
-            self.deps.library_snapshot_service.clear_snapshot()
-            self.console_logger.info("All caches cleared. Will fetch fresh data from Music.app.")
+            self.console_logger.info("--fresh flag set: preparing a fresh library read")
+            if not await self.music_updater.prepare_fresh_run():
+                return 1
 
         command = getattr(args, "command", None)
 

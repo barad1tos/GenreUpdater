@@ -439,7 +439,7 @@ class MusicUpdater:
             pending = self.deps.pending_verification_service
             for artist, album in sorted(journal.state.outside_edits):
                 if await pending.is_verification_needed(artist, album):
-                    await pending.record_recheck(artist, album)
+                    await pending.record_recheck(artist, album, strict=True)
             journal.finish()
         return report_saved
 
@@ -569,12 +569,15 @@ class MusicUpdater:
             # Keep completed writes even if verification stopped before checking every album.
             report_saved = await self._persist_pending_results(verified, journal)
 
+        if not report_saved:
+            self.console_logger.warning("Pending verification did not finish publishing its writes; retry to recover the journal")
+            return
         checked_count = len(albums_to_verify) - locked_count
         if checked_count == 0:
             return  # Each lock was already logged. Leave the schedule alone so unlocking allows a check.
 
         # A provider outage must not postpone the next run
-        if unavailable_count == 0 and report_saved and not self.deps.dry_run:
+        if unavailable_count == 0 and not self.deps.dry_run:
             await pending_verification.update_verification_timestamp()
 
         duration = time.time() - start_time
@@ -624,6 +627,16 @@ class MusicUpdater:
             "Database verification complete. Removed %d invalid tracks",
             removed_count,
         )
+
+    async def prepare_fresh_run(self) -> bool:
+        """Clear caches under the library write lock, retaining a snapshot needed for recovery."""
+        with self.pending_reports.lock_writes() as descriptor:
+            if descriptor is None:
+                return False
+            await self.deps.cache_service.clear()
+            if not self.pending_reports.journal_paths():
+                self.deps.library_snapshot_service.clear_snapshot()
+            return True
 
     async def run_main_pipeline(self, force: bool = False, fresh: bool = False) -> None:
         """Run the main update pipeline: clean names, update genres, update years.

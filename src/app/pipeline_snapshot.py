@@ -5,7 +5,6 @@ Manages track snapshots during pipeline execution for efficient delta processing
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -16,7 +15,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
     from datetime import datetime
 
-    from core.models.protocols import LibrarySnapshotServiceProtocol
     from core.models.track_models import ChangeLogEntry, TrackDict
     from core.tracks.track_delta import TrackDelta
     from core.tracks.track_processor import TrackProcessor
@@ -167,37 +165,26 @@ class PipelineSnapshotManager:
         snapshot_service = self._track_processor.cache_manager.snapshot_service
         if not changes or snapshot_service is None or not snapshot_service.is_enabled():
             return
-        write = asyncio.create_task(self._save_pending_snapshot(snapshot_service, changes))
-        try:
-            await asyncio.shield(write)
-        except asyncio.CancelledError:
-            # The caller holds the journal lock. Wait for the disk writer before releasing it.
-            while not write.done():
-                try:
-                    await asyncio.wait({write})
-                except asyncio.CancelledError:
-                    continue
-            if not write.cancelled() and (error := write.exception()) is not None:
-                self._console_logger.exception("Pending year snapshot write failed during cancellation", exc_info=error)
-            raise
-
-    async def _save_pending_snapshot(self, snapshot: LibrarySnapshotServiceProtocol, changes: list[ChangeLogEntry]) -> None:
-        tracks = await snapshot.load_snapshot(strict=True) or []
+        tracks = await snapshot_service.load_snapshot(strict=True) or []
         by_id = {change.track_id: change for change in changes}
-        refreshed = not by_id.keys() <= {track.id for track in tracks}
-        if refreshed:
+        existing = {track.id for track in tracks}
+        missing = by_id.keys() - existing
+        if not tracks:
             tracks = await self._track_processor.fetch_tracks_in_batches(skip_snapshot_check=True)
-            if not by_id.keys() <= {track.id for track in tracks}:
-                msg = "Cannot persist pending year changes: refreshed snapshot is missing written tracks"
-                raise OSError(msg)
+        elif missing:
+            additions = await self._track_processor.fetch_tracks_by_ids(sorted(missing))
+            tracks.extend(track for track in additions if track.id in missing)
+        if not by_id.keys() <= {track.id for track in tracks}:
+            msg = "Cannot persist pending year changes: refreshed snapshot is missing written tracks"
+            raise OSError(msg)
         for track in tracks:
-            if (change := by_id.get(track.id)) is not None and (not refreshed or year_text(track.year) == change.year_set_by_mgu):
+            if (change := by_id.get(track.id)) is not None and (track.id in existing or year_text(track.year) == change.year_set_by_mgu):
                 track.year_before_mgu = track.year_before_mgu or change.year_before_mgu
                 track.year_set_by_mgu = change.year_set_by_mgu
                 track.year = change.year_set_by_mgu
-        snapshot_hash = await snapshot.save_snapshot(tracks)
-        if metadata := await snapshot.get_snapshot_metadata():
-            await snapshot.update_snapshot_metadata(replace(metadata, snapshot_hash=snapshot_hash))
+        snapshot_hash = await snapshot_service.save_snapshot(tracks)
+        if metadata := await snapshot_service.get_snapshot_metadata():
+            await snapshot_service.update_snapshot_metadata(replace(metadata, snapshot_hash=snapshot_hash, track_count=len(tracks)))
 
     async def merge_smart_delta(
         self,
