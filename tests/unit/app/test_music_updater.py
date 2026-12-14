@@ -555,7 +555,7 @@ class TestVerifyPendingUnavailable:
             side_effect=[YearLookupUnavailableError("no provider"), ("2001", True, 90, {"2001": 90})]
         )
         updater = MusicUpdater(deps)
-        verify_album = AsyncMock(return_value=([], []))
+        verify_album = AsyncMock(return_value=([], [], True))
 
         with patch.object(updater, "_verify_single_pending_album", verify_album):
             await updater.run_verify_pending()
@@ -582,7 +582,7 @@ class TestVerifyPendingUnavailable:
         deps.external_api_service.get_album_year = AsyncMock(side_effect=[YearLookupFailedError("scoring blew up"), ("2001", True, 90, {"2001": 90})])
         updater = MusicUpdater(deps)
 
-        with patch.object(updater, "_verify_single_pending_album", AsyncMock(return_value=([], []))):
+        with patch.object(updater, "_verify_single_pending_album", AsyncMock(return_value=([], [], True))):
             await updater.run_verify_pending()
 
         pending.remove_from_pending.assert_awaited_once_with("Up", "Here")
@@ -1057,6 +1057,41 @@ class TestPendingVerificationWrites:
         assert pipeline_report.read_text(encoding="utf-8") == "previous pipeline report\n"
 
     @pytest.mark.asyncio
+    async def test_partial_pending_write_is_saved_and_retried(self, tmp_path: Path) -> None:
+        first = TrackDict(id="1", name="First", artist="A", album="B", year="1999")
+        second = TrackDict(id="2", name="Second", artist="A", album="B", year="1999")
+        first_written = first.copy(year="2004", year_set_by_mgu="2004")
+        second_written = second.copy(year="2004", year_set_by_mgu="2004")
+        updater, persist, remove = self._updater(first, [first_written])
+        updater.app_config.logs_base_dir = str(tmp_path)
+        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[first, second], [first_written, second]])
+        updater.year_retriever.write_album_year = AsyncMock(
+            side_effect=[([first_written], [self._year_change(first, "2004")]), ([second_written], [self._year_change(second, "2004")])]
+        )
+
+        await updater.run_verify_pending()
+
+        persist.assert_awaited_once_with([first_written])
+        (first_report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
+        with first_report.open(encoding="utf-8", newline="") as report_file:
+            (row,) = csv.DictReader(report_file)
+        assert (row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) == ("First", "1999", "2004")
+        remove.assert_not_awaited()
+        recheck = cast(AsyncMock, updater.deps.pending_verification_service.record_recheck)
+        recheck.assert_awaited_once_with("A", "B")
+
+        persist.reset_mock()
+        await updater.run_verify_pending()
+
+        persist.assert_awaited_once_with([second_written])
+        (second_report,) = set((tmp_path / "csv").glob("changes_pending_*.csv")) - {first_report}
+        with second_report.open(encoding="utf-8", newline="") as report_file:
+            (row,) = csv.DictReader(report_file)
+        assert (row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) == ("Second", "1999", "2004")
+        remove.assert_awaited_once_with("A", "B")
+        recheck.assert_awaited_once_with("A", "B")
+
+    @pytest.mark.asyncio
     async def test_pending_csv_preserves_revert_targets(self, tmp_path: Path) -> None:
         track = TrackDict(id="1", name="@Track", artist="+Artist", album="-Album", year="1999")
         written = [track.copy(year="2004")]
@@ -1161,7 +1196,7 @@ class TestPendingVerificationWrites:
         persist = AsyncMock(return_value=True)
         updater.snapshot_manager.persist_updates = persist
 
-        with patch.object(updater, "_verify_single_pending_album", AsyncMock(side_effect=[(first, []), (second, [])])):
+        with patch.object(updater, "_verify_single_pending_album", AsyncMock(side_effect=[(first, [], True), (second, [], True)])):
             await updater.run_verify_pending()
 
         persist.assert_awaited_once_with(first + second)
@@ -1194,6 +1229,17 @@ class TestPendingVerificationWrites:
             remove.assert_not_awaited()
         else:
             remove.assert_awaited_once_with("A", "B")
+
+    @pytest.mark.asyncio
+    async def test_duplicate_and_empty_ids_do_not_keep_an_album_pending(self) -> None:
+        track = TrackDict(id="1", name="T", artist="A", album="B", year="2004")
+        updater, persist, remove = self._updater(track, [])
+        updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track, track.copy(year="1999"), track.copy(id="", year="1999")])
+
+        await updater.run_verify_pending()
+
+        remove.assert_awaited_once_with("A", "B")
+        persist.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_prerelease_track_does_not_keep_the_album_pending(self) -> None:
