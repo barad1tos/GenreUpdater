@@ -201,7 +201,7 @@ class YearRetriever:
             self._last_updated_tracks = []
 
             # FRESH mode: invalidate album years cache before processing
-            if fresh and not self.dry_run:
+            if fresh:
                 self.console_logger.info("Fresh mode: invalidating album years cache")
                 await self.cache_service.invalidate_all_albums()
 

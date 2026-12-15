@@ -599,7 +599,6 @@ class YearUpdateService:
         # fresh implies force
         if fresh:
             force = True
-        if fresh and not self._dry_run:
             self._console_logger.info("Fresh mode: invalidating album years cache")
             await self._track_processor.cache_service.invalidate_all_albums()
 
