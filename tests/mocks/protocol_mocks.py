@@ -6,7 +6,6 @@ These mocks properly implement the protocol interfaces defined in src.core.model
 from __future__ import annotations
 
 import contextlib
-from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -601,7 +600,7 @@ class MockPendingVerificationService:
         """Record a completed recheck in memory without a disk write."""
         del strict
         self.pending_albums = [
-            replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + int(count_attempt))
+            entry.after_recheck(datetime.now(UTC), count_attempt=count_attempt)
             if (entry.artist, entry.album) == (artist, album) and (expected_entry is None or entry == expected_entry)
             else entry
             for entry in self.pending_albums

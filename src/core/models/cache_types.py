@@ -7,7 +7,7 @@ core/ was importing from services/.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -66,12 +66,13 @@ class PendingAlbumEntry:
     """Immutable entry representing a pending album verification.
 
     Attributes:
-        timestamp: When the album was marked for verification
+        timestamp: When the last verification attempt was recorded
         artist: Artist name
         album: Album name
         reason: Why the album needs verification
         metadata: JSON-encoded metadata string
         attempt_count: Number of verification attempts made
+        deferred_at: When the latest check was deferred without an attempt
     """
 
     timestamp: datetime
@@ -80,6 +81,27 @@ class PendingAlbumEntry:
     reason: VerificationReason
     metadata: str = ""
     attempt_count: int = 0
+    deferred_at: datetime | None = None
+
+    @property
+    def last_check_at(self) -> datetime:
+        """Return the time used to schedule the next check."""
+        return self.deferred_at or self.timestamp
+
+    def after_recheck(self, checked_at: datetime, *, count_attempt: bool) -> PendingAlbumEntry:
+        """Apply the completed or deferred check to this entry.
+
+        Args:
+            checked_at: When the check occurred.
+            count_attempt: Whether a verification attempt took place.
+
+        Returns:
+            The entry with its schedule and, for an attempt, its verification history updated.
+
+        """
+        if count_attempt:
+            return replace(self, timestamp=checked_at, attempt_count=self.attempt_count + 1, deferred_at=None)
+        return replace(self, deferred_at=checked_at)
 
 
 YEAR_LENGTH = 4

@@ -224,13 +224,13 @@ class PendingVerificationService:
 
         Args:
             row: Dictionary representing a CSV row
-            for_update: Reject invalid current-format attempt counts before changing the queue.
+            for_update: Reject invalid current-format attempt counts or deferral dates before changing the queue.
 
         Returns:
             Tuple of (key_hash, PendingAlbumEntry) or None if row invalid
 
         Raises:
-            csv.Error: If a current-format attempt count is invalid during an update.
+            csv.Error: If a current-format attempt count or deferral date is invalid during an update.
 
         """
         artist = (row.get("artist") or "").strip()
@@ -250,6 +250,12 @@ class PendingVerificationService:
         timestamp = self._parse_timestamp(timestamp_str, artist, album)
         if timestamp is None:
             return None
+
+        deferred_at_str = (row.get("deferred_at") or "").strip()
+        deferred_at = self._parse_timestamp(deferred_at_str, artist, album) if deferred_at_str else None
+        if for_update and deferred_at_str and deferred_at is None:
+            message = f"Invalid deferred_at for '{artist} - {album}'"
+            raise csv.Error(message)
 
         # Parse attempt_count with fallback for legacy CSVs without this column
         try:
@@ -272,6 +278,7 @@ class PendingVerificationService:
                 reason=VerificationReason.from_string(reason_str),
                 metadata=metadata,
                 attempt_count=attempt_count,
+                deferred_at=deferred_at,
             )
             return key_hash, entry
         except (ValueError, TypeError) as row_e:
@@ -381,7 +388,7 @@ class PendingVerificationService:
             with TemporaryDirectory(dir=pending_path.parent, prefix=f".{pending_path.name}.") as staging_dir:
                 temp_file = Path(staging_dir) / pending_path.name
                 with temp_file.open("w", newline="", encoding="utf-8") as f:
-                    fieldnames = ["artist", "album", "timestamp", "reason", "metadata", "verification_attempts"]
+                    fieldnames = ["artist", "album", "timestamp", "reason", "metadata", "verification_attempts", "deferred_at"]
                     writer = csv.DictWriter(f, fieldnames=fieldnames)
                     writer.writeheader()
 
@@ -394,6 +401,7 @@ class PendingVerificationService:
                                 "reason": entry.reason.value,
                                 "metadata": entry.metadata,
                                 "verification_attempts": str(entry.attempt_count),
+                                "deferred_at": entry.deferred_at.strftime("%Y-%m-%d %H:%M:%S") if entry.deferred_at is not None else "",
                             }
                         )
 
@@ -542,9 +550,9 @@ class PendingVerificationService:
             # The year search and its fallback mark a pending album on every run, each under its own reason; until the
             # recheck is due that is the same attempt, so the reason and metadata are refreshed and the count and time kept
             if existing_entry and now < self._recheck_time(existing_entry):
-                marked_at, attempt_count = existing_entry.timestamp, existing_entry.attempt_count
+                marked_at, attempt_count, deferred_at = existing_entry.timestamp, existing_entry.attempt_count, existing_entry.deferred_at
             else:
-                marked_at, attempt_count = now, (existing_entry.attempt_count + 1) if existing_entry else 1
+                marked_at, attempt_count, deferred_at = now, (existing_entry.attempt_count + 1) if existing_entry else 1, None
 
             entries[key_hash] = PendingAlbumEntry(
                 timestamp=marked_at,
@@ -553,6 +561,7 @@ class PendingVerificationService:
                 reason=reason_enum,
                 metadata=metadata_str,
                 attempt_count=attempt_count,
+                deferred_at=deferred_at,
             )
             return True
 
@@ -617,7 +626,7 @@ class PendingVerificationService:
             selected = expected_entry if expected_entry is not None else self.pending_albums.get(key)
             if entry != selected or entry is None:
                 return False
-            entries[key] = replace(entry, timestamp=datetime.now(UTC).replace(microsecond=0), attempt_count=entry.attempt_count + int(count_attempt))
+            entries[key] = entry.after_recheck(datetime.now(UTC).replace(microsecond=0), count_attempt=count_attempt)
             return True
 
         if await self._apply_pending_change(recheck_album, strict=strict, preview_entry_key=key) and self._dry_run:
@@ -628,7 +637,7 @@ class PendingVerificationService:
                     "artist": rechecked.artist,
                     "album": rechecked.album,
                     "attempt_count": rechecked.attempt_count,
-                    "timestamp": rechecked.timestamp.isoformat(),
+                    "timestamp": rechecked.last_check_at.isoformat(),
                 }
             )
 
@@ -744,7 +753,7 @@ class PendingVerificationService:
         if entry.reason == VerificationReason.PRERELEASE:
             override = self._normalize_recheck_days(self._parse_metadata(entry.metadata).get("recheck_days"))
             interval_days = override if override is not None else self.prerelease_recheck_days
-        return entry.timestamp + timedelta(days=interval_days)
+        return entry.last_check_at + timedelta(days=interval_days)
 
     async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Remove an album from the pending list or preview its removal in dry-run mode.
