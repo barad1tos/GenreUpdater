@@ -74,17 +74,15 @@ class Orchestrator:
             Zero on success, or one when a year lock command had nothing to do.
 
         Raises:
-            ValueError: A fresh preview requested key rotation, which requires writing to disk.
+            ValueError: A dry run requested key rotation, which requires writing to disk.
 
         """
         if not self.deps.dry_run:
             return await self._run_command(args)
 
         if getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
-            if getattr(args, "fresh", False):
-                msg = "Key rotation cannot run with --dry-run --fresh"
-                raise ValueError(msg)
-            return await self._run_command(args)
+            msg = "Key rotation cannot run with --dry-run"
+            raise ValueError(msg)
 
         async with self._dry_run_lock, self.deps.pending_verification_service.preview_queue():
             sources = self._dry_run_sources()

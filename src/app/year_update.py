@@ -47,7 +47,7 @@ class YearUpdateService:
         artist_renamer: Optional service for renaming artists.
         year_locks: Albums whose year a person chose; commands that write a year lock the album.
         dry_run: True when nothing is written, locks included.
-        write_reports: Whether to write command-specific CSV reports.
+        write_reports: Whether to write command-specific CSV reports during live runs.
 
     """
 
@@ -69,7 +69,7 @@ class YearUpdateService:
         self._track_processor = track_processor
         self._year_locks = year_locks
         self._dry_run = dry_run
-        self._write_reports = write_reports
+        self._write_reports = write_reports and not dry_run
         self._dry_run_actions: list[dict[str, str]] = []
         self._year_retriever = year_retriever
         self._snapshot_manager = snapshot_manager

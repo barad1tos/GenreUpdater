@@ -7,7 +7,7 @@ import asyncio
 import csv
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, Mock, PropertyMock, patch
@@ -26,6 +26,7 @@ from core.models.cache_types import LockSource
 from core.models.protocols import AppleScriptClientProtocol
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.retry_handler import DatabaseRetryHandler
+from core.run_tracking import IncrementalRunTracker
 from core.tracks.track_processor import TrackProcessor
 from core.tracks.track_delta import FIELD_SEPARATOR, TrackState
 from core.tracks.year_retriever import YearRetriever
@@ -249,14 +250,21 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
 
 
 @pytest.mark.parametrize(
-    ("command", "music_running"),
-    [([], True), (["update_years", "--artist", "Artist"], True), ([], False)],
-    ids=["pipeline", "artist", "music-closed"],
+    ("flags", "music_running", "expected_album"),
+    [
+        pytest.param([], True, "Live album", id="incremental"),
+        pytest.param(["--force"], True, "Live album", id="forced"),
+        pytest.param(["update_years", "--artist", "Artist"], True, "Cached album", id="cached-artist"),
+        pytest.param([], False, None, id="music-closed"),
+        pytest.param(["--fresh"], True, "Live album", id="fresh-pipeline"),
+        pytest.param(["--fresh", "update_years", "--artist", "Artist"], True, "Live album", id="fresh-artist"),
+        pytest.param(["--fresh"], False, None, id="fresh-music-closed"),
+    ],
 )
-async def test_fresh_preview_writes_only_report_from_live_music(
-    tmp_path: Path, command: list[str], music_running: bool, caplog: pytest.LogCaptureFixture
+async def test_preview_writes_only_report(
+    tmp_path: Path, flags: list[str], music_running: bool, expected_album: str | None, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Seed stale data, then exercise CLI startup, fresh reading, reporting, and shutdown."""
+    """Exercise the real preview lifecycle and check that the next incremental run is still due."""
     config = create_test_app_config(logs_base_dir=str(tmp_path), apple_scripts_dir=str(tmp_path))
     config.year_retrieval.enabled = True
     config.analytics.enabled = True
@@ -266,35 +274,60 @@ async def test_fresh_preview_writes_only_report_from_live_music(
     config.caching.library_snapshot.cache_file = str(snapshot_path)
     logger = logging.getLogger(__name__)
 
-    stale_track = TrackDict(id="0011223344556677", name="Old track", artist="Artist", album="Old album", year="1995")
+    now = datetime.now(UTC)
+    live_year = str(now.year)
+    cached_track = TrackDict(
+        id="0011223344556677", name="Old track", artist="Artist", album="Cached album", year=live_year, track_status="prerelease"
+    )
     cache = CacheOrchestrator(config, logger)
     await cache.initialize()
     try:
-        await cache.set_async("tracks_Artist", [stale_track])
+        await cache.set_async("tracks_Artist", [cached_track])
         await cache.store_album_year("Artist", "Live album", "1995")
         await cache.set_cached_api_result("Artist", "Live album", source="musicbrainz", records=[release_record()])
         await cache.save_cache()
     finally:
         await cache.shutdown()
     snapshot = LibrarySnapshotService(config, logger)
-    await snapshot.save_snapshot([stale_track])
-    snapshot_path.with_suffix(".json.gz").write_bytes(b"Alternate format from a previous run")
+    await snapshot.save_snapshot([cached_track])
+    alternate_snapshot = snapshot_path.with_suffix(".json.gz")
+    alternate_snapshot.write_bytes(b"Alternate format from a previous run")
     queue = PendingVerificationService(config, logger, logger)
     await queue.mark_for_verification("Seed artist", "Seed album")
     main_log = tmp_path / "main/main.log"
     main_log.parent.mkdir(parents=True, exist_ok=True)
     main_log.write_text("Previous live run\n", encoding="utf-8")
+    marker = Path(IncrementalRunTracker(config).get_last_run_file_path())
+    marker.write_text((now - timedelta(days=1)).isoformat(), encoding="utf-8")
     before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
+    verifier = DatabaseVerifier(
+        ap_client=Mock(spec=AppleScriptClientProtocol),
+        config=config,
+        analytics=Mock(),
+        console_logger=logger,
+        error_logger=logger,
+        db_verify_logger=logger,
+    )
+    assert await verifier.can_run_incremental()
 
     live_id = "1122334455667788"
-    live_year = str(datetime.now(UTC).year)
+    date_added = now.strftime("%Y-%m-%d %H:%M:%S")
     output = FIELD_SEPARATOR.join(
-        [live_id, "Live track", "Artist", "Artist", "Live album", "Rock", "2020-01-01", "", "prerelease", live_year, "", ""],
+        [live_id, "Live track", "Artist", "Artist", "Live album", "Rock", date_added, "", "prerelease", live_year, "", ""],
     )
     external_api = Mock(spec=ExternalApiOrchestrator)
     external_api.get_album_year = AsyncMock(return_value=(None, False, 0, {}))
     config_path = str(tmp_path / "test.yaml")
-    args = CLI().parse_args(["--config", config_path, "--dry-run", "--fresh", *command])
+    args = CLI().parse_args(["--config", config_path, "--dry-run", *flags])
+    attempted_deletions: list[Path] = []
+    unlink = Path.unlink
+
+    def preserve_alternate(path: Path, *, missing_ok: bool = False) -> None:
+        """Observe startup cleanup while preserving the alternate snapshot fixture."""
+        if path == alternate_snapshot:
+            attempted_deletions.append(path)
+        else:
+            unlink(path, missing_ok=missing_ok)
 
     with (
         caplog.at_level(logging.INFO, logger=logger.name),
@@ -310,6 +343,7 @@ async def test_fresh_preview_writes_only_report_from_live_music(
         patch.object(AppleScriptClient, "fetch_all_track_states", return_value={live_id: TrackState(live_year, "prerelease")}),
         patch.object(DatabaseVerifier, "should_auto_verify", return_value=False),
         patch.object(PendingVerificationService, "should_auto_verify", return_value=False),
+        patch.object(Path, "unlink", autospec=True, side_effect=preserve_alternate),
     ):
         if music_running:
             await main.main_async()
@@ -319,6 +353,8 @@ async def test_fresh_preview_writes_only_report_from_live_music(
             assert exit_info.value.code == 75
 
     report = tmp_path / "preview.json"
+    assert await verifier.can_run_incremental()
+    assert not attempted_deletions
     assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file() and path != report} == before
     assert "Analytics HTML report generated" not in caplog.text
     if not music_running:
@@ -326,17 +362,22 @@ async def test_fresh_preview_writes_only_report_from_live_music(
         assert not report.exists()
         return
 
-    assert any(call.args[0] == FETCH_TRACKS for call in read_music.await_args_list)
+    if expected_album == "Cached album":
+        read_music.assert_not_awaited()
+    else:
+        assert any(call.args[0] == FETCH_TRACKS for call in read_music.await_args_list)
     actions = json.loads(report.read_bytes())
-    assert [(action["artist"], action["album"]) for action in actions if action["action"] == "mark_for_verification"] == [("Artist", "Live album")]
+    assert [(action["artist"], action["album"]) for action in actions if action["action"] == "mark_for_verification"] == [("Artist", expected_album)]
 
 
-async def test_fresh_preview_refuses_key_rotation(tmp_path: Path) -> None:
+@pytest.mark.parametrize("flags", [[], ["--fresh"]], ids=["ordinary", "fresh"])
+@pytest.mark.parametrize("command", ["rotate_keys", "rotate-keys"])
+async def test_preview_refuses_key_rotation(tmp_path: Path, flags: list[str], command: str) -> None:
     """Keep a command with no simulation from writing during the preview."""
     orchestrator = _make_orchestrator(tmp_path, "preview.json")
-    args = CLI().parse_args(["--dry-run", "--fresh", "rotate_keys"])
+    args = CLI().parse_args(["--dry-run", *flags, command])
     with patch.object(Orchestrator, "_run_rotate_encryption_keys") as rotate:
-        with pytest.raises(ValueError, match="Key rotation cannot run with --dry-run --fresh"):
+        with pytest.raises(ValueError, match="Key rotation cannot run with --dry-run"):
             await orchestrator.run_command(args)
         rotate.assert_not_called()
     assert not (tmp_path / "preview.json").exists()
@@ -355,7 +396,8 @@ async def test_fresh_preview_requires_an_isolated_cache(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("command", ["revert_years", "restore_release_years", "lock_year"])
-async def test_fresh_preview_reports_year_locks_without_writing_them(tmp_path: Path, command: str) -> None:
+@pytest.mark.parametrize("fresh", [False, True], ids=["ordinary", "fresh"])
+async def test_preview_reports_year_locks_without_writing_them(tmp_path: Path, command: str, fresh: bool) -> None:
     config = create_test_app_config(logs_base_dir=str(tmp_path))
     logger = logging.getLogger(__name__)
     locks = YearLockService(config, logger, logger)
@@ -366,7 +408,7 @@ async def test_fresh_preview_reports_year_locks_without_writing_them(tmp_path: P
     report_path.write_text("change_type,artist,album,track_name,year_before_mgu\nyear,Artist,Album,Track,2004\n", encoding="utf-8")
     before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
     preview = tmp_path / "preview.json"
-    orchestrator = _make_orchestrator(tmp_path, preview.name, year_locks=locks, fresh_preview=True)
+    orchestrator = _make_orchestrator(tmp_path, preview.name, year_locks=locks, fresh_preview=fresh)
     orchestrator.config.logging.changes_report_file = "csv/changes_report.csv"
     track = TrackDict(
         id="AABBCCDDEEFF0011", name="Track", artist="Artist", album="Album", year="2010", release_year="2004", track_status="subscription"
@@ -375,7 +417,8 @@ async def test_fresh_preview_reports_year_locks_without_writing_them(tmp_path: P
         timestamp="2026-01-01T00:00:00Z", change_type="year_update", track_id=track.id, artist="Artist", album_name="Album", year_set_by_mgu="2004"
     )
     year_flag = ["--year", "2004"] if command == "lock_year" else []
-    args = CLI().parse_args(["--dry-run", "--fresh", command, "--artist", "Artist", "--album", "Album", *year_flag])
+    flags = ["--fresh"] if fresh else []
+    args = CLI().parse_args(["--dry-run", *flags, command, "--artist", "Artist", "--album", "Album", *year_flag])
     with (
         patch.object(TrackProcessor, "fetch_tracks_async", return_value=[track]),
         patch.object(YearRetriever, "write_album_year", return_value=([track.copy(year="2004")], [change])),

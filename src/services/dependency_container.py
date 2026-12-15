@@ -115,7 +115,7 @@ class DependencyContainer:
 
     @property
     def fresh_preview(self) -> bool:
-        """Whether to use temporary state and save only the preview report."""
+        """Whether a dry run starts without loading caches or using the snapshot."""
         return self._fresh_preview
 
     @property
@@ -375,7 +375,7 @@ class DependencyContainer:
 
         # Initialize services in the correct order
         services: list[tuple[InitializableService | None, str]] = [
-            (None if self._fresh_preview else self._library_snapshot_service, "Library Snapshot Service"),
+            (None if self._dry_run else self._library_snapshot_service, "Library Snapshot Service"),
             (None if self._fresh_preview else self._cache_service, "Cache Service"),
             (self._pending_verification_service, "Pending Verification Service"),
             (self._year_lock_service, "Year Lock Service"),
@@ -444,7 +444,7 @@ class DependencyContainer:
         # 2. THEN: Save and shutdown cache
         if self._cache_service is not None:
             try:
-                if not self._fresh_preview:
+                if not self._dry_run:
                     await self._cache_service.save_all_to_disk()
                     self._console_logger.debug("Cache saved successfully")
             except (OSError, TypeError, ValueError, RuntimeError) as e:

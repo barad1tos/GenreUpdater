@@ -274,7 +274,10 @@ class DatabaseVerifier:
         return False
 
     async def update_last_incremental_run(self) -> None:
-        """Update the timestamp of the last incremental run."""
+        """Record the last live incremental run."""
+        if self.dry_run:
+            return
+
         tracker = IncrementalRunTracker(self.config)
         await tracker.update_last_run_timestamp()
 
