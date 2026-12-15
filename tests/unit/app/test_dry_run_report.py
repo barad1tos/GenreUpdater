@@ -340,11 +340,12 @@ async def test_pending_report_retries_without_another_lookup(tmp_path: Path, cap
     orchestrator = _make_orchestrator(tmp_path, "preview.json", dry_run=False)
     config = orchestrator.config
     config.reporting.min_attempts_for_report = 2
-    config.pending_verification.auto_verify_days = 1
+    config.pending_verification.auto_verify_days = 14
     pending = orchestrator.deps.pending_verification_service
     with patch("services.pending_verification.datetime", wraps=datetime) as clock:
         clock.now.return_value = datetime.now(UTC) - timedelta(days=60)
         await pending.mark_for_verification("Checked artist", "Checked album")
+    await pending.mark_for_verification("Next artist", "Next album", reason="prerelease", recheck_days=1)
     report = tmp_path / config.reporting.problematic_albums_path
     report.parent.mkdir(parents=True)
     previous_report = b"Previous report\n"
@@ -386,8 +387,14 @@ async def test_pending_report_retries_without_another_lookup(tmp_path: Path, cap
 
         assert await orchestrator.run_command(CLI().parse_args([])) == 0
         assert report.stat().st_mtime_ns == report_mtime
+        lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False)
 
-    lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False)
+        with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.now(UTC) + timedelta(days=2)
+            assert await orchestrator.run_command(CLI().parse_args([])) == 0
+
+    assert lookup.await_count == 2
+    lookup.assert_awaited_with("Next artist", "Next album", update_pending=False)
 
 
 @pytest.mark.parametrize(

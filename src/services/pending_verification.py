@@ -44,6 +44,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import StringIO
 from pathlib import Path
+from shutil import copymode
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
@@ -957,17 +958,21 @@ class PendingVerificationService:
 
         report_entries.sort(key=lambda entry: entry.attempt_count, reverse=True)
         reported_at = datetime.now(UTC)
-        target = Path(report_path)
+        configured_path = Path(report_path)
 
         def _write_report() -> bool:
             """Replace the report only if its CSV contents have changed."""
+            target = configured_path.resolve()
             content = self._format_attempts_report(report_entries, reported_at)
-            if target.is_file() and target.read_bytes() == content:
+            has_report = target.is_file()
+            if has_report and target.read_bytes() == content:
                 return False
             target.parent.mkdir(parents=True, exist_ok=True)
             with TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as staging_dir:
                 staged = Path(staging_dir) / target.name
                 staged.write_bytes(content)
+                if has_report:
+                    copymode(target, staged)
                 staged.replace(target)
             return True
 

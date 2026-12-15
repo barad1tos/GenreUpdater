@@ -230,10 +230,12 @@ async def test_save_and_load_pending_albums(service: PendingVerificationService)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("linked", [False, True])
 async def test_generate_problematic_albums_report(
     service: PendingVerificationService,
+    linked: bool,
 ) -> None:
-    """Problematic album report should count qualifying entries."""
+    """Report qualifying entries while preserving an existing destination's path and access mode."""
     await initialize_service_without_io(service)
     key = service.generate_album_key("Artist", "Album")
     old_timestamp = datetime.now(UTC) - timedelta(days=120)
@@ -247,10 +249,18 @@ async def test_generate_problematic_albums_report(
     )
 
     report_path = Path(service.pending_file_path).with_name("report.csv")
+    target = report_path.with_name("linked-report.csv") if linked else report_path
+    target.write_bytes(b"Previous report\n")
+    target.chmod(0o600)
+    if linked:
+        report_path.symlink_to(target.name)
+
     count = await service.generate_problematic_albums_report(min_attempts=2, report_path=str(report_path))
 
     assert count == 1
-    with report_path.open(encoding="utf-8", newline="") as stream:
+    assert report_path.is_symlink() == linked
+    assert target.stat().st_mode & 0o777 == 0o600
+    with target.open(encoding="utf-8", newline="") as stream:
         (row,) = csv.DictReader(stream, strict=True)
     assert (row["Album"], row["Total Attempts"]) == ("Album", "2")
 
