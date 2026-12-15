@@ -6,12 +6,47 @@ import pytest
 
 from core.models.normalization import search_names
 from core.models.track_models import ScoringConfig
+from services.api.api_base import ScoredRelease
+from services.api.year_score_resolver import YearScoreResolver
 from services.api.year_scoring import (
     ArtistContext,
     ArtistPeriodContext,
     ReleaseScorer,
     create_release_scorer,
 )
+from tests.factories import release_record
+
+
+def test_exact_single_beats_promo_with_a_partial_title() -> None:
+    """An explicit catalog date cannot make a loose promo match the requested release."""
+    weights = ReleaseScorer().scoring_config.model_copy(
+        update={"source_mb_bonus": 25, "source_itunes_bonus": -10, "album_substring_penalty": -5},
+    )
+    scorer = ReleaseScorer(scoring_config=weights)
+    scorer.current_year = 2026
+    promo = release_record(
+        artist="Zwyntar",
+        title="Земля = Earth",
+        year="2020",
+        album_type="Single",
+        releasegroup_first_date="2020-04-01",
+        status="Promotion",
+    )
+    single = release_record(artist="Zwyntar", title="Земля - Single", year="2026", source="itunes")
+    resolver = YearScoreResolver(
+        console_logger=MagicMock(),
+        current_year=2026,
+        min_valid_year=1900,
+        definitive_score_threshold=50,
+        definitive_score_diff=15,
+    )
+    candidates = [
+        ScoredRelease(**record, score=scorer.score_original_release(dict(record), "Zwyntar", "Земля", artist_context=ArtistContext()))
+        for record in (promo, single)
+    ]
+    year, _, _ = resolver.select_best_year(resolver.aggregate_year_scores(candidates), candidates, existing_year="2020")
+
+    assert year == "2026"
 
 
 class TestArtistPeriodContext:
@@ -844,26 +879,25 @@ class TestScoringBranchCoverage:
         assert isinstance(score, int)
 
 
-class _FailingSplitForScoring(str):
-    """String subclass whose split() raises TypeError for testing defensive except."""
-
-    def split(self, *_args: object, **_kwargs: object) -> list[str]:
-        raise TypeError("simulated split failure")
-
-
 class TestExtractRgFirstYearDebugLog:
     """Cover the except (IndexError, ValueError, TypeError) branch in _extract_rg_first_year."""
 
-    def test_logs_debug_on_type_error_and_returns_none(self) -> None:
-        """TypeError during year extraction triggers console_logger.debug and returns None."""
+    def test_logs_type_error_and_scores_without_first_date(self) -> None:
+        """A failing date split is logged and leaves the release score without a group date."""
         mock_logger = MagicMock()
         scorer = ReleaseScorer(console_logger=mock_logger)
+        release = dict(release_record())
+        context = ArtistContext()
+        date_without_split = MagicMock(spec=str)
+        date_without_split.__len__.return_value = len("2020-01-01")
+        date_without_split.split.side_effect = TypeError("simulated split failure")
+        score_without_date = scorer.score_original_release(release, "Artist", "Album", artist_context=context)
 
-        result = scorer._extract_rg_first_year(_FailingSplitForScoring("2020-01-01"))
+        score = scorer.score_original_release({**release, "releasegroup_first_date": date_without_split}, "Artist", "Album", artist_context=context)
 
-        assert result is None
-        mock_logger.debug.assert_called_once()
-        assert "Failed to extract RG first year" in mock_logger.debug.call_args[0][0]
+        assert score == score_without_date
+        date_without_split.split.assert_called_once_with("-", maxsplit=1)
+        assert any("Failed to extract RG first year" in call.args[0] for call in mock_logger.debug.call_args_list)
 
 
 class TestCountryScore:

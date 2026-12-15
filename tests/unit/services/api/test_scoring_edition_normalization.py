@@ -265,6 +265,121 @@ class TestAlbumMatchWithEditionNormalization:
         assert score_without_suffix > score_with_suffix
 
 
+class TestReleaseTypeMatching:
+    """Exercise release kinds through the scorer's public entry point."""
+
+    @pytest.mark.parametrize("release_kind", ["Single", "EP"])
+    def test_itunes_collection_matches_explicit_release_kind(self, release_kind: str) -> None:
+        """An iTunes kind suffix identifies the release even when collectionType says Album."""
+        scorer = ReleaseScorer()
+        target = f"Beacon - {release_kind}"
+        record = {
+            "title": target,
+            "artist": "North",
+            "year": "2019",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        same_kind = scorer.score_original_release(record, "North", target, artist_context=ArtistContext())
+        other_kind = scorer.score_original_release(
+            {**record, "title": "Beacon", "source": "musicbrainz", "releasegroup_first_date": "2018"},
+            "North",
+            target,
+            artist_context=ArtistContext(),
+        )
+
+        assert same_kind > 0
+        assert other_kind == 0
+
+    @pytest.mark.parametrize("release_kind", ["Single", "EP"])
+    def test_short_release_cannot_supply_the_year_of_an_identified_album(self, release_kind: str) -> None:
+        """A name match cannot promote a known short release above the requested album."""
+        scorer = ReleaseScorer(remaster_keywords=["remaster"])
+        record = {
+            "title": f"Beacon (Remastered) - {release_kind}",
+            "artist": "North",
+            "year": "2020",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        score = scorer.score_original_release(record, "North", "Beacon - Album", artist_context=ArtistContext())
+
+        assert score == 0
+
+    @pytest.mark.parametrize(
+        ("format_details", "can_match"),
+        [
+            ('Vinyl (7", Single)', False),
+            ("Vinyl (LP, Album, Single Sided)", True),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', True),
+        ],
+    )
+    def test_discogs_format_distinguishes_same_name_releases(self, format_details: str, *, can_match: bool) -> None:
+        """A Discogs release entity can name a known format or an ambiguous multi-format set."""
+        record = {
+            "title": "Beacon",
+            "artist": "North",
+            "year": "2019",
+            "album_type": "release",
+            "format": format_details,
+            "source": "discogs",
+        }
+        score = ReleaseScorer().score_original_release(record, "North", "Beacon - Album", artist_context=ArtistContext())
+
+        assert (score > 0) == can_match
+
+    def test_matching_remaster_retains_its_reissue_penalty(self) -> None:
+        """Normalizing an edition preserves its separate reissue evidence and matching release kind."""
+        scorer = ReleaseScorer(remaster_keywords=["remaster"], reissue_keywords=["remaster"])
+        original = {
+            "title": "Beacon - EP",
+            "artist": "North",
+            "year": "2019",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        remaster = {**original, "title": "Beacon (Remastered) - EP", "year": "2021"}
+        original_score = scorer.score_original_release(original, "North", "Beacon - EP", artist_context=ArtistContext())
+        remaster_score = scorer.score_original_release(remaster, "North", "Beacon - EP", artist_context=ArtistContext())
+
+        assert remaster_score > 0
+        assert remaster_score == original_score + scorer.scoring_config.reissue_penalty
+
+    def test_an_untagged_title_keeps_existing_album_preference(self) -> None:
+        """An older EP with the same name must retain its short-release penalty."""
+        scorer = ReleaseScorer()
+        context = ArtistContext(period={"start_year": 2012})
+        candidate = {
+            "title": "North",
+            "artist": "North",
+            "source": "musicbrainz",
+            "status": "Official",
+        }
+        album = {**candidate, "year": "2026", "album_type": "Album", "releasegroup_first_date": "2026-01-01"}
+        ep = {**candidate, "year": "2013", "album_type": "EP", "releasegroup_first_date": "2013-01-01"}
+        scorer.current_year = 2026
+
+        assert scorer.score_original_release(album, "North", "North", artist_context=context) > scorer.score_original_release(
+            ep, "North", "North", artist_context=context
+        )
+
+    def test_type_suffix_does_not_strengthen_a_loose_artist_match(self) -> None:
+        """An ambiguous target retains the original treatment of a collaboration record."""
+        scorer = ReleaseScorer()
+        record = {
+            "title": "Beacon - Single",
+            "artist": "North & South",
+            "year": "2021",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        plain_title = {**record, "title": "Beacon - Edition"}
+        score = scorer.score_original_release(record, "North", "Beacon", artist_context=ArtistContext())
+        comparison = scorer.score_original_release(plain_title, "North", "Beacon", artist_context=ArtistContext())
+
+        assert score == comparison
+
+
 class TestArtistMismatchPenalty:
     """Tests for artist mismatch penalty in scoring."""
 
