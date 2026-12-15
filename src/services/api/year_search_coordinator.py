@@ -14,7 +14,7 @@ from core.debug_utils import debug
 from core.models.protocols import YearLookupUnavailableError
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
-from services.api.request_executor import ApiRequestError
+from services.api.request_executor import ApiRequestError, refreshing_provider_cache
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -371,11 +371,12 @@ class YearSearchCoordinator:
             if is_discogs and self._discogs_rejected:
                 # Queued before the token was rejected; sending it now would only be refused again
                 return []
-            cached = await self.cache_service.get_cached_api_result(artist_norm, album_norm, source)
+            refresh = refreshing_provider_cache()
+            cached = None if refresh else await self.cache_service.get_cached_api_result(artist_norm, album_norm, source)
             if cached is not None and cached.api_response is not None:
                 records: list[ReleaseRecord] = cached.api_response["records"]
             else:
-                if source == _ITUNES_LOOKUP_CACHE:
+                if source == _ITUNES_LOOKUP_CACHE and not refresh:
                     previous = await self.cache_service.get_cached_api_result(artist_norm, album_norm, "itunes")
                     if (
                         previous is not None

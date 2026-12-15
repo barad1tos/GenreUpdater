@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from app.features.verify.database_verifier import DatabaseVerifier
 from app.genre_update import GenreUpdateService
+from app.pending_schedule import PendingSchedule
 from app.pipeline_snapshot import PipelineSnapshotManager
 from app.track_cleaning import TrackCleaningService
 from app.year_update import YearUpdateService
@@ -37,6 +38,7 @@ from metrics.change_reports import (
     sync_track_list_with_current,
 )
 from metrics.pending_reports import PendingReports
+from services.api.request_executor import refresh_provider_cache
 from services.apple.applescript_executor import inherit_script_lock
 
 if TYPE_CHECKING:
@@ -511,33 +513,82 @@ class MusicUpdater:
             self.console_logger.info("Deferred %d pending albums with separately edited years during recovery", len(outside_edits))
         return outside_edits
 
+    async def run_scheduled_pending(self, revision: str) -> bool:
+        """Run pending verification as its own LaunchAgent invocation when needed.
+
+        Args:
+            revision: The deployed year search revision.
+
+        Returns:
+            Whether this launch was used to process the pending queue.
+        """
+        with self.pending_reports.lock_writes() as descriptor:
+            if descriptor is None:
+                return False
+            queue = self.deps.pending_verification_service
+            entries = await queue.get_all_pending_albums()
+            schedule = PendingSchedule.open(self.pending_reports.schedule_path, revision, entries)
+            recovering = self.pending_reports.has_unfinished_writes()
+            if schedule.take_main_turn():
+                self.console_logger.info("LaunchAgent selected the main pipeline after pending verification")
+                return False
+            due, _ = await queue.get_verification_batch()
+            candidates = schedule.select(entries, due)
+            if not candidates and not recovering:
+                self.console_logger.info("LaunchAgent found no pending albums due for verification")
+                return False
+            if not self.pending_reports.retry():
+                return False
+            schedule.start_pending()
+            self.console_logger.info("LaunchAgent selected pending verification (%d eligible albums, recovery=%s)", len(candidates), recovering)
+            await self._run_locked_pending(False, descriptor, selection=(candidates, len(entries)), schedule=schedule)
+            return True
+
     async def run_verify_pending(self, _force: bool = False) -> None:
         """Re-verify albums that are pending year verification.
 
+        Interrupted writes must be recovered before starting a live verification.
+
         Args:
             _force: Recheck pending albums before their scheduled date
-
-        Raises:
-            RuntimeError: If interrupted pending writes cannot be recovered before verification
 
         """
         if self.deps.dry_run:
             await self._run_verify_pending(_force, None, set())
             return
         with self.pending_reports.lock_writes() as descriptor:
-            if descriptor is None or not self.pending_reports.retry():
-                return
-            outside_edits = await self._recover_pending_writes()
-            if outside_edits is None:
-                msg = "Pending year verification stopped because interrupted writes could not be recovered"
-                raise RuntimeError(msg)
-            with inherit_script_lock(descriptor):
-                await self._run_verify_pending(_force, self.pending_reports.new_journal(), outside_edits)
+            if descriptor is not None and self.pending_reports.retry():
+                await self._run_locked_pending(_force, descriptor)
 
-    async def _run_verify_pending(self, force: bool, journal: PendingWriteJournal | None, outside_edits: set[tuple[str, str]]) -> None:
+    async def _run_locked_pending(
+        self,
+        force: bool,
+        descriptor: int,
+        *,
+        selection: tuple[list[PendingAlbumEntry], int] | None = None,
+        schedule: PendingSchedule | None = None,
+    ) -> None:
+        """Recover prior writes and run verification under the inherited lock."""
+        outside_edits = await self._recover_pending_writes()
+        if outside_edits is None:
+            msg = "Pending year verification stopped because interrupted writes could not be recovered"
+            raise RuntimeError(msg)
+        with inherit_script_lock(descriptor):
+            await self._run_verify_pending(force, self.pending_reports.new_journal(), outside_edits, selection=selection, schedule=schedule)
+
+    async def _run_verify_pending(
+        self,
+        force: bool,
+        journal: PendingWriteJournal | None,
+        outside_edits: set[tuple[str, str]],
+        *,
+        selection: tuple[list[PendingAlbumEntry], int] | None = None,
+        schedule: PendingSchedule | None = None,
+    ) -> None:
+        """Verify either the selected scheduled batch or the ordinary CLI batch."""
         start_time = time.time()
         pending_verification = self.deps.pending_verification_service
-        candidates, pending_count = await pending_verification.get_verification_batch(force=force)
+        candidates, pending_count = selection if selection is not None else await pending_verification.get_verification_batch(force=force)
         albums_to_verify = [entry for entry in candidates if (entry.artist, entry.album) not in outside_edits]
         skipped_count = pending_count - len(albums_to_verify)
 
@@ -554,7 +605,7 @@ class MusicUpdater:
             await self._refresh_pending_attempts_report()
             return
 
-        selection_label = "forced" if force else "due"
+        selection_label = "scheduled" if schedule is not None else "forced" if force else "due"
         self.console_logger.info(
             "%s %s | %s: %s (skipped: %s)",
             LogFormat.label("PENDING"),
@@ -575,7 +626,14 @@ class MusicUpdater:
                     deferred_count += 1
                     continue
                 try:
-                    year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
+                    refresh_records = schedule is not None and schedule.is_early_retry(entry)
+                    refresh_context = refresh_provider_cache() if refresh_records else nullcontext()
+                    with refresh_context:
+                        if refresh_records:
+                            self.console_logger.info(
+                                "Retrying pending year search early for '%s - %s' after a search release", entry.artist, entry.album
+                            )
+                        year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
                 except YearLookupFailedError:
                     # The lookup failed: a failed check, logged by the orchestrator; the entry waits for its next turn
                     failed_count += 1
@@ -584,6 +642,8 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
+                if refresh_records and schedule is not None:
+                    schedule.finish_early_retry(entry)
                 result = await self._verify_single_pending_album(entry, year_str, journal)
                 if result == "prerelease":
                     await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry, count_attempt=False, strict=True)

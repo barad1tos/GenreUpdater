@@ -28,8 +28,13 @@ if TYPE_CHECKING:
 _CHANGES = TypeAdapter(list[ChangeLogEntry])
 
 
-def _replace_durable(path: Path, data: bytes) -> None:
-    """Publish a complete file only after its contents have been flushed."""
+def replace_durable(path: Path, data: bytes) -> None:
+    """Publish a complete file only after its contents have been flushed.
+
+    Args:
+        path: Destination in an existing directory.
+        data: Complete contents to publish.
+    """
     with TemporaryDirectory(dir=path.parent) as temporary_dir:
         temporary = Path(temporary_dir) / path.name
         with temporary.open("wb") as handle:
@@ -55,7 +60,7 @@ class PendingWriteJournal:
     state: PendingWriteState
 
     def _persist(self, state: PendingWriteState) -> None:
-        _replace_durable(self.path, state.model_dump_json().encode())
+        replace_durable(self.path, state.model_dump_json().encode())
         self.state = state
 
     def prepare(self, changes: list[ChangeLogEntry]) -> None:
@@ -118,6 +123,11 @@ class PendingReports:
     def _staging_dir(self) -> Path:
         return Path(self.config.logs_base_dir) / "pending_reports"
 
+    @property
+    def schedule_path(self) -> Path:
+        """Locate the LaunchAgent scheduler state alongside its recovery journals."""
+        return self._staging_dir / "schedule.json"
+
     @contextmanager
     def lock_writes(self) -> Generator[int | None]:
         """Prevent a second verification from recovering an active writer."""
@@ -143,6 +153,10 @@ class PendingReports:
         except FileNotFoundError:
             return []
 
+    def has_unfinished_writes(self) -> bool:
+        """Return whether a prior run left a pending write journal or staged report."""
+        return bool(self.journal_paths() or self._staged_paths())
+
     @staticmethod
     def load_journal(path: Path) -> PendingWriteJournal:
         """Load an unfinished journal without overwriting unreadable data."""
@@ -151,20 +165,25 @@ class PendingReports:
     def save(self, changes: list[ChangeLogEntry], *, journal: PendingWriteJournal) -> bool:
         """Stage acknowledged changes and try to export their CSV."""
         staged = journal.path.with_suffix(".json")
-        _replace_durable(staged, _CHANGES.dump_json(changes))
+        replace_durable(staged, _CHANGES.dump_json(changes))
         return self._export(staged)
 
     def retry(self) -> bool:
         """Export previously staged changes before the next pending verification."""
         try:
-            staged_reports = sorted(path for path in self._staging_dir.iterdir() if path.match("changes_pending_*.json"))
-        except FileNotFoundError:
-            return True
+            staged_reports = self._staged_paths()
         except OSError:
             self.error_logger.exception("Cannot read pending report staging directory %s", self._staging_dir)
             return False
 
         return all(self._export(staged) for staged in staged_reports)
+
+    def _staged_paths(self) -> list[Path]:
+        """Find CSV reports awaiting export in run order."""
+        try:
+            return sorted(path for path in self._staging_dir.iterdir() if path.match("changes_pending_*.json"))
+        except FileNotFoundError:
+            return []
 
     def _export(self, staged: Path) -> bool:
         """Publish a report under its stable name, then discard its staging copy."""
