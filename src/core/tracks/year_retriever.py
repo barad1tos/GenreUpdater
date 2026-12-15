@@ -235,7 +235,7 @@ class YearRetriever:
             # Generate report for problematic albums
             min_attempts = int(self.config.reporting.min_attempts_for_report)
             problematic_count = await self.pending_verification.generate_problematic_albums_report(min_attempts=min_attempts)
-            if problematic_count > 0:
+            if problematic_count is not None and problematic_count > 0:
                 self.console_logger.warning(
                     "Found %d albums that failed to get year after %d+ attempts",
                     problematic_count,

@@ -42,7 +42,9 @@ from collections.abc import Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 from pathlib import Path
+from shutil import copymode
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
@@ -68,7 +70,6 @@ ErrorCallback = Callable[[str], None]
 type PendingQueue = dict[str, PendingAlbumEntry]
 
 
-# noinspection PyTypeChecker
 class PendingVerificationService:
     """Service to track albums needing future verification of their release year.
 
@@ -928,7 +929,7 @@ class PendingVerificationService:
         self,
         min_attempts: int = 3,
         report_path: str | None = None,
-    ) -> int:
+    ) -> int | None:
         """Count pending albums with enough attempts and export them during a live run.
 
         The queue stores the latest attempt date. For multiple attempts the
@@ -939,7 +940,7 @@ class PendingVerificationService:
             report_path: Path to save the report (uses config default if None)
 
         Returns:
-            Number of problematic albums found
+            Number of problematic albums found, or None if the report could not be saved.
 
         """
         async with self._lock:
@@ -957,62 +958,61 @@ class PendingVerificationService:
 
         report_entries.sort(key=lambda entry: entry.attempt_count, reverse=True)
         reported_at = datetime.now(UTC)
+        configured_path = Path(report_path)
 
-        # Generate report
+        def _write_report() -> bool:
+            """Replace the report only if its CSV contents have changed."""
+            target = configured_path.resolve()
+            content = self._format_attempts_report(report_entries, reported_at)
+            has_report = target.is_file()
+            if has_report and target.read_bytes() == content:
+                return False
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as staging_dir:
+                staged = Path(staging_dir) / target.name
+                staged.write_bytes(content)
+                if has_report:
+                    copymode(target, staged)
+                staged.replace(target)
+            return True
+
         try:
-            Path(report_path).parent.mkdir(parents=True, exist_ok=True)
-
-            # Use run_in_executor for async file operation
-            loop = asyncio.get_running_loop()
-
-            def _write_report() -> None:
-                with Path(report_path).open("w", newline="", encoding="utf-8") as f:
-                    writer = csv.writer(f)
-                    writer.writerow(
-                        [
-                            "Artist",
-                            "Album",
-                            "First Attempt",
-                            "Last Attempt",
-                            "Total Attempts",
-                            "Days Since First Attempt",
-                            "Status",
-                        ]
-                    )
-
-                    for album_entry in report_entries:
-                        last_attempt = album_entry.timestamp.strftime("%Y-%m-%d") if album_entry.attempt_count > 0 else ""
-                        first_attempt = last_attempt if album_entry.attempt_count == 1 else ""
-                        days_since_first = (reported_at - album_entry.timestamp).days if first_attempt else ""
-
-                        writer.writerow(
-                            [
-                                album_entry.artist,
-                                album_entry.album,
-                                first_attempt,
-                                last_attempt,
-                                album_entry.attempt_count,
-                                days_since_first,
-                                "Pending verification",
-                            ]
-                        )
-
-            await loop.run_in_executor(None, _write_report)
-
-            self.console_logger.info(
-                "Generated problematic albums report: %s (%d albums)",
+            written = await asyncio.to_thread(_write_report)
+        except (OSError, csv.Error):
+            self.error_logger.exception(
+                "Failed to save problematic albums report to %s (%d albums)",
                 report_path,
                 len(report_entries),
             )
+            return None
 
-            return len(report_entries)
+        if written:
+            self.console_logger.info("Generated problematic albums report: %s (%d albums)", report_path, len(report_entries))
+        return len(report_entries)
 
-        except (OSError, csv.Error) as e:
-            self.error_logger.exception(
-                "Failed to generate problematic albums report: %s",
-                e,
-            )
-            return 0
+    @staticmethod
+    def _format_attempts_report(entries: list[PendingAlbumEntry], reported_at: datetime) -> bytes:
+        """Render the configured report with the dates the queue can substantiate.
+
+        Args:
+            entries: Selected albums in report order.
+            reported_at: Time used to compute elapsed days.
+
+        Returns:
+            The CSV encoded as UTF-8.
+
+        """
+        with StringIO(newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["Artist", "Album", "First Attempt", "Last Attempt", "Total Attempts", "Days Since First Attempt", "Status"])
+            for entry in entries:
+                last_attempt = entry.timestamp.strftime("%Y-%m-%d") if entry.attempt_count > 0 else ""
+                first_attempt = last_attempt if entry.attempt_count == 1 else ""
+                days_since_first = (reported_at - entry.timestamp).days if first_attempt else ""
+                writer.writerow(
+                    [entry.artist, entry.album, first_attempt, last_attempt, entry.attempt_count, days_since_first, "Pending verification"]
+                )
+            return stream.getvalue().encode()
 
     async def should_auto_verify(self) -> bool:
         """Check if automatic pending verification should run.
