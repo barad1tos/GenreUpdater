@@ -307,14 +307,16 @@ class TestReleaseTypeMatching:
         assert score == 0
 
     @pytest.mark.parametrize(
-        ("format_details", "can_match"),
+        ("format_details", "target_kind", "can_match"),
         [
-            ('Vinyl (7", Single)', False),
-            ("Vinyl (LP, Album, Single Sided)", True),
-            ('Vinyl (LP, Album), Vinyl (7", Single)', True),
+            ('Vinyl (7", Single)', "Album", False),
+            ("Vinyl (LP, Album, Single Sided)", "Album", True),
+            ("Vinyl (LP, Album, Single Sided)", "Single", False),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', "Album", True),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', "Single", True),
         ],
     )
-    def test_discogs_format_distinguishes_same_name_releases(self, format_details: str, *, can_match: bool) -> None:
+    def test_discogs_format_distinguishes_same_name_releases(self, format_details: str, target_kind: str, *, can_match: bool) -> None:
         """A Discogs release entity can name a known format or an ambiguous multi-format set."""
         record = {
             "title": "Beacon",
@@ -324,9 +326,28 @@ class TestReleaseTypeMatching:
             "format": format_details,
             "source": "discogs",
         }
-        score = ReleaseScorer().score_original_release(record, "North", "Beacon - Album", artist_context=ArtistContext())
+        score = ReleaseScorer().score_original_release(record, "North", f"Beacon - {target_kind}", artist_context=ArtistContext())
 
         assert (score > 0) == can_match
+
+    @pytest.mark.parametrize("release_kind", ["EP", "Single"])
+    def test_exact_short_promo_keeps_group_first_date_bonus(self, release_kind: str) -> None:
+        """Only a loosely matched promo loses the benefit of its known group date."""
+        scorer = ReleaseScorer()
+        record = {
+            "title": "Beacon",
+            "artist": "North",
+            "year": "2019",
+            "album_type": release_kind,
+            "source": "musicbrainz",
+            "status": "Promotion",
+        }
+        target = f"Beacon - {release_kind}"
+        context = ArtistContext()
+        without_date = scorer.score_original_release(record, "North", target, artist_context=context)
+        with_date = scorer.score_original_release({**record, "releasegroup_first_date": "2019-04-01"}, "North", target, artist_context=context)
+
+        assert with_date - without_date == scorer.scoring_config.mb_release_group_match_bonus
 
     def test_matching_remaster_retains_its_reissue_penalty(self) -> None:
         """Normalizing an edition preserves its separate reissue evidence and matching release kind."""
