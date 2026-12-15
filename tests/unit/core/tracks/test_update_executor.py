@@ -13,6 +13,7 @@ from core.models.track_models import TrackDict
 from core.models.validators import SecurityValidationError, SecurityValidator
 from core.tracks.update_executor import TrackUpdateExecutor
 from tests.factories import create_test_app_config
+from tests.mocks.csv_mock import MockAnalytics
 
 if TYPE_CHECKING:
     from core.models.protocols import CacheServiceProtocol
@@ -99,7 +100,7 @@ def dry_run_executor(
         config=config,
         console_logger=logger,
         error_logger=error_logger,
-        analytics=cast(AnalyticsProtocol, cast(object, MagicMock())),
+        analytics=MockAnalytics(),
         dry_run=True,
     )
 
@@ -658,14 +659,32 @@ class TestUpdateArtistAsync:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_dry_run_mode(self, dry_run_executor: TrackUpdateExecutor) -> None:
-        """Test dry run mode records action."""
-        track = TrackDict(id="123", name="Track", artist="Old Artist", album="Album", genre="Rock", year="2020")
-        result = await dry_run_executor.update_artist_async(track, "New Artist")
-        assert result is True
-        actions = dry_run_executor.get_dry_run_actions()
-        assert len(actions) == 1
-        assert actions[0]["updates"]["artist"] == "New Artist"
+    @pytest.mark.parametrize(
+        ("album_artist", "update_album_artist", "expected_updates"),
+        [
+            ("Old Artist", True, {"artist": "New Artist", "album_artist": "New Artist"}),
+            ("New Artist", True, {"artist": "New Artist", "album_artist": "New Artist"}),
+            ("Other Artist", True, {"artist": "New Artist"}),
+            ("Old Artist", False, {"artist": "New Artist"}),
+            (None, True, {"artist": "New Artist"}),
+        ],
+    )
+    async def test_dry_run_records_artist_fields(
+        self,
+        dry_run_executor: TrackUpdateExecutor,
+        mock_ap_client: AsyncMock,
+        album_artist: str | None,
+        update_album_artist: bool,
+        expected_updates: dict[str, str],
+    ) -> None:
+        """Preview the same fields the live rename would write without changing the track."""
+        track = TrackDict(id="123", name="Track", artist="Old Artist", album="Album", album_artist=album_artist)
+
+        assert await dry_run_executor.update_artist_async(track, "New Artist", update_album_artist=update_album_artist)
+
+        assert dry_run_executor.get_dry_run_actions() == [{"action": "update_track", "track_id": "123", "updates": expected_updates}]
+        assert (track.artist, track.album_artist) == ("Old Artist", album_artist)
+        mock_ap_client.run_script.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_update_album_artist_when_matches(self, executor: TrackUpdateExecutor, mock_ap_client: AsyncMock) -> None:

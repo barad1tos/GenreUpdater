@@ -27,6 +27,7 @@ from core.models.protocols import AppleScriptClientProtocol
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.retry_handler import DatabaseRetryHandler
 from core.run_tracking import IncrementalRunTracker
+from core.tracks.genre_manager import GenreManager
 from core.tracks.track_processor import TrackProcessor
 from core.tracks.track_delta import FIELD_SEPARATOR, TrackState
 from core.tracks.year_retriever import YearRetriever
@@ -38,6 +39,7 @@ from services.dependency_container import DependencyContainer
 from services.pending_verification import PendingVerificationService
 from services.year_locks import YearLockService
 from tests.factories import create_test_app_config, release_record
+from tests.mocks.csv_mock import MockAnalytics
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -50,13 +52,23 @@ def _mock_music_library() -> Iterator[None]:
 
 
 def _make_orchestrator(
-    logs_dir: Path, report_file: str, *, dry_run: bool = True, year_locks: YearLockService | None = None, fresh_preview: bool = False
+    logs_dir: Path,
+    report_file: str,
+    *,
+    dry_run: bool = True,
+    year_locks: YearLockService | None = None,
+    fresh_preview: bool = False,
+    rename_config: Path | None = None,
 ) -> Orchestrator:
     config = create_test_app_config(logs_base_dir=str(logs_dir))
     config.logging.dry_run_report_file = report_file
+    if rename_config is not None:
+        config.artist_renamer.config_path = str(rename_config)
     logger = logging.getLogger(__name__)
     client = Mock(spec=AppleScriptClientProtocol)
-    deps = Mock(app_config=config, console_logger=logger, error_logger=logger, dry_run=dry_run, fresh_preview=fresh_preview)
+    deps = Mock(
+        app_config=config, console_logger=logger, error_logger=logger, analytics=MockAnalytics(), dry_run=dry_run, fresh_preview=fresh_preview
+    )
     deps.cache_service.clear = AsyncMock()
     deps.retry_handler = DatabaseRetryHandler(logger)
     deps.ap_client = DryRunAppleScriptClient(client, config, logger, logger) if dry_run else client
@@ -100,6 +112,26 @@ async def test_dry_run_writes_escaped_html_after_dispatch(tmp_path: Path) -> Non
     assert "update_track" in report
     assert "remove_invalid_tracks" in report
     assert "update_property.applescript" in report
+
+
+async def test_dry_run_reports_both_artist_fields(tmp_path: Path) -> None:
+    """Run the configured renamer through CLI dispatch and read the promised fields from the report."""
+    rename_config = tmp_path / "renames.yaml"
+    rename_config.write_text("Old Artist: New Artist\n", encoding="utf-8")
+    orchestrator = _make_orchestrator(tmp_path, "preview.json", rename_config=rename_config)
+    dry_client = orchestrator.deps.ap_client
+    assert isinstance(dry_client, DryRunAppleScriptClient)
+    track = TrackDict(id="AABBCCDDEEFF0011", name="Track", artist="Old Artist", album="Album", album_artist="Old Artist", track_status="purchased")
+
+    with (
+        patch.object(TrackProcessor, "fetch_tracks_async", return_value=[track]),
+        patch.object(GenreManager, "update_genres_by_artist_async", new_callable=AsyncMock),
+    ):
+        assert await orchestrator.run_command(CLI().parse_args(["--dry-run", "genres", "--artist", "Old Artist"])) == 0
+
+    (action,) = json.loads((tmp_path / "preview.json").read_text(encoding="utf-8"))
+    assert action == {"action": "update_track", "track_id": track.id, "updates": {"artist": "New Artist", "album_artist": "New Artist"}}
+    assert dry_client.get_actions() == []
 
 
 @pytest.mark.parametrize("extension", ["json", "csv"])

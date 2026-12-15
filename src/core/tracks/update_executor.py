@@ -289,14 +289,18 @@ class TrackUpdateExecutor:
         if sanitized_year:
             updates["year"] = sanitized_year
 
+        return self._record_dry_run_update(sanitized_track_id, updates)
+
+    def _record_dry_run_update(self, track_id: str, updates: dict[str, str]) -> bool:
+        """Record the fields a track update would send to Music.app."""
         action: dict[str, Any] = {
             "action": "update_track",
-            "track_id": sanitized_track_id,
+            "track_id": track_id,
             "updates": updates,
         }
 
         self._dry_run_actions.append(action)
-        self.console_logger.info("DRY RUN: Would update track %s", sanitized_track_id)
+        self.console_logger.info("DRY RUN: Would update track %s", track_id)
         return True
 
     async def _update_single_property(
@@ -727,16 +731,6 @@ class TrackUpdateExecutor:
 
         sanitized_track_id, sanitized_artist, current_artist = prepared
 
-        if self.dry_run:
-            return self._handle_dry_run_update(
-                sanitized_track_id,
-                None,
-                None,
-                None,
-                None,
-                sanitized_artist_name=sanitized_artist,
-            )
-
         # Prepare updates list: always update artist
         updates: list[tuple[str, str]] = [("artist", sanitized_artist)]
 
@@ -749,6 +743,9 @@ class TrackUpdateExecutor:
                 # Check if album_artist matches either old or new name from configuration
                 if normalized_album_artist in (current_artist, sanitized_artist):
                     updates.append(("album_artist", sanitized_artist))
+
+        if self.dry_run:
+            return self._record_dry_run_update(sanitized_track_id, dict(updates))
 
         success = await self._apply_track_updates(
             sanitized_track_id,
