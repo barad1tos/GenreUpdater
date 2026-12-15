@@ -22,6 +22,11 @@ if TYPE_CHECKING:
 _WAIT_FOR_RELEASE_MODES = frozenset({"mark_only", "skip_all"})
 
 
+def requires_album_release(mode: str) -> bool:
+    """Return whether an album must be fully released before any track is edited."""
+    return mode in _WAIT_FOR_RELEASE_MODES
+
+
 def waits_for_album_release(mode: str, statuses: Iterable[str | None]) -> bool:
     """Report whether prerelease policy holds all year updates for an album.
 
@@ -33,7 +38,7 @@ def waits_for_album_release(mode: str, statuses: Iterable[str | None]) -> bool:
         Whether the album should wait until it has no prerelease tracks.
 
     """
-    return mode in _WAIT_FOR_RELEASE_MODES and any(is_prerelease_status(status) for status in statuses)
+    return requires_album_release(mode) and any(is_prerelease_status(status) for status in statuses)
 
 
 class PrereleaseHandler:

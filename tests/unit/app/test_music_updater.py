@@ -1404,30 +1404,74 @@ class TestPendingVerificationWrites:
         remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("mode", ["mark_only", "skip_all"])
+    @pytest.mark.parametrize(
+        ("mode", "source"),
+        [("mark_only", "artist"), ("skip_all", "artist"), ("mark_only", "index"), ("skip_all", "blank-id"), ("skip_all", "stale")],
+    )
     @pytest.mark.parametrize("dry_run", [False, True])
-    async def test_pending_waits_for_release(self, mode: str, dry_run: bool) -> None:
+    async def test_pending_waits_for_release(self, mode: str, source: str, dry_run: bool) -> None:
         """Forcing the due date preserves album-wide prerelease protection until the tracks are released."""
         editable = TrackDict(id="1", name="T", artist="A", album="B", year="1999", track_status="purchased")
         prerelease = editable.copy(id="2", name="U", track_status="prerelease")
         released = prerelease.copy(track_status="purchased")
         updater, persist, remove = self._updater(editable, [], dry_run=dry_run)
         updater.app_config.year_retrieval.processing.prerelease_handling = mode
-        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[editable, prerelease], [editable, released]])
+        initial_rows = [editable, prerelease]
+        if source == "index":
+            initial_rows = [editable]
+        elif source == "blank-id":
+            initial_rows = [editable, prerelease.copy(id="")]
+        elif source == "stale":
+            initial_rows = [editable, released]
+        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[initial_rows, [editable, released]])
+        updater.track_processor.fetch_tracks_by_ids = AsyncMock(return_value=[prerelease])
+        verify_timestamp = AsyncMock()
+        read_index = AsyncMock(return_value={"1": TrackState("1999", "purchased"), "2": TrackState("1999", "prerelease")})
         write = AsyncMock(return_value=([editable.copy(year="2004"), released.copy(year="2004")], []))
         updater.year_retriever.write_album_year = write
-        with patch.object(updater.deps.pending_verification_service, "record_recheck", AsyncMock()) as record_recheck:
+        with (
+            patch.object(updater.deps.pending_verification_service, "record_recheck", AsyncMock()) as record_recheck,
+            patch.object(updater.deps.pending_verification_service, "update_verification_timestamp", verify_timestamp),
+            patch.object(updater.deps.ap_client, "fetch_all_track_states", read_index),
+        ):
             await updater.run_verify_pending(_force=True)
 
             write.assert_not_awaited()
             persist.assert_not_awaited()
             remove.assert_not_awaited()
-            record_recheck.assert_not_awaited()
+            record_recheck.assert_awaited_once_with("A", "B", expected_entry=ANY, count_attempt=False, strict=True)
+            assert verify_timestamp.await_count == (0 if dry_run else 1)
 
+            read_index.return_value = {"1": TrackState("1999", "purchased"), "2": TrackState("1999", "purchased")}
             await updater.run_verify_pending(_force=True)
 
         write.assert_awaited_once()
         remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("unreadable", [True, False])
+    async def test_pending_confirms_prerelease_membership(self, unreadable: bool) -> None:
+        """An omitted prerelease may belong to another album, but an unreadable one cannot prove safety."""
+        editable = TrackDict(id="1", name="T", artist="A", album="B", year="1999", track_status="purchased")
+        unrelated = editable.copy(id="2", album="Other", track_status="prerelease")
+        updater, _, remove = self._updater(editable, [])
+        updater.app_config.year_retrieval.processing.prerelease_handling = "skip_all"
+        read_index = AsyncMock(return_value={"1": TrackState("1999", "purchased"), "2": TrackState("", "prerelease")})
+        fetch = AsyncMock(return_value=[] if unreadable else [unrelated])
+        updater.track_processor.fetch_tracks_by_ids = fetch
+        write = AsyncMock(return_value=([editable.copy(year="2004")], []))
+        updater.year_retriever.write_album_year = write
+
+        with patch.object(updater.deps.ap_client, "fetch_all_track_states", read_index):
+            await updater.run_verify_pending()
+
+        fetch.assert_awaited_once_with(["2"])
+        if unreadable:
+            write.assert_not_awaited()
+            remove.assert_not_awaited()
+        else:
+            write.assert_awaited_once()
+            remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio
     async def test_an_album_with_no_editable_track_stays_pending(self) -> None:

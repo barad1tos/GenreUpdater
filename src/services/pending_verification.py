@@ -596,7 +596,9 @@ class PendingVerificationService:
         """Return queue edits recorded for the dry-run report."""
         return self._dry_run_actions
 
-    async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
+    async def record_recheck(
+        self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None, count_attempt: bool = True
+    ) -> None:
         """Record a completed recheck for an album that is still pending.
 
         Args:
@@ -604,6 +606,7 @@ class PendingVerificationService:
             album: Album name
             strict: Raise OSError if the queue update cannot reach disk.
             expected_entry: Entry to compare with disk, defaulting to the cached entry.
+            count_attempt: Increment the count as well as scheduling the next check.
 
         """
         key = self._generate_album_key(artist, album)
@@ -614,7 +617,7 @@ class PendingVerificationService:
             selected = expected_entry if expected_entry is not None else self.pending_albums.get(key)
             if entry != selected or entry is None:
                 return False
-            entries[key] = replace(entry, timestamp=datetime.now(UTC).replace(microsecond=0), attempt_count=entry.attempt_count + 1)
+            entries[key] = replace(entry, timestamp=datetime.now(UTC).replace(microsecond=0), attempt_count=entry.attempt_count + int(count_attempt))
             return True
 
         if await self._apply_pending_change(recheck_album, strict=strict, preview_entry_key=key) and self._dry_run:

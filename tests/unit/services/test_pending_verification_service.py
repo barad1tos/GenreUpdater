@@ -605,9 +605,10 @@ async def test_get_attempt_count_returns_zero_for_unknown_album(
 
 
 @pytest.mark.asyncio
-async def test_record_recheck_survives_reloading_the_queue(service: PendingVerificationService) -> None:
-    """Keep the early recheck's attempt, date, reason, and metadata across a reload."""
-    previous_check = (datetime.now(UTC) - timedelta(days=2)).replace(microsecond=0)
+@pytest.mark.parametrize(("count_attempt", "expected_attempts"), [(True, 4), (False, 3)])
+async def test_record_recheck_survives_reloading_the_queue(service: PendingVerificationService, count_attempt: bool, expected_attempts: int) -> None:
+    """Keep the recheck's schedule, attempt count, reason, and metadata across a reload."""
+    previous_check = (datetime.now(UTC) - timedelta(days=8)).replace(microsecond=0)
     metadata = json.dumps({"recheck_days": 7, "expected_year": 2027})
     pending_file = Path(service.pending_file_path)
     with pending_file.open("w", encoding="utf-8", newline="") as stream:
@@ -616,13 +617,14 @@ async def test_record_recheck_survives_reloading_the_queue(service: PendingVerif
         rows.writerow(["Artist", "Album", previous_check.strftime("%Y-%m-%d %H:%M:%S"), "prerelease", metadata, "3"])
 
     await service.initialize()
-    assert not await service.is_verification_needed("Artist", "Album")
-    await service.record_recheck("Artist", "Album")
+    assert await service.is_verification_needed("Artist", "Album")
+    await service.record_recheck("Artist", "Album", count_attempt=count_attempt)
     await service.initialize()
 
     entry = await service.get_entry("Artist", "Album")
     assert entry is not None
-    assert entry.attempt_count == 4
+    assert not await service.is_verification_needed("Artist", "Album")
+    assert entry.attempt_count == expected_attempts
     assert entry.timestamp > previous_check
     assert entry.reason == VerificationReason.PRERELEASE
     assert json.loads(entry.metadata) == json.loads(metadata)
