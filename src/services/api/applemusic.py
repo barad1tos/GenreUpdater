@@ -21,13 +21,13 @@ from typing import Any, TYPE_CHECKING
 from core.analytics_decorator import track_instance_method
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
+from services.api.year_scoring import ArtistContext
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
     import logging
 
     from metrics.analytics import Analytics
-    from services.api.year_scoring import ArtistContext
     from collections.abc import Callable, Coroutine
 
 # iTunes Search API base URL
@@ -106,9 +106,10 @@ class AppleMusicClient(BaseApiClient):
 
     @track_instance_method("itunes_release_search")
     async def fetch_release_records(self, artist_norm: str, album_norm: str) -> list[ReleaseRecord]:
-        """Fetch iTunes release records for an album, falling back to the artist's albums when the search finds nothing.
+        """Fetch iTunes release records, widening the search when it finds no usable candidate.
 
-        Any error propagates: a failed lookup must not read as an album iTunes does not know.
+        A neutral artist context checks whether more records are needed. The caller still scores the raw records with
+        this search's actual context. A failed lookup propagates rather than reading as an empty result.
 
         Args:
             artist_norm: Normalized artist name
@@ -135,14 +136,31 @@ class AppleMusicClient(BaseApiClient):
             base_delay=0.5,
         )
 
-        # Search results, else the artist's albums from the lookup fallback
-        results = (_results_of(response_data, self.base_url) if response_data is not None else []) or await self._try_lookup_fallback(
-            artist_norm, search_term
-        )
-        if not results:
+        search_results = _results_of(response_data, self.base_url) if response_data is not None else []
+        records = self._build_release_records(search_results, search_term)
+        if not self._has_candidate(records, artist_norm, album_norm):
+            lookup_results = await self._try_lookup_fallback(artist_norm, search_term)
+            records.extend(self._build_release_records(lookup_results, search_term))
+        if not records:
             self.console_logger.info("[itunes] No results found for query: '%s'", search_term)
-            return []
-        return self._build_release_records(results, search_term)
+        return records
+
+    def _has_candidate(self, records: list[ReleaseRecord], artist: str, album: str) -> bool:
+        """Check whether the records could supply a year without any artist context.
+
+        Args:
+            records: Raw release records from the album search
+            artist: Normalized artist name
+            album: Normalized album name
+
+        Returns:
+            Whether a record passes the shared scorer without context
+        """
+        context = ArtistContext()
+        return any(
+            self.score_release_func(release=record, artist_norm=artist, album_norm=album, artist_context=context, source="itunes") > 0
+            for record in records
+        )
 
     def score_records(
         self,
@@ -181,7 +199,7 @@ class AppleMusicClient(BaseApiClient):
         artist_norm: str,
         search_term: str,
     ) -> list[dict[str, Any]]:
-        """Try artist lookup as fallback when search returns no results.
+        """Try artist lookup when the album search yields no usable candidate.
 
         An artist search or album lookup error propagates to the caller.
 
@@ -194,7 +212,7 @@ class AppleMusicClient(BaseApiClient):
 
         """
         self.console_logger.debug(
-            "[itunes] Search returned no results for '%s', trying artist lookup fallback",
+            "[itunes] Search returned no usable candidates for '%s', trying artist lookup fallback",
             search_term,
         )
         artist_ids = await self._find_artist_ids(artist_norm)
@@ -376,8 +394,10 @@ class AppleMusicClient(BaseApiClient):
         params = {
             "term": artist_norm,
             "country": self.country_code,
+            "media": "music",
             "entity": "musicArtist",
-            "limit": "5",
+            "attribute": "artistTerm",
+            "limit": "25",
         }
 
         response_data = await self.make_api_request_func(

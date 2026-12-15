@@ -279,7 +279,10 @@ class TestFetchAndScore:
         assert result[0]["year"] == "1999"
 
     @pytest.mark.asyncio
-    async def test_lookup_batches_exact_artist_names(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+    @pytest.mark.parametrize("has_unrelated_result", [False, True])
+    async def test_lookup_batches_exact_artist_names(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, has_unrelated_result: bool
+    ) -> None:
         """An album by a later homonym is readable without accepting a different artist's collection."""
         album = {
             "wrapperType": "collection",
@@ -289,24 +292,31 @@ class TestFetchAndScore:
             "releaseDate": "2025-10-23T07:00:00Z",
         }
         other = {**album, "artistId": 580547988, "artistName": "Various Artists", "releaseDate": "2026-02-16T07:00:00Z"}
-        mock_api_request_func.side_effect = [
-            {"results": []},
-            {
-                "results": [
-                    {"artistId": 1896326484, "artistName": "Noumena"},
-                    {"artistId": 1872715744, "artistName": "NOUmena"},
-                    {"artistId": 1872715744, "artistName": "Noumena"},
-                    {"artistId": 580547988, "artistName": "Noumena Remixes"},
-                    {"artistName": "Noumena"},
-                ]
-            },
-            {"results": [{"wrapperType": "artist"}, other, album]},
+        unrelated = {**album, "artistId": 1896326484, "collectionName": "Unrelated title"}
+        artists = [
+            {"artistId": 1896326484, "artistName": "Noumena"},
+            {"artistId": 580547988, "artistName": "Noumena Remixes"},
+            {"artistName": "Noumena"},
+            {"artistId": True, "artistName": "Noumena"},
+            {"artistId": -1, "artistName": "Noumena"},
+            {"artistId": 1872715744, "artistName": "NOUmena"},
+            {"artistId": 1872715744, "artistName": "Noumena"},
         ]
 
-        records = await client.fetch_release_records("noumena", "crystallized")
+        async def request(*, api_name: str, url: str, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+            """Respect the artist search's limit and return both matched and unrelated collections."""
+            assert api_name == "itunes"
+            if url.endswith("/lookup"):
+                assert params == {"id": "1896326484,1872715744", "country": "US", "entity": "album", "limit": "200"}
+                return {"results": [{"wrapperType": "artist"}, other, album]}
+            if params["entity"] == "musicArtist":
+                return {"results": artists[: int(params["limit"])]}
+            return {"results": [unrelated] if has_unrelated_result else []}
 
+        mock_api_request_func.side_effect = request
+        mock_score_func.side_effect = lambda *, release, **_options: 85.0 if release["title"] == "Crystallized - EP" else 0.0
+        records = await fetch_and_score(client, "noumena", "crystallized", ArtistContext())
         assert mock_api_request_func.await_count == 3
-        assert mock_api_request_func.call_args.kwargs["params"]["id"] == "1896326484,1872715744"
         assert [(record["title"], record["year"]) for record in records] == [("Crystallized - EP", "2025")]
 
     @pytest.mark.asyncio
@@ -610,7 +620,7 @@ class TestScoredReleaseStructure:
 
         await fetch_and_score(client, "pink floyd", "dark side", artist_context)
 
-        mock_score_func.assert_called_once()
+        assert mock_score_func.call_count == 2
         assert mock_score_func.call_args.kwargs["artist_context"] is artist_context
 
     @pytest.mark.asyncio
@@ -991,8 +1001,7 @@ class TestScoreFiltering:
         ]
         mock_api_request_func.return_value = {"results": results}
 
-        # First call returns 50, second returns 0
-        mock_score_func.side_effect = [50.0, 0.0]
+        mock_score_func.side_effect = lambda *, release, **_options: 50.0 if release["title"] == "Good Album" else 0.0
 
         result = await fetch_and_score(client, "good artist", "good album", artist_context=ArtistContext())
 
