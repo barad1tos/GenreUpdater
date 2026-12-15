@@ -20,7 +20,7 @@ from app.orchestrator import Orchestrator
 from core.apple_script_names import NOTIFY_YEAR_CHANGES
 from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
-from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
+from core.models.protocols import PendingVerificationServiceProtocol, YearLookupFailedError, YearLookupUnavailableError
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
 from core.tracks.prerelease_handler import waits_for_album_release
@@ -675,7 +675,7 @@ class TestVerifyPendingUnavailable:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Down", album="Gone", reason=VerificationReason.NO_YEAR_FOUND),
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Up", album="Here", reason=VerificationReason.NO_YEAR_FOUND),
         ]
-        pending = MagicMock()
+        pending = MagicMock(spec=PendingVerificationServiceProtocol)
         pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.update_verification_timestamp = AsyncMock()
         pending.remove_from_pending = AsyncMock()
@@ -702,7 +702,7 @@ class TestVerifyPendingUnavailable:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Down", album="Gone", reason=VerificationReason.NO_YEAR_FOUND),
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Up", album="Here", reason=VerificationReason.NO_YEAR_FOUND),
         ]
-        pending = MagicMock()
+        pending = MagicMock(spec=PendingVerificationServiceProtocol)
         pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.update_verification_timestamp = AsyncMock()
         pending.remove_from_pending = AsyncMock()
@@ -722,7 +722,7 @@ class TestVerifyPendingUnavailable:
         """When no due album could be checked, the summary says the providers were unavailable, not that no years exist."""
         deps = TestMusicUpdaterAllure.create_mock_dependencies()
         entry = PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Down", album="Gone", reason=VerificationReason.NO_YEAR_FOUND)
-        pending = MagicMock()
+        pending = MagicMock(spec=PendingVerificationServiceProtocol)
         pending.get_verification_batch = AsyncMock(return_value=([entry], 1))
         pending.update_verification_timestamp = AsyncMock()
         deps.pending_verification_service = pending
@@ -744,7 +744,7 @@ class TestVerifyPendingUnavailable:
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Down", album="Gone", reason=VerificationReason.NO_YEAR_FOUND),
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist="Up", album="Here", reason=VerificationReason.NO_YEAR_FOUND),
         ]
-        pending = MagicMock()
+        pending = MagicMock(spec=PendingVerificationServiceProtocol)
         pending.get_verification_batch = AsyncMock(return_value=(entries, len(entries)))
         pending.update_verification_timestamp = AsyncMock()
         pending.record_recheck = AsyncMock()
@@ -1100,7 +1100,7 @@ class TestPendingVerificationWrites:
 
     @staticmethod
     def _due(*albums: tuple[str, str]) -> MagicMock:
-        pending = MagicMock()
+        pending = MagicMock(spec=PendingVerificationServiceProtocol)
         entries = [
             PendingAlbumEntry(timestamp=datetime(2026, 1, 1, tzinfo=UTC), artist=artist, album=album, reason=VerificationReason.NO_YEAR_FOUND)
             for artist, album in albums
@@ -1266,15 +1266,20 @@ class TestPendingVerificationWrites:
 
         remove.side_effect = check_report
         update_timestamp = AsyncMock()
-        with patch.object(updater.deps.pending_verification_service, "update_verification_timestamp", update_timestamp):
+        with (
+            patch.object(updater.deps.pending_verification_service, "update_verification_timestamp", update_timestamp),
+            patch.object(updater.deps.pending_verification_service, "generate_problematic_albums_report") as refresh_report,
+        ):
             await updater.run_verify_pending()
 
         if save_succeeds:
             remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
             update_timestamp.assert_awaited_once_with()
+            refresh_report.assert_awaited_once_with(min_attempts=int(updater.app_config.reporting.min_attempts_for_report))
         else:
             remove.assert_not_awaited()
             update_timestamp.assert_not_awaited()
+            refresh_report.assert_not_awaited()
             (staged,) = (tmp_path / "pending_reports").glob("changes_pending_*.json")
             staged_data = staged.read_bytes()
             lookup = AsyncMock()

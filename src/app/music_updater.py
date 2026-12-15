@@ -612,6 +612,9 @@ class MusicUpdater:
         if not report_saved:
             self.console_logger.warning("Pending verification did not finish publishing its writes; retry to recover the journal")
             return
+        if not self.deps.dry_run:
+            await pending_verification.generate_problematic_albums_report(min_attempts=int(self.app_config.reporting.min_attempts_for_report))
+
         checked_count = len(albums_to_verify) - deferred_count
         if checked_count == 0:
             return  # Each deferral was already logged. Leave the schedule alone so the next run can recheck.
