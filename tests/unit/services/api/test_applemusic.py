@@ -257,6 +257,7 @@ class TestFetchAndScore:
         # Third call: lookup returns albums
         album_result = {
             "wrapperType": "collection",
+            "artistId": 466532,
             "artistName": "Korn",
             "collectionName": "Issues",
             "releaseDate": "1999-11-16T08:00:00Z",
@@ -276,6 +277,37 @@ class TestFetchAndScore:
         assert len(result) == 1
         assert result[0]["title"] == "Issues"
         assert result[0]["year"] == "1999"
+
+    @pytest.mark.asyncio
+    async def test_lookup_batches_exact_artist_names(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+        """An album by a later homonym is readable without accepting a different artist's collection."""
+        album = {
+            "wrapperType": "collection",
+            "artistId": 1872715744,
+            "artistName": "Noumena",
+            "collectionName": "Crystallized - EP",
+            "releaseDate": "2025-10-23T07:00:00Z",
+        }
+        other = {**album, "artistId": 580547988, "artistName": "Various Artists", "releaseDate": "2026-02-16T07:00:00Z"}
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {
+                "results": [
+                    {"artistId": 1896326484, "artistName": "Noumena"},
+                    {"artistId": 1872715744, "artistName": "NOUmena"},
+                    {"artistId": 1872715744, "artistName": "Noumena"},
+                    {"artistId": 580547988, "artistName": "Noumena Remixes"},
+                    {"artistName": "Noumena"},
+                ]
+            },
+            {"results": [{"wrapperType": "artist"}, other, album]},
+        ]
+
+        records = await client.fetch_release_records("noumena", "crystallized")
+
+        assert mock_api_request_func.await_count == 3
+        assert mock_api_request_func.call_args.kwargs["params"]["id"] == "1896326484,1872715744"
+        assert [(record["title"], record["year"]) for record in records] == [("Crystallized - EP", "2025")]
 
     @pytest.mark.asyncio
     async def test_lookup_fallback_no_artist_found(
@@ -316,6 +348,7 @@ class TestFetchAndScore:
         """
         album_result = {
             "wrapperType": "collection",
+            "artistId": 54619,
             "artistName": "Tool",
             "collectionName": "Lateralus",
             "releaseDate": "2001-05-15T07:00:00Z",
@@ -1202,9 +1235,9 @@ class TestMalformedAnswers:
         mock_api_request_func.return_value = {"resultCount": 0}
 
         with pytest.raises(ApiRequestError):
-            await client._find_artist_id("artist")
+            await client._find_artist_ids("artist")
         with pytest.raises(ApiRequestError):
-            await client._lookup_artist_albums(1)
+            await client._lookup_artist_albums([1])
 
 
 class TestParityWithOtherProviders:
@@ -1261,7 +1294,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_id("Pink Floyd") == 487143
+        assert await client._find_artist_ids("Pink Floyd") == [487143]
 
     @pytest.mark.asyncio
     async def test_ampersand_artist_is_found(self, console_logger: logging.Logger, error_logger: logging.Logger) -> None:
@@ -1274,7 +1307,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_id("Earth, Wind and Fire") == 1
+        assert await client._find_artist_ids("Earth, Wind and Fire") == [1]
 
     def test_start_year_counts_an_ampersand_artist(self, client: AppleMusicClient) -> None:
         results = [{"artistName": "Earth, Wind & Fire", "releaseDate": "1971-01-01T08:00:00Z"}]

@@ -191,15 +191,12 @@ class AppleMusicClient(BaseApiClient):
             "[itunes] Search returned no results for '%s', trying artist lookup fallback",
             search_term,
         )
-        artist_id = await self._find_artist_id(artist_norm)
-        if not artist_id:
-            self.console_logger.debug(
-                "[itunes] Could not find artist ID for '%s', no fallback possible",
-                artist_norm,
-            )
+        artist_ids = await self._find_artist_ids(artist_norm)
+        if not artist_ids:
+            self.console_logger.debug("[itunes] Could not find an artist ID for '%s', no fallback possible", artist_norm)
             return []
 
-        results = await self._lookup_artist_albums(artist_id)
+        results = await self._lookup_artist_albums(artist_ids)
         if results:
             self.console_logger.info(
                 "[itunes] Lookup fallback found %d albums for artist '%s'",
@@ -207,10 +204,7 @@ class AppleMusicClient(BaseApiClient):
                 artist_norm,
             )
         else:
-            self.console_logger.debug(
-                "[itunes] Lookup fallback returned no albums for artist ID %s",
-                artist_id,
-            )
+            self.console_logger.debug("[itunes] Lookup fallback found no albums for '%s' (artist IDs %s)", artist_norm, artist_ids)
         return results
 
     def _build_release_records(self, results: list[dict[str, Any]], search_term: str) -> list[ReleaseRecord]:
@@ -361,15 +355,14 @@ class AppleMusicClient(BaseApiClient):
 
         return response_data
 
-    async def _find_artist_id(self, artist_norm: str) -> int | None:
-        """Find iTunes artist ID by searching for artist.
+    async def _find_artist_ids(self, artist_norm: str) -> list[int]:
+        """Find candidate IDs by searching iTunes for an artist name.
 
         Args:
             artist_norm: Normalized artist name
 
         Returns:
-            iTunes artist ID or None if not found
-
+            IDs for exact name matches in search order, without duplicates
         """
         params = {
             "term": artist_norm,
@@ -388,46 +381,47 @@ class AppleMusicClient(BaseApiClient):
 
         if not response_data:
             self.console_logger.debug("[itunes] No response finding artist ID for: '%s'", artist_norm)
-            return None
+            return []
 
         results = _results_of(response_data, self.base_url)
-        # The search name keeps the library's case and spells "&" as "and", so both sides are normalized alike
-        target = self._normalize_name(artist_norm)
-        if not target:
-            return None
-        for result in results:
-            result_artist = self._normalize_name(result.get("artistName", ""))
-            # Exact match only - no substring matching to avoid cross-artist pollution
-            # e.g., "madonna" should NOT match "madonna remixers"
-            if result_artist == target:
-                artist_id = result.get("artistId")
-                self.console_logger.debug(
-                    "[itunes] Found artist ID %s for '%s' (matched: '%s')",
-                    artist_id,
-                    artist_norm,
-                    result.get("artistName"),
-                )
-                return artist_id
+        artist_ids = self._exact_artist_ids(results, artist_norm)
+        self.console_logger.debug("[itunes] Found %d exact artist IDs for '%s'", len(artist_ids), artist_norm)
+        return artist_ids
 
-        self.console_logger.debug("[itunes] No matching artist ID found for: '%s'", artist_norm)
-        return None
-
-    async def _lookup_artist_albums(self, artist_id: int) -> list[dict[str, Any]]:
-        """Get all albums for an artist using lookup API.
-
-        This uses the /lookup endpoint which is more reliable than /search
-        for getting all albums by an artist.
+    def _exact_artist_ids(self, results: list[dict[str, Any]], artist: str) -> list[int]:
+        """Collect distinct IDs from an iTunes search answer in result order.
 
         Args:
-            artist_id: iTunes artist ID
+            results: Artist search results
+            artist: Artist name to match after normalization
 
         Returns:
-            List of album results
+            IDs for exact name matches
+        """
+        target = self._normalize_name(artist)
+        if not target:
+            return []
+        artist_ids: dict[int, None] = {}
+        for result in results:
+            name = result.get("artistName")
+            artist_id = result.get("artistId")
+            if isinstance(name, str) and self._normalize_name(name) == target and type(artist_id) is int and artist_id > 0:
+                artist_ids[artist_id] = None
+        return list(artist_ids)
 
+    async def _lookup_artist_albums(self, artist_ids: list[int]) -> list[dict[str, Any]]:
+        """Look up albums for all matching artist IDs in one request.
+
+        Args:
+            artist_ids: iTunes artist IDs from exact name matches
+
+        Returns:
+            Albums credited to one of the requested artists
         """
         lookup_url = f"{ITUNES_BASE_URL}/lookup"
         params = {
-            "id": str(artist_id),
+            "id": ",".join(map(str, artist_ids)),
+            "country": self.country_code,
             "entity": "album",
             "limit": "200",
         }
@@ -441,18 +435,14 @@ class AppleMusicClient(BaseApiClient):
         )
 
         if not response_data:
-            self.console_logger.debug("[itunes] No response from lookup for artist ID: %s", artist_id)
+            self.console_logger.debug("[itunes] No response from lookup for artist IDs %s", artist_ids)
             return []
 
-        # First result is artist info, rest are albums (wrapperType == "collection")
+        # Lookup can include collections credited to another artist, such as a compilation featuring a match.
         results = _results_of(response_data, lookup_url)
-        albums = [r for r in results if r.get("wrapperType") == "collection"]
+        albums = [result for result in results if result.get("wrapperType") == "collection" and result.get("artistId") in artist_ids]
 
-        self.console_logger.debug(
-            "[itunes] Lookup found %d albums for artist ID %s",
-            len(albums),
-            artist_id,
-        )
+        self.console_logger.debug("[itunes] Lookup found %d albums for artist IDs %s", len(albums), artist_ids)
         return albums
 
     def _extract_release_years(self, results: list[dict[str, Any]], artist_norm: str) -> list[int]:
