@@ -257,6 +257,7 @@ class TestFetchAndScore:
         # Third call: lookup returns albums
         album_result = {
             "wrapperType": "collection",
+            "artistId": 466532,
             "artistName": "Korn",
             "collectionName": "Issues",
             "releaseDate": "1999-11-16T08:00:00Z",
@@ -276,6 +277,55 @@ class TestFetchAndScore:
         assert len(result) == 1
         assert result[0]["title"] == "Issues"
         assert result[0]["year"] == "1999"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_unrelated_result", [False, True])
+    async def test_lookup_batches_exact_artist_names(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, has_unrelated_result: bool
+    ) -> None:
+        """An album by a later homonym is readable without accepting a different artist's collection."""
+        album = {
+            "wrapperType": "collection",
+            "artistId": 1872715744,
+            "artistName": "Noumena",
+            "collectionName": "Crystallized - EP",
+            "releaseDate": "2025-10-23T07:00:00Z",
+        }
+        other = {**album, "artistId": 580547988, "artistName": "Various Artists", "releaseDate": "2026-02-16T07:00:00Z"}
+        unrelated = {**album, "artistId": 1896326484, "collectionName": "Unrelated title"}
+        artists = [
+            {"artistId": 1896326484, "artistName": "Noumena"},
+            {"artistId": 580547988, "artistName": "Noumena Remixes"},
+            {"artistName": "Noumena"},
+            {"artistId": True, "artistName": "Noumena"},
+            {"artistId": -1, "artistName": "Noumena"},
+            {"artistId": 1872715744, "artistName": "NOUmena"},
+            {"artistId": 1872715744, "artistName": "Noumena"},
+        ]
+
+        async def request(*, api_name: str, url: str, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+            """Respect the artist search's limit and return both matched and unrelated collections."""
+            assert api_name == "itunes"
+            if url.endswith("/lookup"):
+                assert params == {"id": "1896326484,1872715744", "country": "US", "entity": "album", "limit": "200"}
+                return {"results": [{"wrapperType": "artist"}, other, album]}
+            if params["entity"] == "musicArtist":
+                assert params == {
+                    "term": "noumena",
+                    "country": "US",
+                    "media": "music",
+                    "entity": "musicArtist",
+                    "attribute": "artistTerm",
+                    "limit": "25",
+                }
+                return {"results": artists[: int(params["limit"])]}
+            return {"results": [unrelated] if has_unrelated_result else []}
+
+        mock_api_request_func.side_effect = request
+        mock_score_func.side_effect = lambda *, release, **_options: 85.0 if release["title"] == "Crystallized - EP" else 0.0
+        records = await fetch_and_score(client, "noumena", "crystallized", ArtistContext())
+        assert mock_api_request_func.await_count == 3
+        assert [(record["title"], record["year"]) for record in records] == [("Crystallized - EP", "2025")]
 
     @pytest.mark.asyncio
     async def test_lookup_fallback_no_artist_found(
@@ -301,27 +351,16 @@ class TestFetchAndScore:
         mock_api_request_func: AsyncMock,
         mock_score_func: MagicMock,
     ) -> None:
-        """Test fallback triggers when API returns None instead of empty results.
-
-        Covers the full expression: `response_data.get(...) if response_data else [] or
-        await self._try_lookup_fallback(...)`.
-        When make_api_request_func returns None (network issue, timeout, etc.),
-        the empty list result from the conditional expression should trigger the
-        fallback lookup.
-
-        Context for debugging:
-        - Who: iTunes Search API client
-        - What: Primary search returned None, fallback to artist lookup
-        - Why: Network issues or API returning null response
-        """
+        """An HTTP 404 from the album search still allows the artist lookup fallback."""
         album_result = {
             "wrapperType": "collection",
+            "artistId": 54619,
             "artistName": "Tool",
             "collectionName": "Lateralus",
             "releaseDate": "2001-05-15T07:00:00Z",
         }
         mock_api_request_func.side_effect = [
-            None,  # Primary search: None response (network issue/timeout)
+            None,  # Primary search: HTTP 404
             {"results": [{"artistId": 54619, "artistName": "Tool"}]},  # Artist search
             {"results": [{"wrapperType": "artist"}, album_result]},  # Lookup: albums
         ]
@@ -589,7 +628,7 @@ class TestScoredReleaseStructure:
 
         await fetch_and_score(client, "pink floyd", "dark side", artist_context)
 
-        mock_score_func.assert_called_once()
+        assert mock_score_func.call_count == 2
         assert mock_score_func.call_args.kwargs["artist_context"] is artist_context
 
     @pytest.mark.asyncio
@@ -970,8 +1009,7 @@ class TestScoreFiltering:
         ]
         mock_api_request_func.return_value = {"results": results}
 
-        # First call returns 50, second returns 0
-        mock_score_func.side_effect = [50.0, 0.0]
+        mock_score_func.side_effect = lambda *, release, **_options: 50.0 if release["title"] == "Good Album" else 0.0
 
         result = await fetch_and_score(client, "good artist", "good album", artist_context=ArtistContext())
 
@@ -1189,22 +1227,24 @@ class TestMalformedAnswers:
     """iTunes answers an empty search with an empty list, so a body without the list is a failure, not "nothing found"."""
 
     @pytest.mark.asyncio
-    async def test_search_without_results_fails(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+    @pytest.mark.parametrize("body", [{}, {"resultCount": 0}])
+    async def test_search_without_results_fails(self, client: AppleMusicClient, mock_api_request_func: AsyncMock, body: dict[str, Any]) -> None:
         """A search body missing "results" fails the lookup instead of being cached as empty."""
-        mock_api_request_func.return_value = {"resultCount": 0}
+        mock_api_request_func.return_value = body
 
         with pytest.raises(ApiRequestError):
             await client.fetch_release_records("artist", "album")
 
     @pytest.mark.asyncio
-    async def test_lookup_fallback_requires_results(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+    @pytest.mark.parametrize("body", [{}, {"resultCount": 0}])
+    async def test_lookup_fallback_requires_results(self, client: AppleMusicClient, mock_api_request_func: AsyncMock, body: dict[str, Any]) -> None:
         """The artist search and the album lookup of the fallback reject an answer without a results list."""
-        mock_api_request_func.return_value = {"resultCount": 0}
+        mock_api_request_func.return_value = body
 
         with pytest.raises(ApiRequestError):
-            await client._find_artist_id("artist")
+            await client._find_artist_ids("artist")
         with pytest.raises(ApiRequestError):
-            await client._lookup_artist_albums(1)
+            await client._lookup_artist_albums([1])
 
 
 class TestParityWithOtherProviders:
@@ -1261,7 +1301,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_id("Pink Floyd") == 487143
+        assert await client._find_artist_ids("Pink Floyd") == [487143]
 
     @pytest.mark.asyncio
     async def test_ampersand_artist_is_found(self, console_logger: logging.Logger, error_logger: logging.Logger) -> None:
@@ -1274,7 +1314,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_id("Earth, Wind and Fire") == 1
+        assert await client._find_artist_ids("Earth, Wind and Fire") == [1]
 
     def test_start_year_counts_an_ampersand_artist(self, client: AppleMusicClient) -> None:
         results = [{"artistName": "Earth, Wind & Fire", "releaseDate": "1971-01-01T08:00:00Z"}]

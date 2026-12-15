@@ -15,7 +15,7 @@ from core.models.script_detection import ScriptType
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext
 from services.api.year_search_coordinator import ProviderTally, YearSearchCoordinator
-from tests.factories import create_test_app_config
+from tests.factories import create_test_app_config, release_record
 from tests.mocks.protocol_mocks import MockCacheService
 
 if TYPE_CHECKING:
@@ -1112,15 +1112,41 @@ class TestProviderResultCache:
         assert [release["score"] for release in second] == [60]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("legacy_title", ["Unrelated album", "Album", None])
+    async def test_lookup_refreshes_old_itunes_misses(self, default_config: AppConfig, legacy_title: str | None) -> None:
+        """Refresh legacy iTunes answers once when they lack a match, preserving usable and original records."""
+        cache = MockCacheService()
+        previous = [release_record(title=legacy_title, year="2000", source="itunes")] if legacy_title else []
+        await cache.set_cached_api_result("artist", "album", source="itunes", records=previous)
+        itunes = self.create_client([{"title": "Album", "year": "2025"}])
+        itunes.score_records.side_effect = lambda records, *_args: [{**record, "score": 80} for record in records if record["title"] == "Album"]
+        coordinator = self.create_coordinator(
+            default_config, cache, musicbrainz=self.create_client([]), discogs=self.create_client([]), itunes=itunes
+        )
+
+        first = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
+        second = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
+
+        already_matched = legacy_title == "Album"
+        assert [release["year"] for release in first] == (["2000"] if already_matched else ["2025"])
+        assert first == second
+        assert itunes.fetch_release_records.await_count == (0 if already_matched else 1)
+        legacy = await cache.get_cached_api_result("artist", "album", "itunes")
+        assert legacy is not None
+        assert legacy.api_response == {"records": previous}
+
+    @pytest.mark.asyncio
     async def test_answers_are_cached_and_failures_are_not(self, default_config: AppConfig) -> None:
         """Found and empty answers are stored per provider; a failed provider stores nothing."""
         cache = MockCacheService()
+        itunes = self.create_client([])
+        itunes.fetch_release_records.side_effect = [ApiRequestError("itunes", "u", "HTTP 503", status=503), []]
         coordinator = self.create_coordinator(
             default_config,
             cache,
             musicbrainz=self.create_client([{"title": "Album", "year": "1999"}]),
             discogs=self.create_client([]),
-            itunes=self.create_client(ApiRequestError("itunes", "u", "HTTP 503", status=503)),
+            itunes=itunes,
         )
 
         await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
@@ -1131,7 +1157,12 @@ class TestProviderResultCache:
         assert musicbrainz_entry.api_response == {"records": [{"title": "Album", "year": "1999"}]}
         assert discogs_entry is not None
         assert discogs_entry.api_response == {"records": []}
-        assert await cache.get_cached_api_result("artist", "album", "itunes") is None
+        assert {entry.source for entry in cache.api_cache.values()} == {"musicbrainz", "discogs"}
+
+        await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
+
+        assert itunes.fetch_release_records.await_count == 2
+        assert len(cache.api_cache) == 3
 
     @pytest.mark.asyncio
     async def test_rejected_token_caches_nothing(self, default_config: AppConfig) -> None:

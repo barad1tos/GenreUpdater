@@ -52,8 +52,9 @@ class _ReleaseSource(Protocol):
 # credential: from iTunes (which throttles with 403) or MusicBrainz these statuses are ordinary failures
 _REJECTED_TOKEN = frozenset({401, 403})
 
-# Two names reach the Apple Music client; its cached records are stored under one
-_CACHE_SOURCES = {"applemusic": "itunes"}
+# Older iTunes results may come from a lookup of only the first matching artist ID.
+_ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v2"
+_CACHE_SOURCES = {"applemusic": _ITUNES_LOOKUP_CACHE, "itunes": _ITUNES_LOOKUP_CACHE}
 
 
 @dataclass(slots=True)
@@ -348,8 +349,8 @@ class YearSearchCoordinator:
         """Score one provider's release records for the album, fetching them only when the result cache has none.
 
         The records are cached per provider and album, found ones for good and an empty answer until the negative TTL
-        runs out; a failed fetch stores nothing. The fetch holds the semaphore that limits concurrent API requests, and
-        the score uses this search's artist context, so a cached answer never carries another search's context.
+        runs out. A failed fetch stores nothing. Older iTunes answers can still supply candidates if they score for this
+        search. Otherwise the lookup covering all matching artist IDs gets a chance to find the album.
 
         Args:
             api_client: The provider client
@@ -374,6 +375,14 @@ class YearSearchCoordinator:
             if cached is not None and cached.api_response is not None:
                 records: list[ReleaseRecord] = cached.api_response["records"]
             else:
+                if source == _ITUNES_LOOKUP_CACHE:
+                    previous = await self.cache_service.get_cached_api_result(artist_norm, album_norm, "itunes")
+                    if (
+                        previous is not None
+                        and previous.api_response is not None
+                        and (scored := api_client.score_records(previous.api_response["records"], artist_norm, album_norm, artist_context))
+                    ):
+                        return scored
                 try:
                     records = await api_client.fetch_release_records(artist_norm, album_norm)
                 except ApiRequestError as error:
