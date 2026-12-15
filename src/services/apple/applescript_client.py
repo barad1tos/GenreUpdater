@@ -461,7 +461,10 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
         """
         index = await self._fetch_track_index(timeout)
-        return parse_id_year_records(index)
+        years = parse_id_year_records(index)
+        if years:
+            self.console_logger.info("Fetched %d unique track IDs", len(years))
+        return years
 
     async def fetch_all_track_states(self, timeout: float | None = None) -> dict[str, TrackState]:
         """Fetch the year and cloud status of each indexed track in one bulk read.
@@ -474,7 +477,10 @@ class AppleScriptClient(AppleScriptClientProtocol):
 
         """
         index = await self._fetch_track_index(timeout)
-        return parse_track_states(index)
+        states = parse_track_states(index)
+        if states:
+            self.console_logger.info("Fetched %d unique track IDs", len(states))
+        return states
 
     async def _fetch_track_index(self, timeout: float | None) -> str:
         """Read the raw AppleScript index or return an empty string on failure.
@@ -499,7 +505,7 @@ class AppleScriptClient(AppleScriptClientProtocol):
                 timeout=timeout_float,
             )
 
-        if not raw_output:
+        if not raw_output or raw_output.isspace():
             self.console_logger.warning("No track IDs returned from Music.app")
             return ""
 
@@ -508,7 +514,6 @@ class AppleScriptClient(AppleScriptClientProtocol):
             self.error_logger.error("AppleScript error: %s", raw_output[6:])
             return ""
 
-        self.console_logger.info("Fetched %d track index rows", raw_output.count(LINE_SEPARATOR) + 1)
         return raw_output
 
     @staticmethod

@@ -134,13 +134,10 @@ class TestLogScriptSuccess:
         call_args = mock_console_logger.info.call_args
         assert "2 tracks" in (call_args[0][0] % call_args[0][1:])
 
-    def test_fetch_ids_logs_id_count(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
-        label = FETCH_TRACK_IDS
-        result = "1,2,3,4,5"  # 5 IDs
-        executor.log_script_success(label, result, 0.3)
-        mock_console_logger.info.assert_called_once()
-        call_args = mock_console_logger.info.call_args
-        assert "5 IDs" in (call_args[0][0] % call_args[0][1:])
+    def test_fetch_ids_logs_response_size_without_exposing_rows(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
+        result = f"AABBCCDDEEFF0011{FIELD_SEPARATOR}2001{LINE_SEPARATOR}AABBCCDDEEFF0022{FIELD_SEPARATOR}2005\n"
+        executor.log_script_success(FETCH_TRACK_IDS, result, 0.3)
+        mock_console_logger.info.assert_called_once_with("◁ %s: index response (%.1fKB, %.1fs)", FETCH_TRACK_IDS, len(result.encode()) / 1024, 0.3)
 
     def test_separator_result_logs_record_count(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
         label = "custom_script"
@@ -158,11 +155,9 @@ class TestLogScriptSuccess:
         executor.log_script_success(label, "No Change", 0.1)
         mock_console_logger.debug.assert_called()
 
-    def test_empty_fetch_ids_shows_zero(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
-        label = FETCH_TRACK_IDS
-        executor.log_script_success(label, "   ", 0.1)
-        call_args = mock_console_logger.info.call_args
-        assert "0 IDs" in (call_args[0][0] % call_args[0][1:])
+    def test_empty_fetch_ids_does_not_claim_a_count(self, executor: AppleScriptExecutor, mock_console_logger: MagicMock) -> None:
+        executor.log_script_success(FETCH_TRACK_IDS, "", 0.1)
+        mock_console_logger.info.assert_called_once_with("◁ %s: index response (%.1fKB, %.1fs)", FETCH_TRACK_IDS, 0.0, 0.1)
 
 
 # Module-level constants

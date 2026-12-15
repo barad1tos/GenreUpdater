@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from core.apple_script_names import FETCH_TRACK_IDS, FETCH_TRACK_LOCATIONS
+from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
 from services.apple.applescript_client import AppleScriptClient
 from services.apple.applescript_executor import AppleScriptExecutor
 from services.apple.file_validator import AppleScriptFileValidator
@@ -50,6 +51,48 @@ def client(
         console_logger=console_logger,
         error_logger=error_logger,
     )
+
+
+@pytest.mark.parametrize("method_name", ["fetch_all_track_states", "fetch_all_track_years", "fetch_all_track_ids"])
+async def test_bulk_track_index_logs_the_parsed_id_count(client: AppleScriptClient, caplog: pytest.LogCaptureFixture, method_name: str) -> None:
+    """Count unique parsed IDs even when the wire response has repeated or empty rows."""
+    scripts_dir = client.apple_scripts_dir
+    assert scripts_dir is not None
+    (Path(scripts_dir) / FETCH_TRACK_IDS).write_text("-- index fixture", encoding="utf-8")
+    await client.initialize()
+    raw_index = (
+        LINE_SEPARATOR.join([f"A1{FIELD_SEPARATOR}1998{FIELD_SEPARATOR}purchased", "", f"B2{FIELD_SEPARATOR}0", f"A1{FIELD_SEPARATOR}2001"]) + "\n"
+    )
+
+    with patch.object(AppleScriptExecutor, "run_osascript", return_value=raw_index) as run_script, caplog.at_level(logging.INFO):
+        result = await getattr(client, method_name)()
+
+    assert list(result) == ["A1", "B2"]
+    run_script.assert_awaited_once()
+    assert [message for message in caplog.messages if message.startswith("Fetched ")] == ["Fetched 2 unique track IDs"]
+
+
+@pytest.mark.parametrize(
+    ("raw_index", "level", "diagnostic"),
+    [
+        ("\n", logging.WARNING, "No track IDs returned from Music.app"),
+        ("ERROR:Music.app index columns changed\n", logging.ERROR, "AppleScript error: Music.app index columns changed"),
+    ],
+)
+async def test_unavailable_bulk_index_has_no_success_count(
+    client: AppleScriptClient, caplog: pytest.LogCaptureFixture, raw_index: str, level: int, diagnostic: str
+) -> None:
+    """An empty or failed index is never logged as a successful read of one ID."""
+    scripts_dir = client.apple_scripts_dir
+    assert scripts_dir is not None
+    (Path(scripts_dir) / FETCH_TRACK_IDS).write_text("-- index fixture", encoding="utf-8")
+    await client.initialize()
+
+    with patch.object(AppleScriptExecutor, "run_osascript", return_value=raw_index), caplog.at_level(logging.INFO):
+        assert await client.fetch_all_track_states() == {}
+
+    assert [(record.levelno, record.getMessage().rstrip()) for record in caplog.records if record.levelno >= logging.WARNING] == [(level, diagnostic)]
+    assert not any(message.startswith("Fetched ") for message in caplog.messages)
 
 
 @pytest.mark.asyncio
