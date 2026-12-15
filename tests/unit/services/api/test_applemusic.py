@@ -310,6 +310,14 @@ class TestFetchAndScore:
                 assert params == {"id": "1896326484,1872715744", "country": "US", "entity": "album", "limit": "200"}
                 return {"results": [{"wrapperType": "artist"}, other, album]}
             if params["entity"] == "musicArtist":
+                assert params == {
+                    "term": "noumena",
+                    "country": "US",
+                    "media": "music",
+                    "entity": "musicArtist",
+                    "attribute": "artistTerm",
+                    "limit": "25",
+                }
                 return {"results": artists[: int(params["limit"])]}
             return {"results": [unrelated] if has_unrelated_result else []}
 
