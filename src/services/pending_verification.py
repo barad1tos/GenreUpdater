@@ -63,6 +63,8 @@ if TYPE_CHECKING:
 
 # Suffix for the file that tracks the last auto-verification timestamp
 PENDING_LAST_VERIFY_SUFFIX: str = "_last_verify.txt"
+_LEGACY_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
+_UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 # Type alias for error callback used in blocking I/O operations
@@ -157,13 +159,9 @@ class PendingVerificationService:
 
     @staticmethod
     def _generate_album_key(artist: str, album: str) -> str:
-        """Generate a unique hash key for an album based on artist and album names.
-
-        TASK-004: Consolidated to use UnifiedHashService for consistent hashing
-        across all services. Use cleaned album names for compatibility.
-        """
-        track_id = f"{artist.strip()}|{album.strip()}"
-        return UnifiedHashService.hash_pending_key(track_id)
+        """Hash the ordered artist and album pair for pending verification."""
+        album_identity = json.dumps([artist.strip(), album.strip()], separators=(",", ":"))
+        return UnifiedHashService.hash_pending_key(album_identity)
 
     def generate_album_key(self, artist: str, album: str) -> str:
         """Public method to generate a unique hash key for an album."""
@@ -203,8 +201,8 @@ class PendingVerificationService:
 
         """
         try:
-            # Try the primary format first
-            return datetime.strptime(timestamp_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+            timestamp_format = _UTC_TIMESTAMP_FORMAT if timestamp_str.endswith("Z") else _LEGACY_TIMESTAMP_FORMAT
+            return datetime.strptime(timestamp_str, timestamp_format).replace(tzinfo=UTC)
         except ValueError:
             try:
                 # Fallback to date-only format
@@ -386,6 +384,9 @@ class PendingVerificationService:
             csv.Error: If writing a CSV row fails.
         """
         pending_path = Path(self.pending_file_path)
+        legacy_keys = {f"{entry.artist.strip()}|{entry.album.strip()}" for entry in entries}
+        # Older queue writers reject the UTC form before rewriting two entries that share a legacy key.
+        timestamp_format = _UTC_TIMESTAMP_FORMAT if len(legacy_keys) < len(entries) else _LEGACY_TIMESTAMP_FORMAT
         try:
             self._ensure_pending_file_directory()
             with TemporaryDirectory(dir=pending_path.parent, prefix=f".{pending_path.name}.") as staging_dir:
@@ -400,11 +401,11 @@ class PendingVerificationService:
                             {
                                 "artist": entry.artist,
                                 "album": entry.album,
-                                "timestamp": entry.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
+                                "timestamp": entry.timestamp.strftime(timestamp_format),
                                 "reason": entry.reason.value,
                                 "metadata": entry.metadata,
                                 "verification_attempts": str(entry.attempt_count),
-                                "deferred_at": entry.deferred_at.strftime("%Y-%m-%d %H:%M:%S") if entry.deferred_at is not None else "",
+                                "deferred_at": entry.deferred_at.strftime(_LEGACY_TIMESTAMP_FORMAT) if entry.deferred_at is not None else "",
                             }
                         )
 
