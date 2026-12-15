@@ -165,12 +165,25 @@ async def test_album_keys_distinguish_delimiters(service: PendingVerificationSer
     assert len(await service.get_verified_album_keys()) == 2
 
     await service.record_recheck(*first, strict=True, expected_entry=due[0])
+    with Path(service.pending_file_path).open(encoding="utf-8", newline="") as stream:
+        timestamps = [row["timestamp"] for row in csv.DictReader(stream, strict=True)]
+    assert len(timestamps) == 2
+    for timestamp in timestamps:
+        assert datetime.fromisoformat(timestamp).tzinfo == UTC
+        with pytest.raises(ValueError, match="does not match format"):
+            datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S")
+
     assert await service.get_attempt_count(*second) == 1
     await service.remove_from_pending(*second, expected_entry=due[1])
     await service.initialize()
 
-    assert await service.get_attempt_count(*first) == 2
+    rechecked = await service.get_entry(*first)
+    assert rechecked is not None
+    assert rechecked.attempt_count == 2
     assert await service.get_entry(*second) is None
+    with Path(service.pending_file_path).open(encoding="utf-8", newline="") as stream:
+        (remaining,) = csv.DictReader(stream, strict=True)
+    assert remaining["timestamp"] == rechecked.timestamp.strftime("%Y-%m-%d %H:%M:%S")
 
 
 @pytest.mark.asyncio
@@ -191,6 +204,9 @@ async def test_mark_for_verification_persists_entry(service: PendingVerification
     assert entry.artist == "Radiohead"
     assert entry.album == "OK Computer"
     assert entry.reason == VerificationReason.PRERELEASE
+    with Path(service.pending_file_path).open(encoding="utf-8", newline="") as stream:
+        (row,) = csv.DictReader(stream, strict=True)
+    assert row["timestamp"] == entry.timestamp.strftime("%Y-%m-%d %H:%M:%S")
     metadata = json.loads(entry.metadata)
     assert metadata["source"] == "discogs"
     assert metadata.get("recheck_days") == service.prerelease_recheck_days
