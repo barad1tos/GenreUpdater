@@ -10,27 +10,33 @@ import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 
+import main
+from app.app_config import Config
 from app.cli import CLI
 from app.features.verify.database_verifier import DatabaseVerifier
 from app.music_updater import MusicUpdater
 from app.orchestrator import Orchestrator
 from core.dry_run import DryRunAppleScriptClient
+from core.apple_script_names import FETCH_TRACKS
 from core.models.cache_types import LockSource
 from core.models.protocols import AppleScriptClientProtocol
-from core.models.track_models import TrackDict
+from core.models.track_models import ChangeLogEntry, TrackDict
 from core.retry_handler import DatabaseRetryHandler
 from core.tracks.track_processor import TrackProcessor
+from core.tracks.track_delta import FIELD_SEPARATOR, TrackState
 from core.tracks.year_retriever import YearRetriever
 from services.api.orchestrator import ExternalApiOrchestrator
 from services.apple.applescript_client import AppleScriptClient
+from services.cache.orchestrator import CacheOrchestrator
+from services.cache.snapshot import LibrarySnapshotService
 from services.dependency_container import DependencyContainer
 from services.pending_verification import PendingVerificationService
 from services.year_locks import YearLockService
-from tests.factories import create_test_app_config
+from tests.factories import create_test_app_config, release_record
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -42,12 +48,15 @@ def _mock_music_library() -> Iterator[None]:
         yield
 
 
-def _make_orchestrator(logs_dir: Path, report_file: str, *, dry_run: bool = True, year_locks: YearLockService | None = None) -> Orchestrator:
+def _make_orchestrator(
+    logs_dir: Path, report_file: str, *, dry_run: bool = True, year_locks: YearLockService | None = None, fresh_preview: bool = False
+) -> Orchestrator:
     config = create_test_app_config(logs_base_dir=str(logs_dir))
     config.logging.dry_run_report_file = report_file
     logger = logging.getLogger(__name__)
     client = Mock(spec=AppleScriptClientProtocol)
-    deps = Mock(app_config=config, console_logger=logger, error_logger=logger, dry_run=dry_run)
+    deps = Mock(app_config=config, console_logger=logger, error_logger=logger, dry_run=dry_run, fresh_preview=fresh_preview)
+    deps.cache_service.clear = AsyncMock()
     deps.retry_handler = DatabaseRetryHandler(logger)
     deps.ap_client = DryRunAppleScriptClient(client, config, logger, logger) if dry_run else client
     deps.pending_verification_service = PendingVerificationService(config, logger, logger, dry_run=dry_run)
@@ -237,6 +246,146 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
                 "metadata": {"all_prerelease": "true", "prerelease_count": "1", "recheck_days": 7, "track_count": "1"},
             }
         ]
+
+
+@pytest.mark.parametrize(
+    ("command", "music_running"),
+    [([], True), (["update_years", "--artist", "Artist"], True), ([], False)],
+    ids=["pipeline", "artist", "music-closed"],
+)
+async def test_fresh_preview_writes_only_report_from_live_music(
+    tmp_path: Path, command: list[str], music_running: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Seed stale data, then exercise CLI startup, fresh reading, reporting, and shutdown."""
+    config = create_test_app_config(logs_base_dir=str(tmp_path), apple_scripts_dir=str(tmp_path))
+    config.year_retrieval.enabled = True
+    config.analytics.enabled = True
+    config.logging.dry_run_report_file = "preview.json"
+    config.caching.library_snapshot.compress = False
+    snapshot_path = tmp_path / "cache/library_snapshot.json"
+    config.caching.library_snapshot.cache_file = str(snapshot_path)
+    logger = logging.getLogger(__name__)
+
+    stale_track = TrackDict(id="0011223344556677", name="Old track", artist="Artist", album="Old album", year="1995")
+    cache = CacheOrchestrator(config, logger)
+    await cache.initialize()
+    try:
+        await cache.set_async("tracks_Artist", [stale_track])
+        await cache.store_album_year("Artist", "Live album", "1995")
+        await cache.set_cached_api_result("Artist", "Live album", source="musicbrainz", records=[release_record()])
+        await cache.save_cache()
+    finally:
+        await cache.shutdown()
+    snapshot = LibrarySnapshotService(config, logger)
+    await snapshot.save_snapshot([stale_track])
+    snapshot_path.with_suffix(".json.gz").write_bytes(b"Alternate format from a previous run")
+    queue = PendingVerificationService(config, logger, logger)
+    await queue.mark_for_verification("Seed artist", "Seed album")
+    main_log = tmp_path / "main/main.log"
+    main_log.parent.mkdir(parents=True, exist_ok=True)
+    main_log.write_text("Previous live run\n", encoding="utf-8")
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
+
+    live_id = "1122334455667788"
+    live_year = str(datetime.now(UTC).year)
+    output = FIELD_SEPARATOR.join(
+        [live_id, "Live track", "Artist", "Artist", "Live album", "Rock", "2020-01-01", "", "prerelease", live_year, "", ""],
+    )
+    external_api = Mock(spec=ExternalApiOrchestrator)
+    external_api.get_album_year = AsyncMock(return_value=(None, False, 0, {}))
+    config_path = str(tmp_path / "test.yaml")
+    args = CLI().parse_args(["--config", config_path, "--dry-run", "--fresh", *command])
+
+    with (
+        caplog.at_level(logging.INFO, logger=logger.name),
+        patch.object(CLI, "parse_args", return_value=args),
+        patch.object(Config, "load", return_value=config),
+        patch.object(Config, "resolved_path", new_callable=PropertyMock, return_value=config_path),
+        patch("core.logger.create_console_logger", return_value=logger),
+        patch("app.orchestrator.is_music_app_running", return_value=music_running),
+        patch("services.dependency_container.load_config", return_value=config),
+        patch("services.dependency_container.create_external_api_orchestrator", return_value=external_api),
+        patch.object(AppleScriptClient, "initialize"),
+        patch.object(AppleScriptClient, "run_script", return_value=output) as read_music,
+        patch.object(AppleScriptClient, "fetch_all_track_states", return_value={live_id: TrackState(live_year, "prerelease")}),
+        patch.object(DatabaseVerifier, "should_auto_verify", return_value=False),
+        patch.object(PendingVerificationService, "should_auto_verify", return_value=False),
+    ):
+        if music_running:
+            await main.main_async()
+        else:
+            with pytest.raises(SystemExit) as exit_info:
+                await main.main_async()
+            assert exit_info.value.code == 75
+
+    report = tmp_path / "preview.json"
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file() and path != report} == before
+    assert "Analytics HTML report generated" not in caplog.text
+    if not music_running:
+        read_music.assert_not_awaited()
+        assert not report.exists()
+        return
+
+    assert any(call.args[0] == FETCH_TRACKS for call in read_music.await_args_list)
+    actions = json.loads(report.read_bytes())
+    assert [(action["artist"], action["album"]) for action in actions if action["action"] == "mark_for_verification"] == [("Artist", "Live album")]
+
+
+async def test_fresh_preview_refuses_key_rotation(tmp_path: Path) -> None:
+    """Keep a command with no simulation from writing during the preview."""
+    orchestrator = _make_orchestrator(tmp_path, "preview.json")
+    args = CLI().parse_args(["--dry-run", "--fresh", "rotate_keys"])
+    with patch.object(Orchestrator, "_run_rotate_encryption_keys") as rotate:
+        with pytest.raises(ValueError, match="Key rotation cannot run with --dry-run --fresh"):
+            await orchestrator.run_command(args)
+        rotate.assert_not_called()
+    assert not (tmp_path / "preview.json").exists()
+
+
+async def test_fresh_preview_requires_an_isolated_cache(tmp_path: Path) -> None:
+    """An in-process caller cannot clear the working cache by combining both flags."""
+    orchestrator = _make_orchestrator(tmp_path, "preview.json")
+    with (
+        patch.object(orchestrator.deps.cache_service, "clear") as clear,
+        pytest.raises(RuntimeError, match="Fresh dry runs require an isolated preview cache"),
+    ):
+        await orchestrator.run_command(CLI().parse_args(["--dry-run", "--fresh"]))
+    clear.assert_not_awaited()
+    assert not (tmp_path / "preview.json").exists()
+
+
+@pytest.mark.parametrize("command", ["revert_years", "restore_release_years", "lock_year"])
+async def test_fresh_preview_reports_year_locks_without_writing_them(tmp_path: Path, command: str) -> None:
+    config = create_test_app_config(logs_base_dir=str(tmp_path))
+    logger = logging.getLogger(__name__)
+    locks = YearLockService(config, logger, logger)
+    await locks.lock("Seed", "Existing album", "1995", source=LockSource.COMMAND)
+    locks_path = Path(locks.locks_file_path)
+    report_path = tmp_path / "csv/changes_report.csv"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("change_type,artist,album,track_name,year_before_mgu\nyear,Artist,Album,Track,2004\n", encoding="utf-8")
+    before = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    preview = tmp_path / "preview.json"
+    orchestrator = _make_orchestrator(tmp_path, preview.name, year_locks=locks, fresh_preview=True)
+    orchestrator.config.logging.changes_report_file = "csv/changes_report.csv"
+    track = TrackDict(
+        id="AABBCCDDEEFF0011", name="Track", artist="Artist", album="Album", year="2010", release_year="2004", track_status="subscription"
+    )
+    change = ChangeLogEntry(
+        timestamp="2026-01-01T00:00:00Z", change_type="year_update", track_id=track.id, artist="Artist", album_name="Album", year_set_by_mgu="2004"
+    )
+    year_flag = ["--year", "2004"] if command == "lock_year" else []
+    args = CLI().parse_args(["--dry-run", "--fresh", command, "--artist", "Artist", "--album", "Album", *year_flag])
+    with (
+        patch.object(TrackProcessor, "fetch_tracks_async", return_value=[track]),
+        patch.object(YearRetriever, "write_album_year", return_value=([track.copy(year="2004")], [change])),
+    ):
+        assert await orchestrator.run_command(args) == 0
+
+    assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and path != preview} == before
+    assert locks.get_locked_year("Artist", "Album") is None
+    assert locks_path.read_bytes() == before[locks_path]
+    assert {"action": "lock_year", "artist": "Artist", "album": "Album", "year": "2004"} in json.loads(preview.read_bytes())
 
 
 async def test_repeated_previews_on_one_orchestrator_report_only_current_actions(tmp_path: Path) -> None:

@@ -47,6 +47,7 @@ class YearUpdateService:
         artist_renamer: Optional service for renaming artists.
         year_locks: Albums whose year a person chose; commands that write a year lock the album.
         dry_run: True when nothing is written, locks included.
+        write_reports: Whether to write command-specific CSV reports.
 
     """
 
@@ -63,10 +64,12 @@ class YearUpdateService:
         artist_renamer: ArtistRenamer | None = None,
         year_locks: YearLockService,
         dry_run: bool,
+        write_reports: bool = True,
     ) -> None:
         self._track_processor = track_processor
         self._year_locks = year_locks
         self._dry_run = dry_run
+        self._write_reports = write_reports
         self._dry_run_actions: list[dict[str, str]] = []
         self._year_retriever = year_retriever
         self._snapshot_manager = snapshot_manager
@@ -206,9 +209,10 @@ class YearUpdateService:
 
         if changes_log:
             # The report of what reached Music.app goes to disk before the lock, whose write can fail
-            revert_path = get_full_log_path(self._config, "changes_report_file", "csv/changes_revert.csv")
-            save_changes_report(changes=changes_log, file_path=revert_path, console_logger=self._console_logger, error_logger=self._error_logger)
-            self._console_logger.info("Revert changes report saved to %s", revert_path)
+            if self._write_reports:
+                revert_path = get_full_log_path(self._config, "changes_report_file", "csv/changes_revert.csv")
+                save_changes_report(changes=changes_log, file_path=revert_path, console_logger=self._console_logger, error_logger=self._error_logger)
+                self._console_logger.info("Revert changes report saved to %s", revert_path)
             await self._lock_written_albums(changes_log)
 
     @staticmethod
@@ -353,7 +357,8 @@ class YearUpdateService:
         )
 
         # The report of what reached Music.app goes to disk before the lock, whose write can fail
-        self._save_restore_changes_report(changes_log)
+        if self._write_reports:
+            self._save_restore_changes_report(changes_log)
         await self._lock_written_albums(changes_log)
 
     async def _get_filtered_tracks_for_restore(
@@ -481,7 +486,7 @@ class YearUpdateService:
         self._console_logger.info(
             "%s'%s - %s' locked at %s; %d tracks written", "DRY-RUN: " if self._dry_run else "", artist, album, year, len(changes), extra=PLAIN_TEXT
         )
-        if changes:
+        if changes and self._write_reports:
             lock_report_path = get_full_log_path(self._config, "changes_lock_file", "csv/changes_lock.csv")
             save_changes_report(changes=changes, file_path=lock_report_path, console_logger=self._console_logger, error_logger=self._error_logger)
         return True

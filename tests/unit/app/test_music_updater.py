@@ -88,6 +88,7 @@ class TestMusicUpdaterAllure:
 
         # Flags
         deps.dry_run = False
+        deps.fresh_preview = False
 
         # Library snapshot service mock (required for smart delta fetch)
         deps.library_snapshot_service = MagicMock()
@@ -1000,20 +1001,23 @@ class TestOutsideChangeNotification:
         assert "lock_year" in arguments[1]
 
     @pytest.mark.asyncio
-    async def test_the_pipeline_notifies_after_the_report_and_the_snapshot_are_safe(self) -> None:
+    async def test_the_pipeline_notifies_after_the_report_and_the_snapshot_are_safe(self, tmp_path: Path) -> None:
         """A notification that fails must not cost the run its report; the order is the whole point."""
         deps = TestMusicUpdaterAllure.create_mock_dependencies()
+        deps.app_config.logs_base_dir = str(tmp_path)
+        deps.app_config.logging.changes_report_file = "csv/changes_report.csv"
         updater = MusicUpdater(deps)
         tracks = [TrackDict(id="1", name="T", artist="A", album="B", year="2019")]
         changes = [self._entry("A", "B", "2019", "2016", "outside_change")]
         order: list[str] = []
 
-        async def save(_changes: list[ChangeLogEntry]) -> None:
-            """Stand in for the report save."""
-            order.append("report")
-
         async def persist() -> bool:
             """Stand in for the snapshot persist."""
+            report = tmp_path / "csv/changes_report.csv"
+            with report.open(encoding="utf-8", newline="") as source:
+                (row,) = csv.DictReader(source)
+            assert (row["artist"], row["album"], row["year_set_by_mgu"]) == ("A", "B", "2016")
+            order.append("report")
             order.append("snapshot")
             return True
 
@@ -1026,7 +1030,7 @@ class TestOutsideChangeNotification:
             patch.object(updater, "_compute_incremental_scope", AsyncMock(return_value=(tracks, False))),
             patch.object(updater, "_update_all_genres", AsyncMock(return_value=[])),
             patch.object(updater, "_update_all_years_with_logs", AsyncMock(return_value=changes)),
-            patch.object(updater, "_save_pipeline_results", save),
+            patch.object(updater.track_processor, "fetch_tracks_async", AsyncMock(return_value=tracks)),
             patch.object(updater.snapshot_manager, "persist_to_disk", persist),
             patch.object(updater, "_notify_outside_changes", notify),
         ):

@@ -218,6 +218,7 @@ async def test_main_pipeline_reuses_track_snapshot(
         external_api_service=DummyExternalApiService(),
         retry_handler=retry_handler,
         dry_run=False,
+        fresh_preview=False,
         db_verify_logger=logger,
     )
     # Reading a dependency the test did not configure raises instead of returning a mock.

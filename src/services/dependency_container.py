@@ -68,6 +68,7 @@ class DependencyContainer:
         logging_listener: Optional queue listener for logging
         dry_run: Whether to run in dry-run mode (no changes made)
         skip_api_validation: Whether to skip API auth validation (for non-API commands)
+        fresh_preview: Use empty memory-only caches and bypass the on-disk snapshot during a dry run.
 
     """
 
@@ -82,6 +83,7 @@ class DependencyContainer:
         logging_listener: SafeQueueListener | None = None,
         dry_run: bool = False,
         skip_api_validation: bool = False,
+        fresh_preview: bool = False,
     ) -> None:
         # Initialize logger properties first
         self._console_logger = console_logger
@@ -104,11 +106,17 @@ class DependencyContainer:
         self._retry_handler: DatabaseRetryHandler | None = None
         self._dry_run = dry_run
         self._skip_api_validation = skip_api_validation
+        self._fresh_preview = dry_run and fresh_preview
 
     @property
     def dry_run(self) -> bool:
         """Whether the application runs in dry-run mode."""
         return self._dry_run
+
+    @property
+    def fresh_preview(self) -> bool:
+        """Whether to use temporary state and save only the preview report."""
+        return self._fresh_preview
 
     @property
     def app_config(self) -> AppConfig:
@@ -324,7 +332,7 @@ class DependencyContainer:
             cache_service = CacheOrchestrator(self.app_config, self._console_logger)
             self._cache_service = cache_service
         if self._library_snapshot_service is None:
-            self._library_snapshot_service = LibrarySnapshotService(self.app_config, self._console_logger)
+            self._library_snapshot_service = LibrarySnapshotService(self.app_config, self._console_logger, enabled=not self._fresh_preview)
         pending_verification = self._pending_verification_service
         if pending_verification is None:
             pending_verification = PendingVerificationService(self.app_config, self._console_logger, self._error_logger, dry_run=self._dry_run)
@@ -367,8 +375,8 @@ class DependencyContainer:
 
         # Initialize services in the correct order
         services: list[tuple[InitializableService | None, str]] = [
-            (self._library_snapshot_service, "Library Snapshot Service"),
-            (self._cache_service, "Cache Service"),
+            (None if self._fresh_preview else self._library_snapshot_service, "Library Snapshot Service"),
+            (None if self._fresh_preview else self._cache_service, "Cache Service"),
             (self._pending_verification_service, "Pending Verification Service"),
             (self._year_lock_service, "Year Lock Service"),
             (self._api_orchestrator, "API Orchestrator"),
@@ -436,8 +444,9 @@ class DependencyContainer:
         # 2. THEN: Save and shutdown cache
         if self._cache_service is not None:
             try:
-                await self._cache_service.save_all_to_disk()
-                self._console_logger.debug("Cache saved successfully")
+                if not self._fresh_preview:
+                    await self._cache_service.save_all_to_disk()
+                    self._console_logger.debug("Cache saved successfully")
             except (OSError, TypeError, ValueError, RuntimeError) as e:
                 self._console_logger.warning("Failed to save cache: %s", e)
             finally:

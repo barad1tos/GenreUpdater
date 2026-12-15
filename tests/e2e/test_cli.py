@@ -19,7 +19,6 @@ from tests.mocks.csv_mock import MockAnalytics, MockLogger
 from tests.mocks.protocol_mocks import MockExternalApiService, MockPendingVerificationService
 
 
-# noinspection PyUnusedLocal
 class TestCLIE2E:
     """End-to-End tests for the command line interface."""
 
@@ -77,6 +76,7 @@ class TestCLIE2E:
         mock_deps.console_logger = MockLogger()
         mock_deps.error_logger = MockLogger()
         mock_deps.analytics = MockAnalytics()
+        mock_deps.fresh_preview = False
 
         # FIX: Add config_path to prevent MagicMock from breaking file operations
         # This is critical - without it, MusicUpdater.__init__() hangs when trying to
@@ -718,10 +718,13 @@ class TestCLIE2E:
             Path(config_path).unlink(missing_ok=True)
 
     @pytest.mark.asyncio
-    async def test_cli_fresh_flag(self) -> None:
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "preview"])
+    async def test_cli_fresh_flag(self, dry_run: bool) -> None:
         """Test --fresh flag functionality."""
         config_path, config_data = self.create_temp_config()
         mock_deps = self.create_mock_dependency_container(config_data)
+        mock_deps.dry_run = dry_run
+        mock_deps.fresh_preview = dry_run
 
         # Mock cache clear method
         mock_deps.cache_service.clear = AsyncMock()
@@ -729,16 +732,19 @@ class TestCLIE2E:
 
         try:
             cli = CLI()
-            args = cli.parse_args(["--config", config_path, "--dry-run", "--fresh"])
+            flags = ["--dry-run"] if dry_run else []
+            args = cli.parse_args(["--config", config_path, "--fresh", *flags])
 
-            with patch("app.orchestrator.is_music_app_running", return_value=True):
+            with (
+                patch("app.orchestrator.is_music_app_running", return_value=True),
+                patch("app.orchestrator.migrate_to_persistent_ids", AsyncMock()),
+            ):
                 orchestrator = Orchestrator(mock_deps)
                 await orchestrator.run_command(args)
 
             assert args.fresh is True
-            # Verify caches were cleared
-            mock_deps.cache_service.clear.assert_called_once()
-            mock_deps.library_snapshot_service.clear_snapshot.assert_called_once()
+            mock_deps.cache_service.clear.assert_awaited_once()
+            assert mock_deps.library_snapshot_service.clear_snapshot.call_count == int(not dry_run)
 
         finally:
             Path(config_path).unlink(missing_ok=True)

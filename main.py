@@ -40,6 +40,11 @@ _COMMANDS_WITHOUT_API = frozenset(
 )
 
 
+def _is_fresh_preview(args: argparse.Namespace) -> bool:
+    """Return whether the run must use fresh data and persist only the preview."""
+    return bool(getattr(args, "dry_run", False) and getattr(args, "fresh", False))
+
+
 async def _setup_environment(args: argparse.Namespace) -> tuple[DependencyContainer, SafeQueueListener | None, logging.Logger, logging.Logger]:
     """Set up configuration, logging, and dependencies.
 
@@ -61,7 +66,8 @@ async def _setup_environment(args: argparse.Namespace) -> tuple[DependencyContai
         os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
 
     # Initialize logging
-    logger_console, logger_error, analytics_logger, db_verify_logger, listener = get_loggers(config)
+    fresh_preview = _is_fresh_preview(args)
+    logger_console, logger_error, analytics_logger, db_verify_logger, listener = get_loggers(config, persist=not fresh_preview)
 
     # Skip API validation for commands that don't need external APIs
     command = getattr(args, "command", None)
@@ -77,6 +83,7 @@ async def _setup_environment(args: argparse.Namespace) -> tuple[DependencyContai
         logging_listener=listener,
         dry_run=args.dry_run,
         skip_api_validation=skip_api_validation,
+        fresh_preview=fresh_preview,
     )
 
     # Initialize all services
@@ -173,7 +180,8 @@ async def main_async() -> None:
 
     finally:
         # Generate analytics reports before cleanup
-        _generate_analytics_report(deps, args, logger_console, logger_error)
+        if not _is_fresh_preview(args):
+            _generate_analytics_report(deps, args, logger_console, logger_error)
 
         # Cleanup resources
         await _cleanup_resources(deps, listener, logger_console, start_time)

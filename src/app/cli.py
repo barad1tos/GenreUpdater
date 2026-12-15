@@ -134,7 +134,7 @@ Examples:
         parser.add_argument(
             "--fresh",
             action="store_true",
-            help="Clear all caches and snapshots before running (fetches fresh data from Music.app)",
+            help="Clear caches and fetch fresh data from Music.app. With --dry-run, use in-memory caches and write only the preview report.",
         )
         parser.add_argument(
             "--force",
