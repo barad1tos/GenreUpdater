@@ -265,6 +265,175 @@ class TestAlbumMatchWithEditionNormalization:
         assert score_without_suffix > score_with_suffix
 
 
+class TestReleaseTypeMatching:
+    """Exercise release kinds through the scorer's public entry point."""
+
+    @pytest.mark.parametrize("release_kind", ["Single", "EP"])
+    def test_itunes_collection_matches_explicit_release_kind(self, release_kind: str) -> None:
+        """An iTunes kind suffix identifies the release even when collectionType says Album."""
+        scorer = ReleaseScorer()
+        target = f"Beacon - {release_kind}"
+        record = {
+            "title": target,
+            "artist": "North",
+            "year": "2019",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        same_kind = scorer.score_original_release(record, "North", target, artist_context=ArtistContext())
+        unknown_kind = scorer.score_original_release({**record, "title": "Beacon"}, "North", target, artist_context=ArtistContext())
+        itunes_album = scorer.score_original_release({**record, "title": "Beacon - Album"}, "North", target, artist_context=ArtistContext())
+        other_kind = scorer.score_original_release(
+            {**record, "title": "Beacon", "source": "musicbrainz", "releasegroup_first_date": "2018"},
+            "North",
+            target,
+            artist_context=ArtistContext(),
+        )
+
+        assert unknown_kind > 0
+        assert same_kind == unknown_kind + scorer.scoring_config.type_album_bonus
+        assert itunes_album == 0
+        assert other_kind == 0
+
+    @pytest.mark.parametrize("release_kind", ["Single", "EP"])
+    def test_short_release_cannot_supply_the_year_of_an_identified_album(self, release_kind: str) -> None:
+        """A name match cannot promote a known short release above the requested album."""
+        scorer = ReleaseScorer(remaster_keywords=["remaster"])
+        record = {
+            "title": f"Beacon (Remastered) - {release_kind}",
+            "artist": "North",
+            "year": "2020",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        score = scorer.score_original_release(record, "North", "Beacon - Album", artist_context=ArtistContext())
+
+        assert score == 0
+
+    @pytest.mark.parametrize(
+        ("format_details", "target_kind", "has_kind_bonus"),
+        [
+            ('Vinyl (7", Single)', "Album", None),
+            ('Vinyl (7", Single)', "Single", True),
+            ("Vinyl (LP, Album, Single Sided)", "Album", True),
+            ("Vinyl (LP, Album, Single Sided)", "Single", None),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', "Album", False),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', "Single", False),
+        ],
+    )
+    def test_discogs_format_distinguishes_same_name_releases(self, format_details: str, target_kind: str, *, has_kind_bonus: bool | None) -> None:
+        """A Discogs release entity can name a known format or an ambiguous multi-format set."""
+        record = {
+            "title": "Beacon",
+            "artist": "North",
+            "year": "2019",
+            "album_type": "release",
+            "format": format_details,
+            "source": "discogs",
+        }
+        scorer = ReleaseScorer()
+        target = f"Beacon - {target_kind}"
+        context = ArtistContext()
+        score = scorer.score_original_release(record, "North", target, artist_context=context)
+        if has_kind_bonus is None:
+            assert score == 0
+            return
+
+        untyped_score = scorer.score_original_release({**record, "format": ""}, "North", target, artist_context=context)
+        expected_bonus = scorer.scoring_config.type_album_bonus if has_kind_bonus else 0
+        assert score == untyped_score + expected_bonus
+
+    @pytest.mark.parametrize(
+        ("source", "title", "kind"),
+        [("discogs", "Beacon - Single", None), ("musicbrainz", "Beacon", "Single")],
+    )
+    def test_explicit_kind_with_missing_album_type(self, source: str, title: str, kind: str | None) -> None:
+        """A catalog title marker or legacy type can identify a known kind without album_type."""
+        record = {
+            "title": title,
+            "artist": "North",
+            "year": "2019",
+            "album_type": None,
+            "type": kind,
+            "source": source,
+        }
+        scorer = ReleaseScorer()
+        context = ArtistContext()
+
+        assert scorer.score_original_release(record, "North", "Beacon - Album", artist_context=context) == 0
+        assert scorer.score_original_release(record, "North", "Beacon - Single", artist_context=context) > 0
+
+    @pytest.mark.parametrize("release_kind", ["EP", "Single"])
+    def test_exact_short_promo_keeps_group_first_date_bonus(self, release_kind: str) -> None:
+        """Only a loosely matched promo loses the benefit of its known group date."""
+        scorer = ReleaseScorer()
+        record = {
+            "title": "Beacon",
+            "artist": "North",
+            "year": "2019",
+            "album_type": release_kind,
+            "source": "musicbrainz",
+            "status": "Promotion",
+        }
+        target = f"Beacon - {release_kind}"
+        context = ArtistContext()
+        without_date = scorer.score_original_release(record, "North", target, artist_context=context)
+        with_date = scorer.score_original_release({**record, "releasegroup_first_date": "2019-04-01"}, "North", target, artist_context=context)
+
+        assert with_date - without_date == scorer.scoring_config.mb_release_group_match_bonus
+
+    def test_matching_remaster_retains_its_reissue_penalty(self) -> None:
+        """Normalizing an edition preserves its separate reissue evidence and matching release kind."""
+        scorer = ReleaseScorer(remaster_keywords=["remaster"], reissue_keywords=["remaster"])
+        original = {
+            "title": "Beacon - EP",
+            "artist": "North",
+            "year": "2019",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        remaster = {**original, "title": "Beacon (Remastered) - EP", "year": "2021"}
+        original_score = scorer.score_original_release(original, "North", "Beacon - EP", artist_context=ArtistContext())
+        remaster_score = scorer.score_original_release(remaster, "North", "Beacon - EP", artist_context=ArtistContext())
+
+        assert remaster_score > 0
+        assert remaster_score == original_score + scorer.scoring_config.reissue_penalty
+
+    def test_an_untagged_title_keeps_existing_album_preference(self) -> None:
+        """An older EP with the same name must retain its short-release penalty."""
+        scorer = ReleaseScorer()
+        context = ArtistContext(period={"start_year": 2012})
+        candidate = {
+            "title": "North",
+            "artist": "North",
+            "source": "musicbrainz",
+            "status": "Official",
+        }
+        album = {**candidate, "year": "2026", "album_type": "Album", "releasegroup_first_date": "2026-01-01"}
+        ep = {**candidate, "year": "2013", "album_type": "EP", "releasegroup_first_date": "2013-01-01"}
+        scorer.current_year = 2026
+
+        assert scorer.score_original_release(album, "North", "North", artist_context=context) > scorer.score_original_release(
+            ep, "North", "North", artist_context=context
+        )
+
+    def test_type_suffix_does_not_strengthen_a_loose_artist_match(self) -> None:
+        """An ambiguous target retains the original treatment of a collaboration record."""
+        scorer = ReleaseScorer()
+        record = {
+            "title": "Beacon - Single",
+            "artist": "North & South",
+            "year": "2021",
+            "album_type": "Album",
+            "source": "itunes",
+        }
+        plain_title = {**record, "title": "Beacon - Edition"}
+        score = scorer.score_original_release(record, "North", "Beacon", artist_context=ArtistContext())
+        comparison = scorer.score_original_release(plain_title, "North", "Beacon", artist_context=ArtistContext())
+
+        assert score == comparison
+
+
 class TestArtistMismatchPenalty:
     """Tests for artist mismatch penalty in scoring."""
 

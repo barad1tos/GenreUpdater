@@ -17,6 +17,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime as dt
+from enum import StrEnum
 from typing import Any, ClassVar, TypedDict
 
 from core.models.metadata_utils import remove_parentheses_with_keywords
@@ -27,6 +28,52 @@ from core.models.track_models import ScoringConfig
 
 # Module-level constant for name normalization
 _NON_ALPHANUM_PATTERN = r"[^\w\s]"
+_RELEASE_KIND_SUFFIX = re.compile(r"\s[-\u2013\u2014]\s+(album|ep|single)\s*$", re.IGNORECASE)
+_DISCOGS_FORMAT_KIND = re.compile(r"[(,]\s*(album|ep|single)\s*(?=[,)])", re.IGNORECASE)
+
+
+class _ReleaseKind(StrEnum):
+    """Release formats that can distinguish works with the same title."""
+
+    ALBUM = "album"
+    EP = "ep"
+    SINGLE = "single"
+
+
+_RELEASE_KINDS = {kind.value: kind for kind in _ReleaseKind}
+_SHORT_RELEASES = frozenset({_ReleaseKind.EP, _ReleaseKind.SINGLE})
+
+
+@dataclass(frozen=True, slots=True)
+class _ReleaseMatch:
+    """Known format and title evidence for one candidate."""
+
+    requested_kind: _ReleaseKind | None
+    catalog_kind: _ReleaseKind | None
+    is_exact: bool
+
+    def has_kind_conflict(self) -> bool:
+        """Return whether two known formats identify different releases."""
+        return self.requested_kind is not None and self.catalog_kind is not None and self.requested_kind != self.catalog_kind
+
+
+def _split_release_kind(title: str) -> tuple[str, _ReleaseKind | None]:
+    """Split a catalog-style release kind from the title used for matching."""
+    suffix = _RELEASE_KIND_SUFFIX.search(title)
+    if suffix and (base_title := title[: suffix.start()].strip()):
+        return base_title, _RELEASE_KINDS[suffix[1].lower()]
+    return title, None
+
+
+def _discogs_release_kind(format_details: str) -> _ReleaseKind | None:
+    """Read the kind from a Discogs format description when every declared kind agrees."""
+    kinds = {_RELEASE_KINDS[marker.lower()] for marker in _DISCOGS_FORMAT_KIND.findall(format_details)}
+    return kinds.pop() if len(kinds) == 1 else None
+
+
+def _release_type_name(release: dict[str, Any]) -> str:
+    """Normalize the provider's primary or legacy release type."""
+    return str(release.get("album_type") or release.get("type") or "").strip().lower()
 
 
 def _normalize_for_comparison(text: str) -> str:
@@ -514,6 +561,37 @@ class ReleaseScorer:
             self.console_logger,  # Use same logger for errors
         )
 
+    def _match_release(
+        self,
+        release: dict[str, Any],
+        artist: str,
+        album: str,
+        source: str,
+    ) -> tuple[str, str, _ReleaseMatch]:
+        """Prepare comparable titles and distinguish albums, EPs, and singles before scoring."""
+        target_title, requested_kind = _split_release_kind(album)
+        title = self._strip_edition_suffix(release.get("title") or "")
+        base_title, title_kind = _split_release_kind(title)
+        catalog_kind = _RELEASE_KINDS.get(_release_type_name(release))
+        if source == "itunes" and requested_kind is not None and catalog_kind == _ReleaseKind.ALBUM:
+            # A generic iTunes collectionType is not evidence of a kind conflict.
+            catalog_kind = None
+        if source == "discogs" and catalog_kind is None and requested_kind is not None:
+            # Discogs uses release/master in album_type and carries the format descriptors separately.
+            catalog_kind = _discogs_release_kind(release.get("format") or "")
+        artist_key = self._normalize_name(artist)
+        title_key = _title_key(target_title)
+        is_same_artist = bool(artist_key and artist_key == self._normalize_name(release.get("artist") or ""))
+        has_base_match = is_same_artist and title_key == _title_key(base_title)
+        if title_kind is not None and (requested_kind is not None or has_base_match):
+            if source == "itunes" or catalog_kind is None:
+                catalog_kind = title_kind
+            if title_kind == catalog_kind:
+                title = base_title
+
+        is_exact = bool(is_same_artist and title_key and title_key == _title_key(title))
+        return title, target_title, _ReleaseMatch(requested_kind, catalog_kind, is_exact)
+
     def _calculate_album_match(
         self,
         release_title_norm: str,
@@ -574,6 +652,8 @@ class ReleaseScorer:
         year_str: str,
         source: str,
         score_components: list[str],
+        *,
+        release_match: _ReleaseMatch,
     ) -> tuple[int, int | None]:
         """Calculate release characteristics score and extract RG first year.
 
@@ -582,6 +662,7 @@ class ReleaseScorer:
             year_str: Release year string
             source: Data source name
             score_components: List to append score messages to
+            release_match: Format and title evidence from the search
 
         Returns:
             Tuple of (characteristics_score, rg_first_year)
@@ -597,13 +678,16 @@ class ReleaseScorer:
             rg_first_year = self._extract_rg_first_year(rg_first_date_str)
             # Only MusicBrainz gets the release group match bonus (RG is a MB concept)
             # Year diff penalty applies to all sources with rg_first_year
-            if rg_first_year is not None and source == "musicbrainz" and year_str == str(rg_first_year):
+            # A promo with a loose title match cannot establish the first release of the requested single or EP.
+            status = str(release.get("status", "")).lower()
+            is_loose_promo = release_match.catalog_kind in _SHORT_RELEASES and not release_match.is_exact and "promo" in status
+            if not is_loose_promo and rg_first_year is not None and source == "musicbrainz" and year_str == str(rg_first_year):
                 rg_match_bonus = cfg.mb_release_group_match_bonus
                 char_score += rg_match_bonus
                 score_components.append(f"MB RG First Date Match: +{rg_match_bonus}")
 
         # Release Type scoring
-        char_score += self._score_release_type(release, score_components)
+        char_score += self._score_release_type(release, source, score_components, release_match=release_match)
 
         # Release Status scoring
         char_score += self._score_release_status(release, score_components)
@@ -630,11 +714,26 @@ class ReleaseScorer:
             self.console_logger.debug("Failed to extract RG first year from '%s': %s", rg_first_date_str, exc)
         return None
 
-    def _score_release_type(self, release: dict[str, Any], score_components: list[str]) -> int:
+    def _score_release_type(self, release: dict[str, Any], source: str, score_components: list[str], *, release_match: _ReleaseMatch) -> int:
         """Score release type (album, EP, single, etc.)."""
         cfg = self.scoring_config
-        raw_release_type: Any = release.get("album_type", release.get("type", ""))
-        release_type = str(raw_release_type).lower()
+        if release_match.catalog_kind in _SHORT_RELEASES and release_match.is_exact:
+            if release_match.requested_kind is not None:
+                score_components.append(f"Requested EP/Single: +{cfg.type_album_bonus}")
+                return cfg.type_album_bonus
+            if source == "itunes":
+                score_components.append("Exact iTunes EP/Single: neutral format")
+                return 0
+
+        release_type = release_match.catalog_kind or _release_type_name(release)
+        if (
+            source == "itunes"
+            and release_match.requested_kind is not None
+            and release_match.catalog_kind is None
+            and release_type == _ReleaseKind.ALBUM
+        ):
+            score_components.append("iTunes collection type: unknown format")
+            return 0
 
         if "album" in release_type:
             bonus = cfg.type_album_bonus
@@ -851,14 +950,10 @@ class ReleaseScorer:
         source = release.get("source", source)
 
         # Strip edition suffixes BEFORE normalization (preserves parentheses for stripping)
-        release_title_stripped = self._strip_edition_suffix(release_title_orig)
+        target_title = self._strip_edition_suffix(album_orig) if album_orig else album_norm
+        release_title_stripped, target_title, release_match = self._match_release(release, artist_norm, target_title, source)
         release_title_norm = self._normalize_name(release_title_stripped)
         release_artist_norm = self._normalize_name(release_artist_orig)
-
-        # If original album name provided, strip editions from it too
-        if album_orig:
-            album_stripped = self._strip_edition_suffix(album_orig)
-            album_norm = self._normalize_name(album_stripped)
 
         # Validate year first (early return if invalid)
         validated_year, is_valid = self._validate_year(year_str, score_components)
@@ -869,8 +964,11 @@ class ReleaseScorer:
         year: int = validated_year
 
         # Another release by the artist says nothing about this album's year, however well the rest matches
-        if not _titles_related(release_title_stripped, album_norm):
+        if not _titles_related(release_title_stripped, target_title):
             self.console_logger.debug("Skipping '%s' (%s) [%s]: its title is unrelated to the album", release_title_orig, year_str, source)
+            return 0
+        if release_match.has_kind_conflict():
+            self.console_logger.debug("Skipping '%s' (%s) [%s]: its release kind differs from the album", release_title_orig, year_str, source)
             return 0
 
         # Apply penalties for current and future year releases
@@ -891,7 +989,7 @@ class ReleaseScorer:
             release_artist_norm,
             artist_norm,
             release_title_norm,
-            album_norm,
+            target_title,
             score_components=score_components,
         )
 
@@ -900,12 +998,14 @@ class ReleaseScorer:
         score += self._calculate_soundtrack_compensation(
             target_artist_norm=artist_norm,
             release_title_norm=release_title_norm,
-            target_album_norm=album_norm,
+            target_album_norm=target_title,
             release_genre=release.get("genre", ""),
             score_components=score_components,
         )
 
-        char_score, rg_first_year = self._calculate_release_characteristics_score(release, year_str, source, score_components)
+        char_score, rg_first_year = self._calculate_release_characteristics_score(
+            release, year_str, source, score_components, release_match=release_match
+        )
         score += char_score
 
         score += self._calculate_contextual_score(year, rg_first_year, artist_context.period, score_components)
