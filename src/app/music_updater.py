@@ -38,7 +38,7 @@ from metrics.change_reports import (
     sync_track_list_with_current,
 )
 from metrics.pending_reports import PendingReports
-from services.api.year_search_coordinator import refresh_release_records
+from services.api.request_executor import refresh_provider_cache
 from services.apple.applescript_executor import inherit_script_lock
 
 if TYPE_CHECKING:
@@ -529,13 +529,15 @@ class MusicUpdater:
             entries = await queue.get_all_pending_albums()
             schedule = PendingSchedule.open(self.pending_reports.schedule_path, revision, entries)
             recovering = self.pending_reports.has_unfinished_writes()
-            if not recovering and schedule.take_main_turn():
+            if schedule.take_main_turn():
                 self.console_logger.info("LaunchAgent selected the main pipeline after pending verification")
                 return False
             due, _ = await queue.get_verification_batch()
             candidates = schedule.select(entries, due)
             if not candidates and not recovering:
                 self.console_logger.info("LaunchAgent found no pending albums due for verification")
+                return False
+            if not self.pending_reports.retry():
                 return False
             schedule.start_pending()
             self.console_logger.info("LaunchAgent selected pending verification (%d eligible albums, recovery=%s)", len(candidates), recovering)
@@ -555,7 +557,7 @@ class MusicUpdater:
             await self._run_verify_pending(_force, None, set())
             return
         with self.pending_reports.lock_writes() as descriptor:
-            if descriptor is not None:
+            if descriptor is not None and self.pending_reports.retry():
                 await self._run_locked_pending(_force, descriptor)
 
     async def _run_locked_pending(
@@ -567,8 +569,6 @@ class MusicUpdater:
         schedule: PendingSchedule | None = None,
     ) -> None:
         """Recover prior writes and run verification under the inherited lock."""
-        if not self.pending_reports.retry():
-            return
         outside_edits = await self._recover_pending_writes()
         if outside_edits is None:
             msg = "Pending year verification stopped because interrupted writes could not be recovered"
@@ -626,8 +626,8 @@ class MusicUpdater:
                     deferred_count += 1
                     continue
                 try:
-                    refresh_records = schedule is not None and schedule.claim_early_retry(entry)
-                    refresh_context = refresh_release_records() if refresh_records else nullcontext()
+                    refresh_records = schedule is not None and schedule.is_early_retry(entry)
+                    refresh_context = refresh_provider_cache() if refresh_records else nullcontext()
                     with refresh_context:
                         if refresh_records:
                             self.console_logger.info(
@@ -642,6 +642,8 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
+                if refresh_records and schedule is not None:
+                    schedule.finish_early_retry(entry)
                 result = await self._verify_single_pending_album(entry, year_str, journal)
                 if result == "prerelease":
                     await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry, count_attempt=False, strict=True)

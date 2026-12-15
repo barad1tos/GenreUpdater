@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -25,13 +26,15 @@ def test_due_and_release_retry_survive_a_restart(tmp_path: Path) -> None:
     first = PendingSchedule.open(schedule_path, "search-v1", entries)
     assert first.select(entries, [prerelease]) == entries
     first.start_pending()
-    assert first.claim_early_retry(early)
-    assert not first.claim_early_retry(prerelease)
+    assert first.is_early_retry(early)
+    assert not first.is_early_retry(prerelease)
+    first.finish_early_retry(early)
 
     restarted = PendingSchedule.open(schedule_path, "search-v1", entries)
     assert restarted.take_main_turn()
-    assert restarted.select(entries, []) == [remaining]
-    assert restarted.claim_early_retry(remaining)
+    rechecked = replace(remaining, attempt_count=1)
+    assert restarted.select([early, rechecked, prerelease], []) == [rechecked]
+    restarted.finish_early_retry(rechecked)
 
     late = PendingAlbumEntry(now, "Artist", "Queued later", VerificationReason.NO_YEAR_FOUND)
     assert PendingSchedule.open(schedule_path, "search-v1", [late]).select([late], []) == []
@@ -47,7 +50,7 @@ def test_search_revision_is_for_installed_search_logic(tmp_path: Path, monkeypat
     lock.parent.mkdir(parents=True)
     lock.touch()
     shutil.copytree(Path(__file__).resolve().parents[3] / "src", checkout / "src", ignore=shutil.ignore_patterns("__pycache__"))
-    search_file = checkout / "src/services/api/year_search_coordinator.py"
+    search_file = checkout / "src/core/models/script_detection.py"
 
     with patch("app.pending_schedule.os.fstat", return_value=lock.stat()) as descriptor_stat:
         assert deployed_search_revision(tmp_path) is None

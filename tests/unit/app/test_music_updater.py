@@ -1732,7 +1732,9 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
     assert await queue.get_attempt_count("Artist", "Album") == original_attempts + 1
     assert await queue.get_entry("Artist", "Upcoming") is not None
     (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
-    assert "Applied" in report.read_text(encoding="utf-8")
+    with report.open(encoding="utf-8", newline="") as report_file:
+        (row,) = csv.DictReader(report_file)
+    assert (row["track_name"], row["year_before_mgu"], row["year_set_by_mgu"]) == ("Applied", "1999", "2004")
     assert (tmp_path / "library").read_text(encoding="utf-8") == "2004"
     snapshot = await updater.deps.library_snapshot_service.load_snapshot()
     assert snapshot is not None
@@ -1743,6 +1745,28 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
     assert not await restarted.run_scheduled_pending("changed-search")
     assert list((tmp_path / "csv").glob("changes_pending_*.csv")) == [report]
     cast(AsyncMock, restarted.deps.external_api_service.get_album_year).assert_not_awaited()
+
+
+async def test_scheduled_retry_survives_failed_provider_lookup(tmp_path: Path) -> None:
+    """An outage leaves the early lookup eligible after the main pipeline gets its turn."""
+    updater = await pending_recovery_updater(tmp_path, "initialize")
+    lookup = cast(AsyncMock, updater.deps.external_api_service.get_album_year)
+    lookup.side_effect = YearLookupUnavailableError("no provider")
+    assert await updater.run_scheduled_pending("changed-search")
+    restarted = await pending_recovery_updater(tmp_path)
+    assert not await restarted.run_scheduled_pending("changed-search")
+    assert await restarted.run_scheduled_pending("changed-search")
+    cast(AsyncMock, restarted.deps.external_api_service.get_album_year).assert_awaited_once()
+
+
+async def test_failed_scheduled_export_leaves_main_pipeline_eligible(tmp_path: Path) -> None:
+    """A failed CSV export retains its staging file and yields the launch to the main pipeline."""
+    updater = await pending_recovery_updater(tmp_path)
+    staged = updater.pending_reports.schedule_path.with_name("changes_pending_existing.json")
+    staged.parent.mkdir()
+    staged.write_text("invalid staged report", encoding="utf-8")
+    assert not await updater.run_scheduled_pending("changed-search")
+    assert staged.read_text(encoding="utf-8") == "invalid staged report"
 
 
 @pytest.mark.asyncio

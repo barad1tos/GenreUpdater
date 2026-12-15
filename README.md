@@ -205,9 +205,10 @@ changes skip publication.
 `release:patch`, `release:minor`, and `release:major` set the version increment for qualifying PRs.
 `release:skip` excludes an individual PR from automatic publication.
 
-On scheduled launches, the same agent gives due pending albums a separate run, followed by a turn for the main pipeline.
-When the deployed year search changes, existing `no_year_found` entries also get one early lookup with refreshed provider records.
-The schedule is saved next to the pending report journals so restarts do not repeat those early lookups.
+On scheduled launches, the same agent checks pending albums by their individual due dates. It gives the main pipeline the next turn.
+Set `pending_verification.auto_verify_days` to `0` to disable scheduled pending checks.
+When the deployed year search changes, existing `no_year_found` entries also get one early lookup with fresh provider responses.
+The schedule is saved next to the pending report journals. Failed lookups remain eligible, and completed lookups stay recorded across restarts.
 
 1. Run **CI** on `main` with `release_mode=plan` to preview tags. Planning has read-only access.
 2. Run **CI** on `main` with `release_mode=bootstrap` and the desired `release_bump`

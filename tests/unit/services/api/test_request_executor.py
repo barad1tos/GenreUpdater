@@ -18,6 +18,7 @@ from services.api.request_executor import (
     ApiRequestError,
     ApiRequestExecutor,
     TransientRequestError,
+    refresh_provider_cache,
 )
 from tests.mocks.protocol_mocks import MockCacheService
 
@@ -637,6 +638,7 @@ class TestPrepareRequest:
         self,
         executor: ApiRequestExecutor,
         mock_session: MagicMock,
+        mock_rate_limiters: dict[str, "ApiRateLimiter"],
     ) -> None:
         """Test successful request preparation."""
         executor.set_session(mock_session)
@@ -646,7 +648,7 @@ class TestPrepareRequest:
         assert result is not None
         headers, limiter, _timeout = result
         assert isinstance(headers, dict)
-        assert limiter is not None
+        assert limiter is mock_rate_limiters["musicbrainz"]
 
     def test_prepare_request_discogs_adds_auth(
         self,
@@ -783,6 +785,13 @@ class TestExecuteRequest:
         result = await executor.execute_request("musicbrainz", "https://api.example.com/search", params={"artist": "Test"})
 
         assert result == cached_data
+
+        new_answer = {"results": [{"title": "New album"}]}
+        with patch.object(ApiRequestExecutor, "_execute_with_retry", AsyncMock(return_value=new_answer)) as request:
+            with refresh_provider_cache():
+                assert await executor.execute_request("musicbrainz", "https://api.example.com/search", params={"artist": "Test"}) == new_answer
+            request.assert_awaited_once()
+        assert await executor.execute_request("musicbrainz", "https://api.example.com/search", params={"artist": "Test"}) == cached_data
 
     @pytest.mark.asyncio
     async def test_execute_request_no_session(

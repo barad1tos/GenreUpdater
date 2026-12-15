@@ -7,11 +7,13 @@ caching, and response processing for external API calls.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import secrets
 import time
 import urllib.parse
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
@@ -21,6 +23,8 @@ import aiohttp
 from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from core.models.protocols import CacheServiceProtocol
     from services.api.api_base import ApiRateLimiter
 
@@ -36,6 +40,22 @@ LOGGABLE_REQUEST_HEADERS = ("User-Agent", "Accept", "Accept-Encoding", "Content-
 HTTP_NOT_FOUND = 404
 HTTP_FORBIDDEN = 403
 MAX_RETRY_DELAY_SECONDS = 120.0
+_REFRESH_PROVIDER_CACHE = contextvars.ContextVar("refresh_provider_cache", default=False)
+
+
+@contextmanager
+def refresh_provider_cache() -> Generator[None]:
+    """Refresh provider answers in the current search and its child tasks."""
+    token = _REFRESH_PROVIDER_CACHE.set(True)
+    try:
+        yield
+    finally:
+        _REFRESH_PROVIDER_CACHE.reset(token)
+
+
+def refreshing_provider_cache() -> bool:
+    """Return whether this search should fetch fresh provider answers."""
+    return _REFRESH_PROVIDER_CACHE.get()
 
 
 class ApiRequestError(Exception):
@@ -194,7 +214,7 @@ class ApiRequestExecutor:
 
         # Build cache key and check cache first
         cache_key = self._build_cache_key(api_name, url, params)
-        cached_result = await self._check_cache(cache_key, api_name, url)
+        cached_result = None if refreshing_provider_cache() else await self._check_cache(cache_key, api_name, url)
         if cached_result is not None:
             if api_name == "itunes":
                 self.console_logger.debug("[%s] Using cached result", api_name)

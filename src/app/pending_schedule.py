@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import json
 import os
 from dataclasses import dataclass
 from errno import EBADF
@@ -21,8 +20,12 @@ if TYPE_CHECKING:
 
 
 _SEARCH_SOURCES = (
+    "core/models/metadata_utils.py",
     "core/models/normalization.py",
+    "core/models/release_record.py",
+    "core/models/script_detection.py",
     "core/models/search_strategy.py",
+    "core/models/validators.py",
     "services/api/api_base.py",
     "services/api/applemusic.py",
     "services/api/discogs.py",
@@ -72,18 +75,12 @@ def deployed_search_revision(project_root: Path) -> str | None:
     return digest.hexdigest()
 
 
-def _retry_key(entry: PendingAlbumEntry) -> str:
-    """Identify the selected queue entry across invocations without keeping its metadata."""
-    identity = [entry.artist, entry.album, entry.last_check_at.isoformat(), entry.attempt_count]
-    return sha256(json.dumps(identity).encode()).hexdigest()
-
-
 class _ScheduleState(BaseModel):
     """Remember which searches were activated and which early checks remain."""
 
     revision: str = ""
     seen: set[str] = Field(default_factory=set)
-    early_retries: set[str] = Field(default_factory=set)
+    early_retries: set[tuple[str, str]] = Field(default_factory=set)
     main_next: bool = False
 
 
@@ -115,7 +112,7 @@ class PendingSchedule:
             state.revision = revision
             state.early_retries = set()
             if revision not in state.seen:
-                state.early_retries = {_retry_key(entry) for entry in entries if entry.reason == VerificationReason.NO_YEAR_FOUND}
+                state.early_retries = {(entry.artist, entry.album) for entry in entries if entry.reason == VerificationReason.NO_YEAR_FOUND}
             state.seen.add(revision)
             schedule._save()
         return schedule
@@ -131,7 +128,7 @@ class PendingSchedule:
             Each eligible entry once.
         """
         due_identities = {(entry.artist, entry.album) for entry in due}
-        return [entry for entry in entries if (entry.artist, entry.album) in due_identities or self._is_early_retry(entry)]
+        return [entry for entry in entries if (entry.artist, entry.album) in due_identities or self.is_early_retry(entry)]
 
     def start_pending(self) -> None:
         """Give the ordinary pipeline the next turn even if this run is interrupted."""
@@ -147,24 +144,18 @@ class PendingSchedule:
         self._save()
         return True
 
-    def claim_early_retry(self, entry: PendingAlbumEntry) -> bool:
-        """Record a one-off retry before making external requests.
+    def finish_early_retry(self, entry: PendingAlbumEntry) -> None:
+        """Record that the providers completed an early lookup.
 
         Args:
-            entry: The currently selected queue entry.
-
-        Returns:
-            Whether the lookup should refresh the saved release records.
+            entry: The selected album whose lookup completed.
         """
-        if not self._is_early_retry(entry):
-            return False
-        self._state.early_retries.remove(_retry_key(entry))
+        self._state.early_retries.remove((entry.artist, entry.album))
         self._save()
-        return True
 
-    def _is_early_retry(self, entry: PendingAlbumEntry) -> bool:
-        """Check whether this exact no-year entry still has an early retry."""
-        return entry.reason == VerificationReason.NO_YEAR_FOUND and _retry_key(entry) in self._state.early_retries
+    def is_early_retry(self, entry: PendingAlbumEntry) -> bool:
+        """Check whether the album is still pending for a year and has an early retry."""
+        return entry.reason == VerificationReason.NO_YEAR_FOUND and (entry.artist, entry.album) in self._state.early_retries
 
     def _save(self) -> None:
         """Publish the latest schedule as one file."""

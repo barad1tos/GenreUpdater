@@ -14,7 +14,8 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.script_detection import ScriptType
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext
-from services.api.year_search_coordinator import ProviderTally, YearSearchCoordinator, refresh_release_records
+from services.api.request_executor import refresh_provider_cache
+from services.api.year_search_coordinator import ProviderTally, YearSearchCoordinator
 from tests.factories import create_test_app_config, release_record
 from tests.mocks.protocol_mocks import MockCacheService
 
@@ -1148,7 +1149,7 @@ class TestProviderResultCache:
         )
 
         assert await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album") == []
-        with refresh_release_records():
+        with refresh_provider_cache():
             refreshed = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
         assert [release["year"] for release in refreshed] == ["2025"]
         assert await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album") == refreshed
