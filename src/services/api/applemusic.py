@@ -116,6 +116,7 @@ class AppleMusicClient(BaseApiClient):
 
         Returns:
             Release records, empty when iTunes has nothing for the album
+
         """
         # iTunes Search works best with "artist album"; aiohttp encodes the parameters
         search_term = f"{artist_norm} {album_norm}".strip()
@@ -135,7 +136,9 @@ class AppleMusicClient(BaseApiClient):
         )
 
         # Search results, else the artist's albums from the lookup fallback
-        results = (_results_of(response_data, self.base_url) if response_data else []) or await self._try_lookup_fallback(artist_norm, search_term)
+        results = (_results_of(response_data, self.base_url) if response_data is not None else []) or await self._try_lookup_fallback(
+            artist_norm, search_term
+        )
         if not results:
             self.console_logger.info("[itunes] No results found for query: '%s'", search_term)
             return []
@@ -180,12 +183,15 @@ class AppleMusicClient(BaseApiClient):
     ) -> list[dict[str, Any]]:
         """Try artist lookup as fallback when search returns no results.
 
+        An artist search or album lookup error propagates to the caller.
+
         Args:
             artist_norm: Normalized artist name
             search_term: Original search term for logging
 
         Returns:
-            List of album results from lookup, or empty list if fallback fails
+            List of album results, empty when no matching artist or album was found
+
         """
         self.console_logger.debug(
             "[itunes] Search returned no results for '%s', trying artist lookup fallback",
@@ -356,13 +362,16 @@ class AppleMusicClient(BaseApiClient):
         return response_data
 
     async def _find_artist_ids(self, artist_norm: str) -> list[int]:
-        """Find candidate IDs by searching iTunes for an artist name.
+        """Find candidate IDs by searching iTunes for an exact normalized artist name.
+
+        A failed request or a malformed answer propagates as ApiRequestError.
 
         Args:
             artist_norm: Normalized artist name
 
         Returns:
-            IDs for exact name matches in search order, without duplicates
+            Positive integer IDs for exact name matches in search order, without duplicates
+
         """
         params = {
             "term": artist_norm,
@@ -379,8 +388,8 @@ class AppleMusicClient(BaseApiClient):
             base_delay=0.5,
         )
 
-        if not response_data:
-            self.console_logger.debug("[itunes] No response finding artist ID for: '%s'", artist_norm)
+        if response_data is None:
+            self.console_logger.debug("[itunes] Artist search returned HTTP 404 for '%s'", artist_norm)
             return []
 
         results = _results_of(response_data, self.base_url)
@@ -412,11 +421,14 @@ class AppleMusicClient(BaseApiClient):
     async def _lookup_artist_albums(self, artist_ids: list[int]) -> list[dict[str, Any]]:
         """Look up albums for all matching artist IDs in one request.
 
+        A failed request or a malformed answer propagates as ApiRequestError.
+
         Args:
             artist_ids: iTunes artist IDs from exact name matches
 
         Returns:
             Albums credited to one of the requested artists
+
         """
         lookup_url = f"{ITUNES_BASE_URL}/lookup"
         params = {
@@ -434,8 +446,8 @@ class AppleMusicClient(BaseApiClient):
             base_delay=0.5,
         )
 
-        if not response_data:
-            self.console_logger.debug("[itunes] No response from lookup for artist IDs %s", artist_ids)
+        if response_data is None:
+            self.console_logger.debug("[itunes] Lookup returned HTTP 404 for artist IDs %s", artist_ids)
             return []
 
         # Lookup can include collections credited to another artist, such as a compilation featuring a match.

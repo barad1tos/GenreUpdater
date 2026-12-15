@@ -1139,12 +1139,14 @@ class TestProviderResultCache:
     async def test_answers_are_cached_and_failures_are_not(self, default_config: AppConfig) -> None:
         """Found and empty answers are stored per provider; a failed provider stores nothing."""
         cache = MockCacheService()
+        itunes = self.create_client([])
+        itunes.fetch_release_records.side_effect = [ApiRequestError("itunes", "u", "HTTP 503", status=503), []]
         coordinator = self.create_coordinator(
             default_config,
             cache,
             musicbrainz=self.create_client([{"title": "Album", "year": "1999"}]),
             discogs=self.create_client([]),
-            itunes=self.create_client(ApiRequestError("itunes", "u", "HTTP 503", status=503)),
+            itunes=itunes,
         )
 
         await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
@@ -1155,7 +1157,12 @@ class TestProviderResultCache:
         assert musicbrainz_entry.api_response == {"records": [{"title": "Album", "year": "1999"}]}
         assert discogs_entry is not None
         assert discogs_entry.api_response == {"records": []}
-        assert await cache.get_cached_api_result("artist", "album", "itunes") is None
+        assert {entry.source for entry in cache.api_cache.values()} == {"musicbrainz", "discogs"}
+
+        await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
+
+        assert itunes.fetch_release_records.await_count == 2
+        assert len(cache.api_cache) == 3
 
     @pytest.mark.asyncio
     async def test_rejected_token_caches_nothing(self, default_config: AppConfig) -> None:

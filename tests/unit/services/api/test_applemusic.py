@@ -333,19 +333,7 @@ class TestFetchAndScore:
         mock_api_request_func: AsyncMock,
         mock_score_func: MagicMock,
     ) -> None:
-        """Test fallback triggers when API returns None instead of empty results.
-
-        Covers the full expression: `response_data.get(...) if response_data else [] or
-        await self._try_lookup_fallback(...)`.
-        When make_api_request_func returns None (network issue, timeout, etc.),
-        the empty list result from the conditional expression should trigger the
-        fallback lookup.
-
-        Context for debugging:
-        - Who: iTunes Search API client
-        - What: Primary search returned None, fallback to artist lookup
-        - Why: Network issues or API returning null response
-        """
+        """An HTTP 404 from the album search still allows the artist lookup fallback."""
         album_result = {
             "wrapperType": "collection",
             "artistId": 54619,
@@ -354,7 +342,7 @@ class TestFetchAndScore:
             "releaseDate": "2001-05-15T07:00:00Z",
         }
         mock_api_request_func.side_effect = [
-            None,  # Primary search: None response (network issue/timeout)
+            None,  # Primary search: HTTP 404
             {"results": [{"artistId": 54619, "artistName": "Tool"}]},  # Artist search
             {"results": [{"wrapperType": "artist"}, album_result]},  # Lookup: albums
         ]
@@ -1222,17 +1210,19 @@ class TestMalformedAnswers:
     """iTunes answers an empty search with an empty list, so a body without the list is a failure, not "nothing found"."""
 
     @pytest.mark.asyncio
-    async def test_search_without_results_fails(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+    @pytest.mark.parametrize("body", [{}, {"resultCount": 0}])
+    async def test_search_without_results_fails(self, client: AppleMusicClient, mock_api_request_func: AsyncMock, body: dict[str, Any]) -> None:
         """A search body missing "results" fails the lookup instead of being cached as empty."""
-        mock_api_request_func.return_value = {"resultCount": 0}
+        mock_api_request_func.return_value = body
 
         with pytest.raises(ApiRequestError):
             await client.fetch_release_records("artist", "album")
 
     @pytest.mark.asyncio
-    async def test_lookup_fallback_requires_results(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+    @pytest.mark.parametrize("body", [{}, {"resultCount": 0}])
+    async def test_lookup_fallback_requires_results(self, client: AppleMusicClient, mock_api_request_func: AsyncMock, body: dict[str, Any]) -> None:
         """The artist search and the album lookup of the fallback reject an answer without a results list."""
-        mock_api_request_func.return_value = {"resultCount": 0}
+        mock_api_request_func.return_value = body
 
         with pytest.raises(ApiRequestError):
             await client._find_artist_ids("artist")
