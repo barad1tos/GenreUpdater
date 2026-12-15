@@ -538,25 +538,20 @@ class MusicUpdater:
         start_time = time.time()
         pending_verification = self.deps.pending_verification_service
         candidates, pending_count = await pending_verification.get_verification_batch(force=force)
-
-        if not pending_count:
-            self.console_logger.info(
-                "%s %s | no albums pending",
-                LogFormat.label("PENDING"),
-                LogFormat.dim("SKIP"),
-            )
-            return
-
         albums_to_verify = [entry for entry in candidates if (entry.artist, entry.album) not in outside_edits]
         skipped_count = pending_count - len(albums_to_verify)
 
         if not albums_to_verify:
-            self.console_logger.info(
-                "%s %s | %s pending, none due yet",
-                LogFormat.label("PENDING"),
-                LogFormat.dim("SKIP"),
-                LogFormat.number(pending_count),
-            )
+            if pending_count:
+                self.console_logger.info(
+                    "%s %s | %s pending, none due yet",
+                    LogFormat.label("PENDING"),
+                    LogFormat.dim("SKIP"),
+                    LogFormat.number(pending_count),
+                )
+            else:
+                self.console_logger.info("%s %s | no albums pending", LogFormat.label("PENDING"), LogFormat.dim("SKIP"))
+            await self._refresh_pending_attempts_report()
             return
 
         selection_label = "forced" if force else "due"
@@ -608,12 +603,13 @@ class MusicUpdater:
         finally:
             # Keep completed writes even if verification stopped before checking every album.
             report_saved = await self._persist_pending_results(verified, journal)
+            attempts_saved = report_saved and await self._refresh_pending_attempts_report()
 
         if not report_saved:
             self.console_logger.warning("Pending verification did not finish publishing its writes; retry to recover the journal")
             return
-        if not self.deps.dry_run:
-            await pending_verification.generate_problematic_albums_report(min_attempts=int(self.app_config.reporting.min_attempts_for_report))
+        if not attempts_saved:
+            return
 
         checked_count = len(albums_to_verify) - deferred_count
         if checked_count == 0:
@@ -651,6 +647,17 @@ class MusicUpdater:
                 LogFormat.dim(str(unavailable_count)),
                 LogFormat.duration(duration),
             )
+
+    async def _refresh_pending_attempts_report(self) -> bool:
+        """Refresh the live attempts report while leaving previews read-only."""
+        if self.deps.dry_run:
+            return True
+        min_attempts = int(self.app_config.reporting.min_attempts_for_report)
+        reported_count = await self.deps.pending_verification_service.generate_problematic_albums_report(min_attempts=min_attempts)
+        if reported_count is None:
+            self.console_logger.warning("Cannot save the pending album attempts report. Check its path and retry pending verification.")
+            return False
+        return True
 
     async def run_verify_database(self, force: bool = False) -> None:
         """Verify track database against Music.app.

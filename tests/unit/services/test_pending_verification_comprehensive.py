@@ -1,6 +1,7 @@
 """Comprehensive unit tests for the pending verification service."""
 
 import asyncio
+import csv
 import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
@@ -246,15 +247,12 @@ async def test_generate_problematic_albums_report(
     )
 
     report_path = Path(service.pending_file_path).with_name("report.csv")
-    with patch("pathlib.Path.open", mock_open()) as mocked_open:
-        count = await service.generate_problematic_albums_report(
-            min_attempts=2,
-            report_path=str(report_path),
-        )
+    count = await service.generate_problematic_albums_report(min_attempts=2, report_path=str(report_path))
 
     assert count == 1
-    handle = mocked_open.return_value.__enter__.return_value
-    handle.write.assert_called()
+    with report_path.open(encoding="utf-8", newline="") as stream:
+        (row,) = csv.DictReader(stream, strict=True)
+    assert (row["Album"], row["Total Attempts"]) == ("Album", "2")
 
 
 @pytest.mark.asyncio

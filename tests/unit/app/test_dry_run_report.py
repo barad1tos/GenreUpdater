@@ -335,6 +335,61 @@ async def test_pending_verification_refreshes_attempts_report(tmp_path: Path, mo
     assert "Generated problematic albums report" in caplog.text
 
 
+async def test_pending_report_retries_without_another_lookup(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """A failed report publication preserves the previous CSV and can retry after the album is rescheduled."""
+    orchestrator = _make_orchestrator(tmp_path, "preview.json", dry_run=False)
+    config = orchestrator.config
+    config.reporting.min_attempts_for_report = 2
+    config.pending_verification.auto_verify_days = 1
+    pending = orchestrator.deps.pending_verification_service
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime.now(UTC) - timedelta(days=60)
+        await pending.mark_for_verification("Checked artist", "Checked album")
+    report = tmp_path / config.reporting.problematic_albums_path
+    report.parent.mkdir(parents=True)
+    previous_report = b"Previous report\n"
+    report.write_bytes(previous_report)
+    replace = Path.replace
+
+    def fail_report_replace(path: Path, target: Path | str) -> Path:
+        """Fail only the report publication after the queue has been saved."""
+        if target == report:
+            msg = "Report destination temporarily unavailable"
+            raise OSError(msg)
+        return replace(path, target)
+
+    lookup = AsyncMock(return_value=(None, False, 0, {}))
+    with (
+        patch.object(orchestrator.deps.year_lock_service, "get_locked_year", return_value=None),
+        patch.object(orchestrator.deps.external_api_service, "get_album_year", lookup),
+        patch.object(DatabaseVerifier, "should_auto_verify", return_value=False),
+        patch.object(MusicUpdater, "run_main_pipeline"),
+        caplog.at_level(logging.INFO),
+    ):
+        with patch.object(Path, "replace", fail_report_replace):
+            assert await orchestrator.run_command(CLI().parse_args([])) == 0
+
+        assert report.read_bytes() == previous_report
+        assert "Report destination temporarily unavailable" in caplog.text
+        assert "Generated problematic albums report" not in caplog.text
+        assert await pending.should_auto_verify()
+        assert await pending.get_attempt_count("Checked artist", "Checked album") == 2
+        due, _ = await pending.get_verification_batch()
+        assert not due
+
+        assert await orchestrator.run_command(CLI().parse_args([])) == 0
+        with report.open(encoding="utf-8", newline="") as stream:
+            (row,) = csv.DictReader(stream, strict=True)
+        assert (row["Album"], row["Total Attempts"]) == ("Checked album", "2")
+        assert "Generated problematic albums report" in caplog.text
+        report_mtime = report.stat().st_mtime_ns
+
+        assert await orchestrator.run_command(CLI().parse_args([])) == 0
+        assert report.stat().st_mtime_ns == report_mtime
+
+    lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False)
+
+
 @pytest.mark.parametrize(
     ("flags", "music_running", "expected_album"),
     [

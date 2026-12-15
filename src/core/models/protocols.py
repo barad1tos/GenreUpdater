@@ -605,14 +605,14 @@ class PendingVerificationServiceProtocol(Protocol):
     async def generate_problematic_albums_report(
         self,
         min_attempts: int = 3,
-    ) -> int:
+    ) -> int | None:
         """Generate report of albums that failed to get year after multiple attempts.
 
         Args:
             min_attempts: Minimum number of attempts to consider problematic
 
         Returns:
-            Number of problematic albums found
+            Number of problematic albums found, or None if the report could not be saved.
 
         """
         ...

@@ -1488,7 +1488,7 @@ class TestPendingVerificationWrites:
         remove.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("failure", ["next-album", "pending-queue", "snapshot"])
+    @pytest.mark.parametrize("failure", ["next-album", "cancelled", "pending-queue", "snapshot"])
     async def test_a_run_that_stops_halfway_still_folds_what_it_wrote(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str) -> None:
         track = TrackDict(id="1", name="T", artist="A", album="B", year="1999")
         written = [track.copy(year="2004", year_set_by_mgu="2004")]
@@ -1497,8 +1497,9 @@ class TestPendingVerificationWrites:
         write_result = (written, [self._year_change(track, "2004")])
         write = AsyncMock(return_value=write_result)
         updater.year_retriever.write_album_year = write
-        error = RuntimeError("verification interrupted")
-        if failure == "next-album":
+        error = asyncio.CancelledError("verification interrupted") if failure == "cancelled" else RuntimeError("verification interrupted")
+        next_album_interrupted = failure in {"next-album", "cancelled"}
+        if next_album_interrupted:
             second = TrackDict(id="2", name="U", artist="C", album="D", year="1999")
             monkeypatch.setattr(updater.deps, "pending_verification_service", self._due(("A", "B"), ("C", "D")))
             updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[track], [second]])
@@ -1508,8 +1509,16 @@ class TestPendingVerificationWrites:
         else:
             persist.side_effect = error
 
-        with pytest.raises(RuntimeError, match="verification interrupted"):
+        with (
+            patch.object(updater.deps.pending_verification_service, "generate_problematic_albums_report") as refresh_report,
+            pytest.raises(type(error), match="verification interrupted"),
+        ):
             await updater.run_verify_pending()
+
+        if next_album_interrupted:
+            refresh_report.assert_awaited_once()
+        else:
+            refresh_report.assert_not_awaited()
 
         persist.assert_awaited_once_with([self._year_change(track, "2004")])
         (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
