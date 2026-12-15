@@ -281,6 +281,8 @@ class TestReleaseTypeMatching:
             "source": "itunes",
         }
         same_kind = scorer.score_original_release(record, "North", target, artist_context=ArtistContext())
+        unknown_kind = scorer.score_original_release({**record, "title": "Beacon"}, "North", target, artist_context=ArtistContext())
+        itunes_album = scorer.score_original_release({**record, "title": "Beacon - Album"}, "North", target, artist_context=ArtistContext())
         other_kind = scorer.score_original_release(
             {**record, "title": "Beacon", "source": "musicbrainz", "releasegroup_first_date": "2018"},
             "North",
@@ -288,7 +290,9 @@ class TestReleaseTypeMatching:
             artist_context=ArtistContext(),
         )
 
-        assert same_kind > 0
+        assert unknown_kind > 0
+        assert same_kind == unknown_kind + scorer.scoring_config.type_album_bonus
+        assert itunes_album == 0
         assert other_kind == 0
 
     @pytest.mark.parametrize("release_kind", ["Single", "EP"])
@@ -307,16 +311,17 @@ class TestReleaseTypeMatching:
         assert score == 0
 
     @pytest.mark.parametrize(
-        ("format_details", "target_kind", "can_match"),
+        ("format_details", "target_kind", "has_kind_bonus"),
         [
-            ('Vinyl (7", Single)', "Album", False),
+            ('Vinyl (7", Single)', "Album", None),
+            ('Vinyl (7", Single)', "Single", True),
             ("Vinyl (LP, Album, Single Sided)", "Album", True),
-            ("Vinyl (LP, Album, Single Sided)", "Single", False),
-            ('Vinyl (LP, Album), Vinyl (7", Single)', "Album", True),
-            ('Vinyl (LP, Album), Vinyl (7", Single)', "Single", True),
+            ("Vinyl (LP, Album, Single Sided)", "Single", None),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', "Album", False),
+            ('Vinyl (LP, Album), Vinyl (7", Single)', "Single", False),
         ],
     )
-    def test_discogs_format_distinguishes_same_name_releases(self, format_details: str, target_kind: str, *, can_match: bool) -> None:
+    def test_discogs_format_distinguishes_same_name_releases(self, format_details: str, target_kind: str, *, has_kind_bonus: bool | None) -> None:
         """A Discogs release entity can name a known format or an ambiguous multi-format set."""
         record = {
             "title": "Beacon",
@@ -326,9 +331,37 @@ class TestReleaseTypeMatching:
             "format": format_details,
             "source": "discogs",
         }
-        score = ReleaseScorer().score_original_release(record, "North", f"Beacon - {target_kind}", artist_context=ArtistContext())
+        scorer = ReleaseScorer()
+        target = f"Beacon - {target_kind}"
+        context = ArtistContext()
+        score = scorer.score_original_release(record, "North", target, artist_context=context)
+        if has_kind_bonus is None:
+            assert score == 0
+            return
 
-        assert (score > 0) == can_match
+        untyped_score = scorer.score_original_release({**record, "format": ""}, "North", target, artist_context=context)
+        expected_bonus = scorer.scoring_config.type_album_bonus if has_kind_bonus else 0
+        assert score == untyped_score + expected_bonus
+
+    @pytest.mark.parametrize(
+        ("source", "title", "kind"),
+        [("discogs", "Beacon - Single", None), ("musicbrainz", "Beacon", "Single")],
+    )
+    def test_explicit_kind_with_missing_album_type(self, source: str, title: str, kind: str | None) -> None:
+        """A catalog title marker or legacy type can identify a known kind without album_type."""
+        record = {
+            "title": title,
+            "artist": "North",
+            "year": "2019",
+            "album_type": None,
+            "type": kind,
+            "source": source,
+        }
+        scorer = ReleaseScorer()
+        context = ArtistContext()
+
+        assert scorer.score_original_release(record, "North", "Beacon - Album", artist_context=context) == 0
+        assert scorer.score_original_release(record, "North", "Beacon - Single", artist_context=context) > 0
 
     @pytest.mark.parametrize("release_kind", ["EP", "Single"])
     def test_exact_short_promo_keeps_group_first_date_bonus(self, release_kind: str) -> None:

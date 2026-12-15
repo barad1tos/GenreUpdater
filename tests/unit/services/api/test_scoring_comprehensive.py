@@ -44,6 +44,8 @@ def test_exact_single_beats_promo_with_a_partial_title() -> None:
         ScoredRelease(**record, score=scorer.score_original_release(dict(record), "Zwyntar", "Земля", artist_context=ArtistContext()))
         for record in (promo, single)
     ]
+    promo_without_date = {**promo, "releasegroup_first_date": None}
+    assert candidates[0]["score"] == scorer.score_original_release(promo_without_date, "Zwyntar", "Земля", artist_context=ArtistContext())
     year, _, _ = resolver.select_best_year(resolver.aggregate_year_scores(candidates), candidates, existing_year="2020")
 
     assert year == "2026"

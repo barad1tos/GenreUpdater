@@ -71,6 +71,11 @@ def _discogs_release_kind(format_details: str) -> _ReleaseKind | None:
     return kinds.pop() if len(kinds) == 1 else None
 
 
+def _release_type_name(release: dict[str, Any]) -> str:
+    """Normalize the provider's primary or legacy release type."""
+    return str(release.get("album_type") or release.get("type") or "").strip().lower()
+
+
 def _normalize_for_comparison(text: str) -> str:
     """Normalize text for comparison by removing non-alphanumeric chars and lowercasing.
 
@@ -567,7 +572,10 @@ class ReleaseScorer:
         target_title, requested_kind = _split_release_kind(album)
         title = self._strip_edition_suffix(release.get("title") or "")
         base_title, title_kind = _split_release_kind(title)
-        catalog_kind = _RELEASE_KINDS.get(str(release.get("album_type", release.get("type"))).strip().lower())
+        catalog_kind = _RELEASE_KINDS.get(_release_type_name(release))
+        if source == "itunes" and requested_kind is not None and catalog_kind == _ReleaseKind.ALBUM:
+            # A generic iTunes collectionType is not evidence of a kind conflict.
+            catalog_kind = None
         if source == "discogs" and catalog_kind is None and requested_kind is not None:
             # Discogs uses release/master in album_type and carries the format descriptors separately.
             catalog_kind = _discogs_release_kind(release.get("format") or "")
@@ -576,8 +584,7 @@ class ReleaseScorer:
         is_same_artist = bool(artist_key and artist_key == self._normalize_name(release.get("artist") or ""))
         has_base_match = is_same_artist and title_key == _title_key(base_title)
         if title_kind is not None and (requested_kind is not None or has_base_match):
-            if source == "itunes":
-                # iTunes collectionType can be "Album" even when the title marks a single or EP.
+            if source == "itunes" or catalog_kind is None:
                 catalog_kind = title_kind
             if title_kind == catalog_kind:
                 title = base_title
@@ -718,8 +725,15 @@ class ReleaseScorer:
                 score_components.append("Exact iTunes EP/Single: neutral format")
                 return 0
 
-        raw_release_type: Any = release_match.catalog_kind or release.get("album_type", release.get("type", ""))
-        release_type = str(raw_release_type).lower()
+        release_type = release_match.catalog_kind or _release_type_name(release)
+        if (
+            source == "itunes"
+            and release_match.requested_kind is not None
+            and release_match.catalog_kind is None
+            and release_type == _ReleaseKind.ALBUM
+        ):
+            score_components.append("iTunes collection type: unknown format")
+            return 0
 
         if "album" in release_type:
             bonus = cfg.type_album_bonus
