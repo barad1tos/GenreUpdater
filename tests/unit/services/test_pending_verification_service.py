@@ -135,8 +135,42 @@ def test_generate_album_key_uses_hash_service(service: PendingVerificationServic
         return_value="hashed-key",
     ) as hash_mock:
         key = service.generate_album_key(" Artist ", " Album ")
-    hash_mock.assert_called_once_with("Artist|Album")
+    hash_mock.assert_called_once_with('["Artist","Album"]')
     assert key == "hashed-key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_csv", [False, True], ids=["new-marks", "existing-csv"])
+async def test_album_keys_distinguish_delimiters(service: PendingVerificationService, existing_csv: bool) -> None:
+    """Keep different artist and album pairs independent through the persisted queue."""
+    first = ("Artist|Guest", "Album")
+    second = ("Artist", "Guest|Album")
+    marked_at = datetime.now(UTC) - timedelta(days=service.verification_interval_days + 1)
+    if existing_csv:
+        with Path(service.pending_file_path).open("w", encoding="utf-8", newline="") as stream:
+            rows = csv.writer(stream)
+            rows.writerow(["artist", "album", "timestamp", "reason", "verification_attempts"])
+            for pair in (first, second):
+                rows.writerow([*pair, marked_at.strftime("%Y-%m-%d %H:%M:%S"), "no_year_found", 1])
+    else:
+        with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+            clock.now.return_value = marked_at
+            await service.mark_for_verification(*first)
+            await service.mark_for_verification(*second)
+
+    await service.initialize()
+    due, total = await service.get_verification_batch()
+    assert total == 2
+    assert [(entry.artist, entry.album) for entry in due] == [first, second]
+    assert len(await service.get_verified_album_keys()) == 2
+
+    await service.record_recheck(*first, strict=True, expected_entry=due[0])
+    assert await service.get_attempt_count(*second) == 1
+    await service.remove_from_pending(*second, expected_entry=due[1])
+    await service.initialize()
+
+    assert await service.get_attempt_count(*first) == 2
+    assert await service.get_entry(*second) is None
 
 
 @pytest.mark.asyncio

@@ -157,13 +157,9 @@ class PendingVerificationService:
 
     @staticmethod
     def _generate_album_key(artist: str, album: str) -> str:
-        """Generate a unique hash key for an album based on artist and album names.
-
-        TASK-004: Consolidated to use UnifiedHashService for consistent hashing
-        across all services. Use cleaned album names for compatibility.
-        """
-        track_id = f"{artist.strip()}|{album.strip()}"
-        return UnifiedHashService.hash_pending_key(track_id)
+        """Hash the ordered artist and album pair for pending verification."""
+        album_identity = json.dumps([artist.strip(), album.strip()], separators=(",", ":"))
+        return UnifiedHashService.hash_pending_key(album_identity)
 
     def generate_album_key(self, artist: str, album: str) -> str:
         """Public method to generate a unique hash key for an album."""

@@ -86,7 +86,7 @@ async def test_initialization(service: PendingVerificationService) -> None:
 def test_generate_album_key(service: PendingVerificationService) -> None:
     """Album key generation should use the unified hash service."""
     key = service.generate_album_key("Test Artist", "Test Album")
-    expected = UnifiedHashService.hash_pending_key("Test Artist|Test Album")
+    expected = UnifiedHashService.hash_pending_key('["Test Artist","Test Album"]')
     assert key == expected
 
 
