@@ -991,6 +991,8 @@ def setup_queue_logging(
 
 def get_loggers(
     config: AppConfig,
+    *,
+    persist: bool = True,
 ) -> tuple[logging.Logger, logging.Logger, logging.Logger, logging.Logger, SafeQueueListener | None]:
     """Create and return loggers with QueueHandler for non-blocking file logging.
 
@@ -1003,16 +1005,20 @@ def get_loggers(
 
     Args:
         config: Typed application configuration.
+        persist: Enable file handlers. Preview runs can log to the console only.
 
     Returns:
         Tuple of (console_logger, error_logger, analytics_logger,
-        db_verify_logger, listener). Listener is ``None`` on failure.
+        db_verify_logger, listener). Console-only and fallback logging have no listener.
 
     """
     try:
         levels = get_log_levels_from_config(config)
-        log_files = get_log_file_paths(config)
         console_logger = create_console_logger(levels)
+        if not persist:
+            return console_logger, console_logger, console_logger, console_logger, None
+
+        log_files = get_log_file_paths(config)
 
         _, error_logger, analytics_logger, db_verify_logger, listener = setup_queue_logging(config, levels, log_files)
 

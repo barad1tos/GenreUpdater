@@ -73,8 +73,17 @@ class Orchestrator:
         Returns:
             Zero on success, or one when a year lock command had nothing to do.
 
+        Raises:
+            ValueError: A fresh preview requested key rotation, which requires writing to disk.
+
         """
-        if not self.deps.dry_run or getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
+        if not self.deps.dry_run:
+            return await self._run_command(args)
+
+        if getattr(args, "command", None) in {"rotate_keys", "rotate-keys"}:
+            if getattr(args, "fresh", False):
+                msg = "Key rotation cannot run with --dry-run --fresh"
+                raise ValueError(msg)
             return await self._run_command(args)
 
         async with self._dry_run_lock, self.deps.pending_verification_service.preview_queue():
@@ -102,9 +111,11 @@ class Orchestrator:
         # Reset per-run state
         reset_cleaning_exceptions_log()
 
-        # Handle --fresh flag: clear all caches and snapshots
         if getattr(args, "fresh", False):
-            self.console_logger.info("--fresh flag set: preparing a fresh library read")
+            if self.deps.dry_run:
+                self.console_logger.info("Fresh dry run: reading Music.app with temporary in-memory caches")
+            else:
+                self.console_logger.info("--fresh flag set: preparing a fresh library read")
             if not await self.music_updater.prepare_fresh_run():
                 return 1
 

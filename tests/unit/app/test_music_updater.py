@@ -88,6 +88,7 @@ class TestMusicUpdaterAllure:
 
         # Flags
         deps.dry_run = False
+        deps.fresh_preview = False
 
         # Library snapshot service mock (required for smart delta fetch)
         deps.library_snapshot_service = MagicMock()

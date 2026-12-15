@@ -41,12 +41,12 @@ def _utc_now_naive() -> datetime:
 class LibrarySnapshotService:
     """Service providing persistent library snapshot and delta caching."""
 
-    def __init__(self, config: AppConfig, logger: logging.Logger | None = None) -> None:
+    def __init__(self, config: AppConfig, logger: logging.Logger | None = None, *, enabled: bool = True) -> None:
         self.config = config
         self.logger = logger or logging.getLogger(__name__)
 
         snapshot_cfg = config.caching.library_snapshot
-        self.enabled = snapshot_cfg.enabled
+        self.enabled = enabled and snapshot_cfg.enabled
         self.delta_enabled = snapshot_cfg.delta_enabled
         self.compress = snapshot_cfg.compress
         self.max_age = timedelta(hours=snapshot_cfg.max_age_hours)

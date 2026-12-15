@@ -165,6 +165,7 @@ class MusicUpdater:
             artist_renamer=self.artist_renamer,
             year_locks=deps.year_lock_service,
             dry_run=deps.dry_run,
+            write_reports=not deps.fresh_preview,
         )
 
         # Genre update service
@@ -257,7 +258,7 @@ class MusicUpdater:
         updated_tracks, changes_log = await self.cleaning_service.process_all_tracks(tracks, artist)
 
         # Save results if any tracks were updated
-        if updated_tracks:
+        if updated_tracks and not self.deps.fresh_preview:
             await self._save_clean_results(changes_log)
 
         self.console_logger.info(
@@ -627,7 +628,14 @@ class MusicUpdater:
         )
 
     async def prepare_fresh_run(self) -> bool:
-        """Clear caches under the library write lock, retaining a snapshot needed for recovery."""
+        """Reset the run's caches, keeping any working snapshot needed for recovery."""
+        if self.deps.dry_run:
+            if not self.deps.fresh_preview:
+                msg = "Fresh dry runs require an isolated preview cache"
+                raise RuntimeError(msg)
+            await self.deps.cache_service.clear()
+            return True
+
         with self.pending_reports.lock_writes() as descriptor:
             if descriptor is None:
                 return False
@@ -717,7 +725,7 @@ class MusicUpdater:
         await self._save_pipeline_results(all_changes)
 
         # Update last run timestamp if pipeline completed successfully
-        if self._should_update_run_timestamp(force, incremental_tracks):
+        if not self.deps.fresh_preview and self._should_update_run_timestamp(force, incremental_tracks):
             await self.database_verifier.update_last_incremental_run()
 
         # Persist updated snapshot to disk (prevents stale data on next run)
@@ -726,7 +734,8 @@ class MusicUpdater:
 
         self.snapshot_manager.clear()
         # After the report and the snapshot are safe: a failed notification must not cost the run its state
-        await self._notify_outside_changes(year_changes)
+        if not self.deps.fresh_preview:
+            await self._notify_outside_changes(year_changes)
         self.console_logger.info("Main update pipeline completed successfully")
 
     async def _handle_empty_library_fetch(self, *, force: bool, fresh: bool) -> None:
@@ -1105,19 +1114,22 @@ class MusicUpdater:
             changes: List of all changes collected during pipeline execution
         """
         # Always display changes report (shows "No changes" message if empty)
-        changes_report_path = get_full_log_path(self.app_config, "changes_report_file", "csv/changes_report.csv")
+        changes_report_path = None
+        if changes and not self.deps.fresh_preview:
+            changes_report_path = get_full_log_path(self.app_config, "changes_report_file", "csv/changes_report.csv")
 
         save_changes_report(
             changes=changes,
-            file_path=changes_report_path if changes else None,  # Only save CSV if there are changes
+            file_path=changes_report_path,
             console_logger=self.console_logger,
             error_logger=self.error_logger,
             compact_mode=self.app_config.reporting.change_display_mode == "compact",
         )
 
-        if changes:
+        if changes_report_path is not None:
             self.console_logger.info("Saved %d changes to report", len(changes))
 
+        if changes:
             # Validation: log change breakdown by type
             change_types: dict[str, int] = {}
             for change in changes:

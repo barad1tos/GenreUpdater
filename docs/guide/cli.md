@@ -34,9 +34,14 @@ uv run python main.py
 # Preview changes without applying
 uv run python main.py --dry-run
 
+# Preview changes using fresh reads
+uv run python main.py --dry-run --fresh
+
 # Force full refresh
 uv run python main.py --force --fresh
 ```
+
+With `--dry-run --fresh`, Music.app is read directly and caches are kept in memory. Only the configured dry-run report is written. Run messages go to the console.
 
 ### update_years
 
