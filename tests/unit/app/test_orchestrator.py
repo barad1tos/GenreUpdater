@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
+from app.features.verify.database_verifier import DatabaseVerifier
 from app.music_updater import MusicUpdater
 from app.id_migration import TrackListMigrationError
 from app.orchestrator import MusicAppNotRunningError, Orchestrator
@@ -519,6 +520,31 @@ class TestMaybeAutoVerifyPending:
         await orchestrator._maybe_auto_verify_pending()
 
         orchestrator.music_updater.run_verify_pending.assert_not_called()
+
+    @pytest.mark.parametrize(("handled", "auto_verify_days"), [(True, 14), (False, 14), (False, 0)])
+    async def test_launchagent_runs_one_workflow(self, handled: bool, auto_verify_days: int) -> None:
+        """Scheduled invocations run either pending verification or the ordinary pipeline."""
+        deps = self.create_mock_deps()
+        deps.app_config.pending_verification.auto_verify_days = auto_verify_days
+        with patch("app.orchestrator.deployed_search_revision", return_value="new-search"):
+            orchestrator = Orchestrator(deps)
+        scheduled = AsyncMock(return_value=handled)
+        pipeline = AsyncMock()
+        database_due = AsyncMock(return_value=False)
+        legacy_pending_due = AsyncMock(return_value=True)
+        with (
+            patch("app.orchestrator.is_music_app_running", return_value=True),
+            patch.object(MusicUpdater, "run_scheduled_pending", scheduled),
+            patch.object(MusicUpdater, "run_main_pipeline", pipeline),
+            patch.object(DatabaseVerifier, "should_auto_verify", database_due),
+            patch.object(deps.pending_verification_service, "should_auto_verify", legacy_pending_due, create=True),
+        ):
+            assert await orchestrator.run_command(TestOrchestratorAllure.create_mock_args()) == 0
+
+        assert scheduled.await_count == int(auto_verify_days > 0)
+        assert pipeline.await_count == int(not handled)
+        assert database_due.await_count == int(not handled)
+        legacy_pending_due.assert_not_awaited()
 
 
 class TestLockYearRouting:

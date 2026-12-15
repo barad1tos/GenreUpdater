@@ -14,7 +14,7 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.script_detection import ScriptType
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext
-from services.api.year_search_coordinator import ProviderTally, YearSearchCoordinator
+from services.api.year_search_coordinator import ProviderTally, YearSearchCoordinator, refresh_release_records
 from tests.factories import create_test_app_config, release_record
 from tests.mocks.protocol_mocks import MockCacheService
 
@@ -1131,6 +1131,28 @@ class TestProviderResultCache:
         assert [release["year"] for release in first] == (["2000"] if already_matched else ["2025"])
         assert first == second
         assert itunes.fetch_release_records.await_count == (0 if already_matched else 1)
+        legacy = await cache.get_cached_api_result("artist", "album", "itunes")
+        assert legacy is not None
+        assert legacy.api_response == {"records": previous}
+
+    @pytest.mark.asyncio
+    async def test_early_retry_refreshes_cached_provider_records(self, default_config: AppConfig) -> None:
+        """A search release can retry a cache miss without using legacy iTunes records."""
+        cache = MockCacheService()
+        previous = [release_record(title="Album", year="2000", source="itunes")]
+        await cache.set_cached_api_result("artist", "album", source="itunes", records=previous)
+        await cache.set_cached_api_result("artist", "album", source="itunes-artist-lookup-v2", records=[])
+        itunes = self.create_client([{"title": "Album", "year": "2025"}])
+        coordinator = self.create_coordinator(
+            default_config, cache, musicbrainz=self.create_client([]), discogs=self.create_client([]), itunes=itunes
+        )
+
+        assert await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album") == []
+        with refresh_release_records():
+            refreshed = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
+        assert [release["year"] for release in refreshed] == ["2025"]
+        assert await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album") == refreshed
+        itunes.fetch_release_records.assert_awaited_once()
         legacy = await cache.get_cached_api_result("artist", "album", "itunes")
         assert legacy is not None
         assert legacy.api_response == {"records": previous}

@@ -1716,6 +1716,36 @@ async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, 
 
 
 @pytest.mark.asyncio
+async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_path: Path) -> None:
+    """An early retry publishes confirmed writes and keeps incomplete or prerelease albums queued."""
+    updater = await pending_recovery_updater(tmp_path, "initialize")
+    queue = updater.deps.pending_verification_service
+    await queue.mark_for_verification("Artist", "Upcoming", VerificationReason.PRERELEASE)
+    assert (await queue.get_verification_batch())[0] == []
+    original_attempts = await queue.get_attempt_count("Artist", "Album")
+
+    assert await updater.run_scheduled_pending("changed-search")
+    lookup = cast(AsyncMock, updater.deps.external_api_service.get_album_year)
+    lookup.assert_awaited_once_with("Artist", "Album", update_pending=False)
+    logger = cast("MockLogger", updater.console_logger)
+    assert "Retrying pending year search early for 'Artist - Album' after a search release" in logger.info_messages
+    assert await queue.get_attempt_count("Artist", "Album") == original_attempts + 1
+    assert await queue.get_entry("Artist", "Upcoming") is not None
+    (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
+    assert "Applied" in report.read_text(encoding="utf-8")
+    assert (tmp_path / "library").read_text(encoding="utf-8") == "2004"
+    snapshot = await updater.deps.library_snapshot_service.load_snapshot()
+    assert snapshot is not None
+    assert [(track.year, track.year_set_by_mgu) for track in snapshot] == [("2004", "2004"), ("1999", None), ("1999", None)]
+
+    restarted = await pending_recovery_updater(tmp_path)
+    assert not await restarted.run_scheduled_pending("changed-search")
+    assert not await restarted.run_scheduled_pending("changed-search")
+    assert list((tmp_path / "csv").glob("changes_pending_*.csv")) == [report]
+    cast(AsyncMock, restarted.deps.external_api_service.get_album_year).assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_pending_snapshot_cancellation_preserves_writer_lock(tmp_path: Path) -> None:
     updater = await pending_recovery_updater(tmp_path, "initialize")
     snapshot = updater.deps.library_snapshot_service

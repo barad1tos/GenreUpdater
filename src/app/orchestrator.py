@@ -16,6 +16,7 @@ import yaml
 from app.id_migration import migrate_to_persistent_ids
 from app.features.batch.batch_processor import BatchProcessor
 from app.music_updater import MusicUpdater
+from app.pending_schedule import deployed_search_revision
 from core.dry_run import DryRunAppleScriptClient
 from core.logger import get_full_log_path
 from core.models.metadata_utils import is_music_app_running, reset_cleaning_exceptions_log
@@ -59,6 +60,7 @@ class Orchestrator:
         self.config = deps.app_config
         self.console_logger = deps.console_logger
         self.error_logger = deps.error_logger
+        self._scheduled_search_revision = deployed_search_revision(Path(__file__).resolve().parents[2])
         self._dry_run_lock = asyncio.Lock()
 
     async def run_command(self, args: argparse.Namespace) -> int:
@@ -255,11 +257,20 @@ class Orchestrator:
 
     async def _run_main_workflow(self, args: argparse.Namespace) -> None:
         """Run the main update workflow when no specific command is given."""
+        explicit_options = self.deps.dry_run or args.force or args.fresh or getattr(args, "test_mode", False)
+        revision = self._scheduled_search_revision if not explicit_options else None
+        if (
+            revision is not None
+            and self.config.pending_verification.auto_verify_days > 0
+            and await self.music_updater.run_scheduled_pending(revision)
+        ):
+            return
+
         # Auto-verify database if threshold days passed (before main workflow)
         await self._maybe_auto_verify()
 
-        # Auto-verify pending albums if threshold days passed
-        await self._maybe_auto_verify_pending()
+        if revision is None:
+            await self._maybe_auto_verify_pending()
 
         # Check if in test mode
         if getattr(args, "test_mode", False):

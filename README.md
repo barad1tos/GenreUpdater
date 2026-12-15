@@ -205,6 +205,10 @@ changes skip publication.
 `release:patch`, `release:minor`, and `release:major` set the version increment for qualifying PRs.
 `release:skip` excludes an individual PR from automatic publication.
 
+On scheduled launches, the same agent gives due pending albums a separate run, followed by a turn for the main pipeline.
+When the deployed year search changes, existing `no_year_found` entries also get one early lookup with refreshed provider records.
+The schedule is saved next to the pending report journals so restarts do not repeat those early lookups.
+
 1. Run **CI** on `main` with `release_mode=plan` to preview tags. Planning has read-only access.
 2. Run **CI** on `main` with `release_mode=bootstrap` and the desired `release_bump`
    to publish one initial release covering the existing backlog. The current main SHA

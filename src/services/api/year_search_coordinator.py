@@ -7,6 +7,8 @@ information from multiple providers (MusicBrainz, Discogs, Apple Music).
 from __future__ import annotations
 
 import asyncio
+import contextvars
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -19,7 +21,7 @@ from services.api.request_executor import ApiRequestError
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
     import logging
-    from collections.abc import Coroutine
+    from collections.abc import Coroutine, Generator
 
     from core.models.protocols import CacheServiceProtocol
     from core.models.track_models import AppConfig
@@ -55,6 +57,17 @@ _REJECTED_TOKEN = frozenset({401, 403})
 # Older iTunes results may come from a lookup of only the first matching artist ID.
 _ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v2"
 _CACHE_SOURCES = {"applemusic": _ITUNES_LOOKUP_CACHE, "itunes": _ITUNES_LOOKUP_CACHE}
+_REFRESH_RELEASE_RECORDS = contextvars.ContextVar("refresh_release_records", default=False)
+
+
+@contextmanager
+def refresh_release_records() -> Generator[None]:
+    """Refresh scored provider inputs for the current search and its child tasks."""
+    token = _REFRESH_RELEASE_RECORDS.set(True)
+    try:
+        yield
+    finally:
+        _REFRESH_RELEASE_RECORDS.reset(token)
 
 
 @dataclass(slots=True)
@@ -371,11 +384,12 @@ class YearSearchCoordinator:
             if is_discogs and self._discogs_rejected:
                 # Queued before the token was rejected; sending it now would only be refused again
                 return []
-            cached = await self.cache_service.get_cached_api_result(artist_norm, album_norm, source)
+            refresh = _REFRESH_RELEASE_RECORDS.get()
+            cached = None if refresh else await self.cache_service.get_cached_api_result(artist_norm, album_norm, source)
             if cached is not None and cached.api_response is not None:
                 records: list[ReleaseRecord] = cached.api_response["records"]
             else:
-                if source == _ITUNES_LOOKUP_CACHE:
+                if source == _ITUNES_LOOKUP_CACHE and not refresh:
                     previous = await self.cache_service.get_cached_api_result(artist_norm, album_norm, "itunes")
                     if (
                         previous is not None
