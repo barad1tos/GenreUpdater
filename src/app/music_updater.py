@@ -165,7 +165,6 @@ class MusicUpdater:
             artist_renamer=self.artist_renamer,
             year_locks=deps.year_lock_service,
             dry_run=deps.dry_run,
-            write_reports=not deps.fresh_preview,
         )
 
         # Genre update service
@@ -258,7 +257,7 @@ class MusicUpdater:
         updated_tracks, changes_log = await self.cleaning_service.process_all_tracks(tracks, artist)
 
         # Save results if any tracks were updated
-        if updated_tracks and not self.deps.fresh_preview:
+        if updated_tracks and not self.deps.dry_run:
             await self._save_clean_results(changes_log)
 
         self.console_logger.info(
@@ -725,7 +724,7 @@ class MusicUpdater:
         await self._save_pipeline_results(all_changes)
 
         # Update last run timestamp if pipeline completed successfully
-        if not self.deps.fresh_preview and self._should_update_run_timestamp(force, incremental_tracks):
+        if self._should_update_run_timestamp(force, incremental_tracks):
             await self.database_verifier.update_last_incremental_run()
 
         # Persist updated snapshot to disk (prevents stale data on next run)
@@ -734,7 +733,7 @@ class MusicUpdater:
 
         self.snapshot_manager.clear()
         # After the report and the snapshot are safe: a failed notification must not cost the run its state
-        if not self.deps.fresh_preview:
+        if not self.deps.dry_run:
             await self._notify_outside_changes(year_changes)
         self.console_logger.info("Main update pipeline completed successfully")
 
@@ -1115,7 +1114,7 @@ class MusicUpdater:
         """
         # Always display changes report (shows "No changes" message if empty)
         changes_report_path = None
-        if changes and not self.deps.fresh_preview:
+        if changes and not self.deps.dry_run:
             changes_report_path = get_full_log_path(self.app_config, "changes_report_file", "csv/changes_report.csv")
 
         save_changes_report(
@@ -1138,6 +1137,9 @@ class MusicUpdater:
 
             self.console_logger.info("Change breakdown: %s", ", ".join(f"{k}: {v}" for k, v in sorted(change_types.items())))
 
+        if self.deps.dry_run:
+            return
+
         # Use cached snapshot when available to avoid a second AppleScript fetch
         snapshot_tracks = self.snapshot_manager.get_snapshot()
         if snapshot_tracks is not None:
@@ -1148,15 +1150,12 @@ class MusicUpdater:
 
         if all_current_tracks:
             csv_path = get_full_log_path(self.app_config, "csv_output_file", "csv/track_list.csv")
-            # Only sync CSV in non-dry-run mode to prevent divergence between CSV and Apple Music
-            if not self.deps.dry_run:
-                # Use sync function instead of save_to_csv for bidirectional sync
-                await sync_track_list_with_current(
-                    all_current_tracks,
-                    csv_path,
-                    console_logger=self.console_logger,
-                    error_logger=self.error_logger,
-                )
+            await sync_track_list_with_current(
+                all_current_tracks,
+                csv_path,
+                console_logger=self.console_logger,
+                error_logger=self.error_logger,
+            )
 
     async def _compute_incremental_scope(self, tracks: list[TrackDict], force: bool) -> tuple[list[TrackDict], bool]:
         """Compute which tracks need processing in incremental mode.

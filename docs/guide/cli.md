@@ -10,7 +10,7 @@ These options work with any command:
 |-------------------|-----------------------------------------------------|
 | `--fresh`         | Clear all caches and snapshots before running       |
 | `--force`         | Bypass incremental checks and cache                 |
-| `--dry-run`       | Simulate changes without applying them              |
+| `--dry-run`       | Simulate changes and write only the preview report |
 | `--test-mode`     | Run only on artists from `development.test_artists` |
 | `--verbose`, `-v` | Enable verbose logging                              |
 | `--quiet`, `-q`   | Suppress non-critical output                        |
@@ -41,7 +41,7 @@ uv run python main.py --dry-run --fresh
 uv run python main.py --force --fresh
 ```
 
-With `--dry-run --fresh`, Music.app is read directly and caches are kept in memory. Only the configured dry-run report is written. Run messages go to the console.
+Dry runs send messages to the console and write only the configured preview report. They can read the working caches and snapshot. Add `--fresh` to bypass them and read Music.app directly. Key rotation requires a live run.
 
 ### update_years
 

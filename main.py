@@ -41,7 +41,7 @@ _COMMANDS_WITHOUT_API = frozenset(
 
 
 def _is_fresh_preview(args: argparse.Namespace) -> bool:
-    """Return whether the run must use fresh data and persist only the preview."""
+    """Return whether a preview must bypass the cached data."""
     return bool(getattr(args, "dry_run", False) and getattr(args, "fresh", False))
 
 
@@ -67,7 +67,7 @@ async def _setup_environment(args: argparse.Namespace) -> tuple[DependencyContai
 
     # Initialize logging
     fresh_preview = _is_fresh_preview(args)
-    logger_console, logger_error, analytics_logger, db_verify_logger, listener = get_loggers(config, persist=not fresh_preview)
+    logger_console, logger_error, analytics_logger, db_verify_logger, listener = get_loggers(config, persist=not args.dry_run)
 
     # Skip API validation for commands that don't need external APIs
     command = getattr(args, "command", None)
@@ -180,7 +180,7 @@ async def main_async() -> None:
 
     finally:
         # Generate analytics reports before cleanup
-        if not _is_fresh_preview(args):
+        if not getattr(args, "dry_run", False):
             _generate_analytics_report(deps, args, logger_console, logger_error)
 
         # Cleanup resources

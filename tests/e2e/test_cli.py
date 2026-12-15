@@ -588,6 +588,7 @@ class TestCLIE2E:
         }
         mock_deps = self.create_mock_dependency_container(config_data)
         mock_deps.config_path = Path(config_path)
+        mock_deps.dry_run = False
 
         try:
             cli = CLI()
@@ -601,11 +602,14 @@ class TestCLIE2E:
             )
 
             # rotate_keys should NOT check for Music.app
-            # It should run without the is_music_app_running mock returning True
-            with patch("app.orchestrator.is_music_app_running", return_value=False):
+            with (
+                patch("app.orchestrator.is_music_app_running", return_value=False),
+                patch.object(Orchestrator, "_run_rotate_encryption_keys") as rotate_keys,
+            ):
                 orchestrator = Orchestrator(mock_deps)
                 await orchestrator.run_command(args)
 
+            rotate_keys.assert_called_once_with(args)
             # Verify command and flags were parsed
             assert args.command == "rotate_keys"
             assert args.no_backup is True
@@ -620,6 +624,7 @@ class TestCLIE2E:
         config_data["api_authentication"] = {}
         mock_deps = self.create_mock_dependency_container(config_data)
         mock_deps.config_path = Path(config_path)
+        mock_deps.dry_run = False
 
         try:
             cli = CLI()
@@ -631,10 +636,14 @@ class TestCLIE2E:
                 ]
             )
 
-            with patch("app.orchestrator.is_music_app_running", return_value=False):
+            with (
+                patch("app.orchestrator.is_music_app_running", return_value=False),
+                patch.object(Orchestrator, "_run_rotate_encryption_keys") as rotate_keys,
+            ):
                 orchestrator = Orchestrator(mock_deps)
                 await orchestrator.run_command(args)
 
+            rotate_keys.assert_called_once_with(args)
             # 'rotate-keys' is alias for 'rotate_keys'
             assert args.command == "rotate-keys"
 
