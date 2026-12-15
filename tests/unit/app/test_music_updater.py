@@ -23,6 +23,7 @@ from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, Pend
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
+from core.tracks.prerelease_handler import waits_for_album_release
 from core.tracks.track_delta import TrackDelta, TrackState
 from metrics.pending_reports import PendingWriteJournal, PendingWriteState
 from services.apple.applescript_executor import AppleScriptExecutor
@@ -1071,6 +1072,13 @@ class TestOutsideChangeNotification:
         error_logger.exception.assert_called_once()
 
 
+@pytest.mark.parametrize(("mode", "expected"), [("mark_only", True), ("skip_all", True), ("process_editable", False), ("unknown", False)])
+def test_waits_for_album_release(mode: str, expected: bool) -> None:
+    """Only restrictive modes defer mixed albums, and only while a track is in prerelease."""
+    assert waits_for_album_release(mode, ["purchased", "«constant ****kPre»"]) is expected
+    assert not waits_for_album_release(mode, ["purchased", None])
+
+
 class TestPendingVerificationWrites:
     """A year the pending check writes is the tool's own; the snapshot on disk must carry it before the next pipeline run."""
 
@@ -1393,6 +1401,32 @@ class TestPendingVerificationWrites:
 
         await updater.run_verify_pending()
 
+        remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["mark_only", "skip_all"])
+    @pytest.mark.parametrize("dry_run", [False, True])
+    async def test_pending_waits_for_release(self, mode: str, dry_run: bool) -> None:
+        """Forcing the due date preserves album-wide prerelease protection until the tracks are released."""
+        editable = TrackDict(id="1", name="T", artist="A", album="B", year="1999", track_status="purchased")
+        prerelease = editable.copy(id="2", name="U", track_status="prerelease")
+        released = prerelease.copy(track_status="purchased")
+        updater, persist, remove = self._updater(editable, [], dry_run=dry_run)
+        updater.app_config.year_retrieval.processing.prerelease_handling = mode
+        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[editable, prerelease], [editable, released]])
+        write = AsyncMock(return_value=([editable.copy(year="2004"), released.copy(year="2004")], []))
+        updater.year_retriever.write_album_year = write
+        with patch.object(updater.deps.pending_verification_service, "record_recheck", AsyncMock()) as record_recheck:
+            await updater.run_verify_pending(_force=True)
+
+            write.assert_not_awaited()
+            persist.assert_not_awaited()
+            remove.assert_not_awaited()
+            record_recheck.assert_not_awaited()
+
+            await updater.run_verify_pending(_force=True)
+
+        write.assert_awaited_once()
         remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
     @pytest.mark.asyncio

@@ -26,6 +26,7 @@ from core.run_tracking import IncrementalRunTracker
 from core.tracks.artist_renamer import ArtistRenamer
 from core.tracks.genre_manager import GenreManager
 from core.tracks.incremental_filter import IncrementalFilterService
+from core.tracks.prerelease_handler import waits_for_album_release
 from core.tracks.track_delta import carry_tool_record, find_changed_years, has_identity_changed, year_text
 from core.tracks.track_processor import TrackProcessor
 from core.tracks.year_retriever import YearRetriever
@@ -366,7 +367,7 @@ class MusicUpdater:
 
     async def _verify_single_pending_album(
         self, entry: PendingAlbumEntry, year: str | None, journal: PendingWriteJournal | None
-    ) -> tuple[bool, bool] | Literal["locked", "stale"] | None:
+    ) -> tuple[bool, bool] | Literal["locked", "prerelease", "stale"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
@@ -376,7 +377,7 @@ class MusicUpdater:
 
         Returns:
             Whether any tracks were written and whether all editable tracks have the target year.
-            Returns "locked" or "stale" when writes are deferred, or None if no year or tracks were found.
+            Returns "locked", "prerelease", or "stale" when writes are deferred, or None if no year or tracks were found.
 
         """
         artist, album = entry.artist, entry.album
@@ -392,6 +393,11 @@ class MusicUpdater:
             return None
 
         album_tracks = list(album_tracks_by_id.values())
+        prerelease_mode = self.app_config.year_retrieval.processing.prerelease_handling
+        if waits_for_album_release(prerelease_mode, (track.track_status for track in album_tracks)):
+            self.console_logger.info("Deferred year update for '%s - %s': tracks still in prerelease (%s mode)", artist, album, prerelease_mode)
+            return "prerelease"
+
         queue_guard = self.deps.pending_verification_service.hold_current_entry(entry) if journal is not None else nullcontext(True)
         async with queue_guard as is_current:
             if not is_current:
