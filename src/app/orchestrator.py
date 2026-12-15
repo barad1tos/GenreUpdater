@@ -13,8 +13,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import yaml
 
-from app.id_migration import migrate_to_persistent_ids
 from app.features.batch.batch_processor import BatchProcessor
+from app.id_migration import migrate_to_persistent_ids
 from app.music_updater import MusicUpdater
 from app.pending_schedule import deployed_search_revision
 from core.dry_run import DryRunAppleScriptClient
@@ -258,7 +258,7 @@ class Orchestrator:
     async def _run_main_workflow(self, args: argparse.Namespace) -> None:
         """Run the main update workflow when no specific command is given."""
         explicit_options = self.deps.dry_run or args.force or args.fresh or getattr(args, "test_mode", False)
-        revision = self._scheduled_search_revision if not explicit_options else None
+        revision = None if explicit_options else self._scheduled_search_revision
         if (
             revision is not None
             and self.config.pending_verification.auto_verify_days > 0
