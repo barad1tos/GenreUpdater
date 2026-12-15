@@ -662,6 +662,9 @@ async def test_prerelease_mark_keeps_deferral_until_a_counted_recheck(service: P
         candidates, total = await service.get_verification_batch()
         assert candidates == []
         assert total == 1
+        clock.now.return_value = last_attempt - timedelta(days=1)
+        await service.record_recheck("Artist", "Album", expected_entry=entry, count_attempt=False)
+        assert await service.get_entry("Artist", "Album") == entry
         clock.now.return_value = now + timedelta(days=7)
         candidates, _ = await service.get_verification_batch()
         assert candidates == [entry]
@@ -1013,9 +1016,8 @@ async def test_a_second_writer_waits_for_the_active_csv_update(service: PendingV
         b"artist,album,timestamp,reason\nArtist,Album,2026-01-01 00:00:00,no_year_found,unexpected\n",
         b"artist,album,timestamp,reason\nArtist,Album,2026-01-01 00:00:00\n",
         b"artist,album,timestamp,verification_attempts\nArtist,Album,2026-01-01 00:00:00,invalid\n",
-        b"artist,album,timestamp,deferred_at\nArtist,Album,2026-01-01 00:00:00,invalid\n",
     ],
-    ids=["encoding", "quoting", "extra-cell", "missing-cell", "attempt-count", "deferral-date"],
+    ids=["encoding", "quoting", "extra-cell", "missing-cell", "attempt-count"],
 )
 async def test_mark_cannot_replace_unreadable_queue(service: PendingVerificationService, damaged_queue: bytes) -> None:
     """A failed reload must leave the original file available for recovery."""
@@ -1026,6 +1028,26 @@ async def test_mark_cannot_replace_unreadable_queue(service: PendingVerification
     await service.mark_for_verification("Artist", "New album")
 
     assert pending_path.read_bytes() == damaged_queue
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferral", ["invalid", "2000-01-01 00:00:00"])
+async def test_invalid_deferral_is_not_due_and_preserves_queue(service: PendingVerificationService, deferral: str) -> None:
+    """A damaged deferral stays on disk and does not schedule its album ahead of the next attempt."""
+    pending_path = Path(service.pending_file_path)
+    with pending_path.open("w", encoding="utf-8", newline="") as stream:
+        rows = csv.writer(stream)
+        rows.writerow(["artist", "album", "timestamp", "deferred_at"])
+        rows.writerow(["Artist", "Damaged album", "2001-01-01 00:00:00", deferral])
+        rows.writerow(["Artist", "Readable album", "2001-01-01 00:00:00", ""])
+    queue_bytes = pending_path.read_bytes()
+    await service.initialize()
+
+    due, _ = await service.get_verification_batch()
+    assert [entry.album for entry in due] == ["Readable album"]
+
+    await service.mark_for_verification("Artist", "New album")
+    assert pending_path.read_bytes() == queue_bytes
 
 
 @pytest.mark.asyncio

@@ -253,9 +253,11 @@ class PendingVerificationService:
 
         deferred_at_str = (row.get("deferred_at") or "").strip()
         deferred_at = self._parse_timestamp(deferred_at_str, artist, album) if deferred_at_str else None
-        if for_update and deferred_at_str and deferred_at is None:
-            message = f"Invalid deferred_at for '{artist} - {album}'"
-            raise csv.Error(message)
+        if deferred_at_str and deferred_at is None:
+            if for_update:
+                message = f"Invalid deferred_at for '{artist} - {album}'"
+                raise csv.Error(message)
+            return None
 
         # Parse attempt_count with fallback for legacy CSVs without this column
         try:

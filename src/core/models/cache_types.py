@@ -83,6 +83,17 @@ class PendingAlbumEntry:
     attempt_count: int = 0
     deferred_at: datetime | None = None
 
+    def __post_init__(self) -> None:
+        """Keep deferrals at or after the last counted attempt.
+
+        Raises:
+            ValueError: If the deferral predates the last attempt.
+
+        """
+        if self.deferred_at is not None and self.deferred_at < self.timestamp:
+            message = f"Deferral predates the last verification attempt for '{self.artist} - {self.album}'"
+            raise ValueError(message)
+
     @property
     def last_check_at(self) -> datetime:
         """Return the time used to schedule the next check."""
@@ -101,7 +112,7 @@ class PendingAlbumEntry:
         """
         if count_attempt:
             return replace(self, timestamp=checked_at, attempt_count=self.attempt_count + 1, deferred_at=None)
-        return replace(self, deferred_at=checked_at)
+        return replace(self, deferred_at=max(checked_at, self.last_check_at))
 
 
 YEAR_LENGTH = 4
