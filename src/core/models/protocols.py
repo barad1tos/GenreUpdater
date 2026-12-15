@@ -509,7 +509,9 @@ class PendingVerificationServiceProtocol(Protocol):
         """
         ...
 
-    async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
+    async def record_recheck(
+        self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None, count_attempt: bool = True
+    ) -> None:
         """Record a completed recheck for an album that is still pending.
 
         Args:
@@ -517,6 +519,7 @@ class PendingVerificationServiceProtocol(Protocol):
             album: Album name
             strict: Require the queue update to reach disk before acknowledging the recheck.
             expected_entry: Entry to compare with disk, defaulting to the cached entry.
+            count_attempt: Increment the count as well as scheduling the next check.
 
         """
         ...

@@ -12,10 +12,33 @@ from core.models.track_status import can_edit_metadata, is_prerelease_status
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Iterable
 
     from core.models.protocols import PendingVerificationServiceProtocol
     from core.models.track_models import AppConfig
     from core.models.types import TrackDict
+
+
+_WAIT_FOR_RELEASE_MODES = frozenset({"mark_only", "skip_all"})
+
+
+def requires_album_release(mode: str) -> bool:
+    """Return whether an album must be fully released before any track is edited."""
+    return mode in _WAIT_FOR_RELEASE_MODES
+
+
+def waits_for_album_release(mode: str, statuses: Iterable[str | None]) -> bool:
+    """Report whether prerelease policy holds all year updates for an album.
+
+    Args:
+        mode: Configured prerelease handling mode.
+        statuses: Music.app statuses for the album's tracks.
+
+    Returns:
+        Whether the album should wait until it has no prerelease tracks.
+
+    """
+    return requires_album_release(mode) and any(is_prerelease_status(status) for status in statuses)
 
 
 class PrereleaseHandler:
@@ -158,7 +181,7 @@ class PrereleaseHandler:
             Valid prerelease handling mode: 'process_editable', 'skip_all', or 'mark_only'
 
         """
-        valid_modes = {"process_editable", "skip_all", "mark_only"}
+        valid_modes = _WAIT_FOR_RELEASE_MODES | {"process_editable"}
         mode = self.config.year_retrieval.processing.prerelease_handling
 
         if mode not in valid_modes:

@@ -595,11 +595,13 @@ class MockPendingVerificationService:
         # In tests, assume all pending albums are due for verification
         return any(entry.artist == artist and entry.album == album for entry in self.pending_albums)
 
-    async def record_recheck(self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None) -> None:
+    async def record_recheck(
+        self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None, count_attempt: bool = True
+    ) -> None:
         """Record a completed recheck in memory without a disk write."""
         del strict
         self.pending_albums = [
-            replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + 1)
+            replace(entry, timestamp=datetime.now(UTC), attempt_count=entry.attempt_count + int(count_attempt))
             if (entry.artist, entry.album) == (artist, album) and (expected_entry is None or entry == expected_entry)
             else entry
             for entry in self.pending_albums
