@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from services.year_locks import YearLockService
 
     from .track_processor import TrackProcessor
-    from .track_updater import FillMissingYear
+    from .update_executor import FillMissingYear
 
 
 class YearRetriever:

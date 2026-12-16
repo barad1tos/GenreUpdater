@@ -31,7 +31,7 @@ from core.tracks.incremental_filter import IncrementalFilterService
 from core.tracks.prerelease_handler import requires_album_release, waits_for_album_release
 from core.tracks.track_delta import carry_tool_record, find_changed_years, has_identity_changed, year_text
 from core.tracks.track_processor import TrackProcessor
-from core.tracks.track_updater import FillMissingYear
+from core.tracks.update_executor import FillMissingYear
 from core.tracks.year_retriever import YearRetriever
 from core.tracks.year_utils import album_group_artist
 from metrics.change_reports import (
@@ -444,7 +444,7 @@ class MusicUpdater:
                     self.console_logger.warning("Deferred year update for '%s - %s': unconfirmed track statuses in Music.app", artist, album)
                 return release_state
             target_year = year.year if isinstance(year, PlannedRelease) else year
-            write_year = FillMissingYear(target_year) if fill_only else target_year
+            write_year = FillMissingYear(target_year, acknowledge_skip=journal.skip if journal is not None else None) if fill_only else target_year
             pending_tracks = [track for track in album_tracks if not year_text(track.year)] if fill_only else album_tracks
             written, changes = await self.year_retriever.write_album_year(
                 artist,
@@ -456,6 +456,8 @@ class MusicUpdater:
             )
         if journal is not None:
             journal.confirm(changes)
+        if isinstance(write_year, FillMissingYear) and write_year.saw_prerelease:
+            return "prerelease"
         # Wait for at least one editable track and include confirmed writes returned as copies.
         editable = [track for track in album_tracks if can_edit_metadata(track.track_status)]
         confirmed_ids = {track.id for track in written if year_text(track.year) == target_year}
@@ -483,6 +485,8 @@ class MusicUpdater:
             outside_edits = journal.reconcile(observed)
             if not await self._publish_pending_writes(journal, journal.snapshot_changes(observed)):
                 return False
+        elif journal is not None and journal.path.exists():
+            journal.finish()
         verified[:] = [entry for entry in verified if (entry.artist, entry.album) not in outside_edits]
         for entry in verified:
             await self.deps.pending_verification_service.remove_from_pending(entry.artist, entry.album, expected_entry=entry)

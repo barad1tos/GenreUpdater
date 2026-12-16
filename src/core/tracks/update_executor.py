@@ -9,6 +9,7 @@ This module handles track update operations including:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from core.analytics_decorator import track_instance_method
@@ -19,6 +20,7 @@ from core.models.validators import SecurityValidationError, SecurityValidator
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Callable
 
     from core.models.protocols import AnalyticsProtocol, AppleScriptClientProtocol, CacheServiceProtocol
     from core.models.track_models import AppConfig
@@ -30,6 +32,21 @@ if TYPE_CHECKING:
 # See: https://en.wikipedia.org/wiki/C0_and_C1_control_codes
 FIELD_SEP = chr(30)  # ASCII Record Separator - separates fields within a command
 CMD_SEP = chr(29)  # ASCII Group Separator - separates individual commands
+
+
+@dataclass(slots=True)
+class FillMissingYear:
+    """A conditional year write and the refusals observed while attempting it."""
+
+    year: str
+    acknowledge_skip: Callable[[str], None] | None = None
+    saw_prerelease: bool = False
+
+    def refuse(self, track_id: str, *, prerelease: bool) -> None:
+        """Record that Music.app acknowledged the request without writing."""
+        self.saw_prerelease |= prerelease
+        if self.acknowledge_skip is not None:
+            self.acknowledge_skip(track_id)
 
 
 class TrackUpdateExecutor:
@@ -113,7 +130,7 @@ class TrackUpdateExecutor:
         artist: str | None = None,
         album: str | None = None,
         track_name: str | None = None,
-        only_empty_year: bool = False,
+        year_fill: FillMissingYear | None = None,
     ) -> tuple[bool, bool]:
         """Update a single property of a track via AppleScript.
 
@@ -124,7 +141,7 @@ class TrackUpdateExecutor:
             artist: Artist name for contextual logging (optional)
             album: Album name for contextual logging (optional)
             track_name: Track name for contextual logging (optional)
-            only_empty_year: Use Music.app's conditional year write
+            year_fill: Use Music.app's conditional year write and record refusals
 
         Returns:
             Tuple of (success, changed) where:
@@ -138,7 +155,7 @@ class TrackUpdateExecutor:
 
             # Execute update with contextual information
             arguments = [track_id, property_name, value_str]
-            if only_empty_year:
+            if year_fill is not None:
                 arguments.append("only-if-empty")
             result = await self.ap_client.run_script(
                 UPDATE_PROPERTY,
@@ -149,15 +166,18 @@ class TrackUpdateExecutor:
                 context_track=track_name,
             )
 
-            # Check result - distinguish between actual changes and no-ops
-            return self._process_update_result(result, property_name, track_id)
         except (OSError, ValueError, RuntimeError, KeyError):
             self.error_logger.exception(
                 "Error updating property %s for track %s",
                 property_name,
                 track_id,
             )
-        return False, False  # Failed operation
+            return False, False
+        if year_fill is not None and result:
+            prerelease = result.startswith("Error:") and "prerelease (read-only)" in result
+            if prerelease or result.startswith("No Change:"):
+                year_fill.refuse(track_id, prerelease=prerelease)
+        return self._process_update_result(result, property_name, track_id)
 
     def _process_update_result(self, result: str | None, property_name: str, track_id: str) -> tuple[bool, bool]:
         """Process the result of an AppleScript update operation.
@@ -606,7 +626,7 @@ class TrackUpdateExecutor:
         original_artist: str | None = None,
         original_album: str | None = None,
         original_track: str | None = None,
-        only_empty_year: bool = False,
+        year_fill: FillMissingYear | None = None,
     ) -> bool:
         """Update multiple properties of a track.
 
@@ -620,7 +640,7 @@ class TrackUpdateExecutor:
             original_artist: Original artist name for contextual logging (optional)
             original_album: Original album name for contextual logging (optional)
             original_track: Original track name for contextual logging (optional)
-            only_empty_year: Run a single, conditional year write and report only actual writes
+            year_fill: Run a single conditional year write and acknowledge confirmed refusals
 
         Returns:
             True if all updates are successful, False if any failed
@@ -653,7 +673,7 @@ class TrackUpdateExecutor:
                 sanitized_year,
             )
 
-        if only_empty_year and sanitized_year is not None:
+        if year_fill is not None and sanitized_year is not None:
             _, changed = await self._update_property(
                 sanitized_track_id,
                 property_name="year",
@@ -661,7 +681,7 @@ class TrackUpdateExecutor:
                 artist=original_artist,
                 album=original_album,
                 track_name=original_track,
-                only_empty_year=True,
+                year_fill=year_fill,
             )
             if changed:
                 await self._notify_track_cache_invalidation(sanitized_track_id, original_artist, original_album, original_track)

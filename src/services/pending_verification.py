@@ -777,10 +777,11 @@ class PendingVerificationService:
         if entry.reason == VerificationReason.PRERELEASE:
             override = self._normalize_recheck_days(self._parse_metadata(entry.metadata).get("recheck_days"))
             interval_days = override if override is not None else self.prerelease_recheck_days
-        recheck_at = entry.last_check_at + timedelta(days=interval_days)
         if (planned_day := entry.planned_release_date) is not None:
-            recheck_at = max(recheck_at, datetime.combine(planned_day, datetime.min.time(), tzinfo=UTC))
-        return recheck_at
+            release_at = datetime.combine(planned_day, datetime.min.time(), tzinfo=UTC)
+            if entry.last_check_at < release_at:
+                return release_at
+        return entry.last_check_at + timedelta(days=interval_days)
 
     async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Remove an album from the pending list or preview its removal in dry-run mode.

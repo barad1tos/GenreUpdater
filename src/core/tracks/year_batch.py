@@ -35,7 +35,8 @@ from core.models.track_status import (
 from core.tracks.track_delta import year_text
 
 from .prerelease_handler import PrereleaseHandler
-from .track_updater import FillMissingYear, TrackUpdater
+from .track_updater import TrackUpdater
+from .update_executor import FillMissingYear
 from .year_determination import YearDeterminator
 from .year_drift import DriftDecision, OutsideYearChange, YearDriftDecider, find_outside_changes, summarize_outside_changes
 from .year_utils import album_group_artist
@@ -467,19 +468,20 @@ class YearBatchProcessor:
             self._handle_no_year_found(artist, album, album_tracks)
             return
 
-        if isinstance(year, PlannedRelease) and has_prerelease:
-            await self.year_determinator.pending_verification.mark_for_verification(
-                artist, album, reason="prerelease", metadata={"planned_release_date": year.release_date.isoformat()}
-            )
-        else:
+        write_year = FillMissingYear(year.year, saw_prerelease=has_prerelease) if isinstance(year, PlannedRelease) else year
+        if isinstance(write_year, str) or not write_year.saw_prerelease:
             await self._track_updater.update_tracks_for_album(
                 artist,
                 album,
                 album_tracks=album_tracks,
-                year=FillMissingYear(year.year) if isinstance(year, PlannedRelease) else year,
+                year=write_year,
                 updated_tracks=updated_tracks,
                 changes_log=changes_log,
                 reason="pipeline",
+            )
+        if isinstance(year, PlannedRelease) and isinstance(write_year, FillMissingYear) and write_year.saw_prerelease:
+            await self.year_determinator.pending_verification.mark_for_verification(
+                artist, album, reason="prerelease", metadata={"planned_release_date": year.release_date.isoformat()}
             )
 
     async def _settle_lock_or_outside_change(
