@@ -410,6 +410,28 @@ class TestFetchAndScore:
         mock_score_func.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_exact_artist_keeps_dated_editions_of_an_undated_release(self, client: AppleMusicClient, mock_api_request_func: AsyncMock) -> None:
+        """Keep the date from the confirmed artist's edition and exclude another artist's edition."""
+        owner = {"artistId": 1, "artistName": "Artist"}
+        namesake = {"artistId": 2, "artistName": "Artist"}
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {"results": [owner, namesake]},
+            {
+                "results": [
+                    {**owner, "wrapperType": "collection", "collectionName": "Home", "releaseDate": ""},
+                    {**owner, "wrapperType": "collection", "collectionName": "Home (Deluxe Edition)", "releaseDate": "2020"},
+                    {**namesake, "wrapperType": "collection", "collectionName": "Home (Anniversary Edition)", "releaseDate": "2010"},
+                ]
+            },
+        ]
+        client.score_release_func = ReleaseScorer(remaster_keywords=["deluxe", "anniversary"]).score_original_release
+
+        records = await fetch_and_score(client, "Artist", "Home", ArtistContext())
+
+        assert [(record["title"], record["year"]) for record in records] == [("Home (Deluxe Edition)", "2020")]
+
+    @pytest.mark.asyncio
     async def test_lookup_scores_a_catalog_alias_from_the_same_artist_id(
         self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
     ) -> None:

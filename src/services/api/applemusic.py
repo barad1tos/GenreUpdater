@@ -258,9 +258,13 @@ class AppleMusicClient(BaseApiClient):
             exact = [result for result in results if self._normalize_name(artists[result["artistId"]]) == target]
             return self._build_release_records(exact, search_term)
 
-        records = self._build_release_records(confirmed, search_term)
+        confirmed_id = confirmed[0]["artistId"]
+        # An exact artist may also have dated editions under a longer title.
+        editions = [result for result in results if result["artistId"] == confirmed_id]
+        accepted = editions if self._normalize_name(artists[confirmed_id]) == target else confirmed
+        records = self._build_release_records(accepted, search_term)
         for record in records:
-            if self._normalize_name(record["artist"] or "") != target:
+            if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(record["title"], album):
                 record["artist_alias"] = artist
         return records
 
