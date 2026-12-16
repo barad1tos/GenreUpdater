@@ -73,6 +73,7 @@ class AppleMusicClient(BaseApiClient):
         country_code: Country code for search results (default: US)
         entity: Type of content to search for (default: album)
         limit: Maximum number of results to return (default: 50)
+        edition_markers: Configured edition labels also recognized when matching catalog titles
 
     """
 
@@ -87,11 +88,13 @@ class AppleMusicClient(BaseApiClient):
         country_code: str = "US",
         entity: str = "album",
         limit: int = 50,
+        edition_markers: list[str] | None = None,
     ) -> None:
         super().__init__(console_logger, error_logger)
         self.analytics = analytics
         self.make_api_request_func = make_api_request_func
         self.score_release_func = score_release_func
+        self.edition_markers = edition_markers
 
         # iTunes Search API configuration
         self.base_url = f"{ITUNES_BASE_URL}/search"
@@ -147,7 +150,7 @@ class AppleMusicClient(BaseApiClient):
         records = [
             record
             for record in self._build_release_records(search_results, search_term)
-            if (not split_release or matches_lookup_release(record["title"], album_norm))
+            if (not split_release or matches_lookup_release(record["title"], album_norm, edition_markers=self.edition_markers))
             and not self._is_transliterated_artist(record["artist"] or "", artist_norm)
         ]
         if not self._has_candidate(records, artist_norm, album_norm):
@@ -200,7 +203,7 @@ class AppleMusicClient(BaseApiClient):
                 alias
                 and record.get("itunes_artist_id")
                 and self._normalize_name(alias) == target
-                and matches_lookup_release(record["title"], album_norm)
+                and matches_lookup_release(record["title"], album_norm, edition_markers=self.edition_markers)
             ):
                 scoring_record = {**record, "artist": alias}
             score = self.score_release_func(
@@ -259,7 +262,11 @@ class AppleMusicClient(BaseApiClient):
     ) -> list[ReleaseRecord]:
         """Require a unique release match and a catalog credit linking the alternate spelling to its artist ID."""
         target = self._normalize_name(artist)
-        confirmed = [result for result in results if isinstance(title := result.get("collectionName"), str) and matches_lookup_release(title, album)]
+        confirmed = [
+            result
+            for result in results
+            if isinstance(title := result.get("collectionName"), str) and matches_lookup_release(title, album, edition_markers=self.edition_markers)
+        ]
         # A literal title can identify the artist even if a namesake has a similarly titled edition.
         literal = [result for result in confirmed if matches_lookup_release(result["collectionName"], album, normalize_editions=False)]
         identity_matches = literal or confirmed
@@ -284,7 +291,9 @@ class AppleMusicClient(BaseApiClient):
         accepted = editions if exact_name and " / " not in album else [result for result in confirmed if result["artistId"] == confirmed_id]
         records = self._build_release_records(accepted, search_term)
         for record in records:
-            if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(record["title"], album):
+            if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(
+                record["title"], album, edition_markers=self.edition_markers
+            ):
                 record["artist_alias"] = artist
         return records
 

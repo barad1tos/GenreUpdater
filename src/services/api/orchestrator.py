@@ -358,6 +358,7 @@ class ExternalApiOrchestrator:
             make_api_request_func=make_api_request_func,
             score_release_func=self._score_release_wrapper,
             analytics=self.analytics,
+            edition_markers=self.config.cleaning.remaster_keywords,
         )
 
     def _initialize_scoring_system(self) -> None:

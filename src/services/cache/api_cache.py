@@ -257,6 +257,7 @@ class ApiCacheService:
             pairs.add((alternative_artist, alternative.modified_album or search_album))
             if is_split_release:
                 pairs.add((alternative_artist, split_title))
+                pairs.add((alternative_artist, normalize_split_title(alternative.modified_album or album)))
         return {(normalize_for_matching(pair_artist), normalize_for_matching(pair_album)) for pair_artist, pair_album in pairs}
 
     async def invalidate_all(self) -> None:

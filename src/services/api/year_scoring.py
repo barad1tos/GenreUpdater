@@ -106,10 +106,11 @@ def _title_key(title: str) -> str:
     return "".join(char for char in folded if char.isalnum())
 
 
-def matches_lookup_release(title: str, album: str, *, normalize_editions: bool = True) -> bool:
+def matches_lookup_release(title: str, album: str, *, normalize_editions: bool = True, edition_markers: list[str] | None = None) -> bool:
     """Require the full base title and compatible release kinds to confirm an artist lookup."""
-    release_title, release_kind = _lookup_title(title, normalize_editions=normalize_editions)
-    album_title, album_kind = _lookup_title(album, normalize_editions=normalize_editions)
+    markers = [*_LOOKUP_EDITION_MARKERS, *edition_markers] if edition_markers else _LOOKUP_EDITION_MARKERS
+    release_title, release_kind = _lookup_title(title, normalize_editions=normalize_editions, markers=markers)
+    album_title, album_kind = _lookup_title(album, normalize_editions=normalize_editions, markers=markers)
     album_title = normalize_split_title(album_title)
     release_title = normalize_split_title(release_title)
     album_split = " / " in album_title
@@ -124,11 +125,11 @@ def matches_lookup_release(title: str, album: str, *, normalize_editions: bool =
     return all(album_parts) and album_parts == release_parts and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict()
 
 
-def _lookup_title(title: str, *, normalize_editions: bool) -> tuple[str, _ReleaseKind | None]:
+def _lookup_title(title: str, *, normalize_editions: bool, markers: list[str]) -> tuple[str, _ReleaseKind | None]:
     """Remove format metadata and, when requested, recognized edition labels."""
     if normalize_editions and ("(" in title or "[" in title):
         logger = logging.getLogger(__name__)
-        title = remove_parentheses_with_keywords(title, _LOOKUP_EDITION_MARKERS, logger, logger)
+        title = remove_parentheses_with_keywords(title, markers, logger, logger)
     return _split_release_kind(title)
 
 

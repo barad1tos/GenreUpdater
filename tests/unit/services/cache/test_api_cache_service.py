@@ -614,9 +614,15 @@ class TestInvalidationBySearchNames:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("library_artist", "cached_artist"), [("Fire & Water", "Fire and Water"), ("Various Artists", "")], ids=["search-name", "alternative-search"]
+        ("library_artist", "cached_artist", "library_title"),
+        [
+            ("Fire & Water", "Fire and Water", "Home/ Other"),
+            ("Various Artists", "", "Home/ Other"),
+            ("Artist", "Artist", "Home/ Other [MESSAGE FROM THE CLERGY]"),
+        ],
+        ids=["search-name", "alternative-search", "alternative-bracket-cleanup"],
     )
-    async def test_invalidation_includes_full_split_search_keys(self, library_artist: str, cached_artist: str) -> None:
+    async def test_invalidation_includes_full_split_search_keys(self, library_artist: str, cached_artist: str, library_title: str) -> None:
         """Invalidating a split must reach the cache key used by both iTunes search paths."""
         config = create_test_app_config(album_type_detection={"soundtrack_patterns": ["soundtrack"], "various_artists_names": ["Various Artists"]})
         service = TestApiCacheService.create_service(config)
@@ -624,7 +630,7 @@ class TestInvalidationBySearchNames:
         await service.set_cached_result(cached_artist, "Home / Other", source=source, records=[release_record(year="1975")])
         await service.set_cached_result(cached_artist, "Different / Split", source=source, records=[release_record(year="1980")])
 
-        await service.invalidate_for_album(library_artist, "Home/ Other")
+        await service.invalidate_for_album(library_artist, library_title)
 
         assert await service.get_cached_result(cached_artist, "Home / Other", source) is None
         assert await service.get_cached_result(cached_artist, "Different / Split", source) is not None

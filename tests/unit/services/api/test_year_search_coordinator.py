@@ -1103,19 +1103,28 @@ class TestProviderResultCache:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("artist", ["Go_A", "Go_\N{CYRILLIC CAPITAL LETTER A}"], ids=["standard-search", "script-aware-search"])
     @pytest.mark.parametrize(
-        ("library_title", "catalog_title"),
+        ("library_title", "catalog_title", "lookup_count"),
         [
-            ("Home / Other", "Home / Other"),
-            ("Home / Other (Deluxe Edition)", "Home / Other"),
-            ("Home / Other", "Home / Other [Deluxe Edition]"),
-            ("Home / Other", "Home/Other"),
-            ("Home / Other", "Home /Other"),
-            ("Home/ Other", "Home / Other"),
+            ("Home / Other", "Home / Other", 2),
+            ("Home / Other (Deluxe Edition)", "Home / Other", 2),
+            ("Home / Other", "Home / Other [Deluxe Edition]", 2),
+            ("Home / Other", "Home/Other", 2),
+            ("Home / Other", "Home /Other", 2),
+            ("Home/ Other", "Home / Other", 2),
+            ("Home /Other [MESSAGE FROM THE CLERGY]", "Home / Other", 3),
         ],
-        ids=["same-title", "library-edition", "catalog-edition", "catalog-tight-slash", "catalog-left-space", "library-right-space"],
+        ids=[
+            "same-title",
+            "library-edition",
+            "catalog-edition",
+            "catalog-tight-slash",
+            "catalog-left-space",
+            "library-right-space",
+            "alternative-bracket-cleanup",
+        ],
     )
     async def test_itunes_confirms_complete_split_titles_and_caches_them_separately(
-        self, coordinator: YearSearchCoordinator, artist: str, library_title: str, catalog_title: str
+        self, coordinator: YearSearchCoordinator, artist: str, library_title: str, catalog_title: str, lookup_count: int
     ) -> None:
         """Send the shortened query, but confirm and cache each full library title separately."""
         catalog_name = "Go_\N{CYRILLIC CAPITAL LETTER A}" if artist == "Go_A" else "Go_A"
@@ -1134,7 +1143,7 @@ class TestProviderResultCache:
                 }
             if params["entity"] == "musicArtist":
                 return {"results": [credit]}
-            assert params["term"] == f"{artist} Home"
+            assert params["term"].casefold() == f"{artist} Home".casefold()
             return {"results": []}
 
         logger = logging.getLogger("test.itunes.split")
@@ -1148,7 +1157,7 @@ class TestProviderResultCache:
                 results = await coordinator.fetch_all_api_results(artist_norm, album_norm, ArtistContext(), artist, title)
                 assert [release["year"] for release in results] == [expected_year]
 
-        assert sum(call.kwargs["url"].endswith("/lookup") for call in lookup.await_args_list) == 2
+        assert sum(call.kwargs["url"].endswith("/lookup") for call in lookup.await_args_list) == lookup_count
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

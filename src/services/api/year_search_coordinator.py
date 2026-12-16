@@ -470,6 +470,9 @@ class YearSearchCoordinator:
 
         alt_artist_norm = alt_artist.lower().strip() if alt_artist else ""
         alt_album_norm = alt_album.lower().strip() if alt_album else album_norm
+        lookup_title = alt_album or log_album
+        if " / " in normalize_split_title(log_album) and " / " not in normalize_split_title(lookup_title):
+            lookup_title = log_album
 
         self.console_logger.info(
             "Alternative search: %s - %s -> strategy=%s, query=(%s, %s)",
@@ -485,7 +488,7 @@ class YearSearchCoordinator:
             alt_album_norm,
             artist_context,
             alt_artist or log_artist,
-            log_album if " / " in normalize_split_title(log_album) else alt_album or log_album,
+            lookup_title,
             tally=tally,
         )
 

@@ -462,13 +462,18 @@ class TestFetchAndScore:
         assert [(record["title"], record["year"]) for record in records] == [("Home (Deluxe Edition)", "2020")]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("suffix", "edition_markers"),
+        [("Deluxe Edition", []), ("Film Score", ["film score"])],
+        ids=["standard-edition", "configured-edition"],
+    )
     async def test_lookup_can_confirm_a_catalog_alias_from_a_dated_edition(
-        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
+        self, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, suffix: str, edition_markers: list[str]
     ) -> None:
         """An alternate name may be confirmed by a dated edition with the correct release kind."""
         artist = "\u041c\u0423\u0420"
         catalog_artist = {"artistId": 1, "artistName": "MUR"}
-        edition = {**catalog_artist, "wrapperType": "collection", "collectionName": "Home (Deluxe Edition) - EP", "releaseDate": "2020"}
+        edition = {**catalog_artist, "wrapperType": "collection", "collectionName": f"Home ({suffix}) - EP", "releaseDate": "2020"}
         mock_api_request_func.side_effect = [
             {"results": [edition]},
             {"results": [catalog_artist]},
@@ -476,16 +481,18 @@ class TestFetchAndScore:
             {
                 "results": [
                     {**edition, "artistName": artist, "collectionName": "A different release"},
-                    {**edition, "collectionName": "Home (Deluxe Edition) - Single", "releaseDate": "2010"},
+                    {**edition, "collectionName": f"Home ({suffix}) - Single", "releaseDate": "2010"},
                     edition,
                 ]
             },
         ]
         mock_score_func.side_effect = lambda *, release, **_options: 85.0 if release["artist"] == artist else 0.0
+        logger = logging.getLogger("test.itunes.edition")
+        client = AppleMusicClient(logger, logger, mock_api_request_func, mock_score_func, MockAnalytics(), edition_markers=edition_markers)
 
         records = await fetch_and_score(client, artist, "Home - EP", ArtistContext())
 
-        assert [(record["title"], record["year"]) for record in records] == [("Home (Deluxe Edition) - EP", "2020")]
+        assert [(record["title"], record["year"]) for record in records] == [(f"Home ({suffix}) - EP", "2020")]
 
     @pytest.mark.asyncio
     async def test_lookup_scores_a_catalog_alias_from_the_same_artist_id(
