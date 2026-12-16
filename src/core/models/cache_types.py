@@ -7,13 +7,17 @@ core/ was importing from services/.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
+from core.models.release_record import parse_release_date
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
+    from datetime import date
 
 # Snapshot versioning
 SNAPSHOT_VERSION: str = "2.0"  # 2.0: tracks keyed by Music.app persistent ID
@@ -98,6 +102,17 @@ class PendingAlbumEntry:
     def last_check_at(self) -> datetime:
         """Return the time used to schedule the next check."""
         return self.deferred_at or self.timestamp
+
+    @property
+    def planned_release_date(self) -> date | None:
+        """Read the day recorded in the queue metadata, including for CSV rows written by older versions."""
+        if not self.metadata:
+            return None
+        try:
+            metadata = json.loads(self.metadata)
+        except json.JSONDecodeError:
+            return None  # Legacy rows may have free-form metadata.
+        return parse_release_date(metadata.get("planned_release_date")) if isinstance(metadata, dict) else None
 
     def after_recheck(self, checked_at: datetime, *, count_attempt: bool) -> PendingAlbumEntry:
         """Apply the completed or deferred check to this entry.

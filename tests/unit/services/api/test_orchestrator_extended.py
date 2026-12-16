@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
-from datetime import UTC
+from datetime import UTC, date
 from datetime import datetime as dt
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -492,6 +492,58 @@ class TestNormalizeApiName:
 
 class TestNoAnswerStaysNoAnswer:
     """An album no provider knows gets no year from the orchestrator, whatever the library says."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("catalog_day", "confirmed", "earlier", "expected"),
+        [
+            ("2027-01-15", True, False, "2027-01-15"),
+            ("2027-12-16", True, False, "2027-12-16"),
+            ("2027-12-17", True, False, None),
+            ("2027-01", True, False, None),
+            ("2027-01-15", False, False, None),
+            ("2027-01-15", True, True, "2012"),
+        ],
+    )
+    async def test_confirmed_catalog_day(
+        self, orchestrator: ExternalApiOrchestrator, catalog_day: str, confirmed: bool, earlier: bool, expected: str | None
+    ) -> None:
+        """Pianoboy needs a proven full date within one calendar year and no earlier valid year."""
+        artist = "Pianoboy"
+        album = "Вщент Розхристаний Кіт та інші лоуФайні поТвори - EP"
+
+        def release_for(release_year: str, release_day: str) -> ScoredRelease:
+            """Build a date-bearing result for the same catalog release."""
+            return ScoredRelease(
+                title=album,
+                year=release_year,
+                artist=artist,
+                album_type="Album",
+                country=None,
+                status="official",
+                format="Digital",
+                label=None,
+                source="itunes",
+                score=70,
+                release_date=release_day,
+            )
+
+        candidate = release_for("2027", catalog_day)
+        if confirmed:
+            candidate["catalog_artist_id"] = 337476584
+        releases: list[ScoredRelease] = [candidate]
+        if earlier:
+            releases.append(release_for("2012", "2012-01-15"))
+        with patch("services.api.orchestrator.dt", wraps=dt) as clock:
+            clock.now.return_value = dt(2026, 12, 16, tzinfo=UTC)
+            result, _, _, _ = await orchestrator._process_api_results(
+                releases, artist=artist, album=album, log_artist=artist, log_album=album, current_library_year=None, update_pending=False
+            )
+
+        if expected and len(expected) > 4:
+            assert getattr(result, "release_date", None) == date.fromisoformat(expected)
+        else:
+            assert result == expected
 
     @pytest.mark.asyncio
     async def test_no_results_returns_no_year(self, orchestrator: ExternalApiOrchestrator) -> None:

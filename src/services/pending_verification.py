@@ -55,6 +55,7 @@ from core.tracks.year_utils import resolve_positive_int
 from services.cache.hash_service import UnifiedHashService
 
 if TYPE_CHECKING:
+    from datetime import date
     import logging
     from collections.abc import AsyncGenerator, Iterator
     from contextlib import AbstractAsyncContextManager
@@ -549,6 +550,13 @@ class PendingVerificationService:
         def mark_album(entries: PendingQueue) -> bool:
             """Mark the album against the current persisted queue."""
             existing_entry = entries.get(key_hash)
+            if existing_entry and (planned_day := existing_entry.planned_release_date) is not None:
+                if reason_enum != VerificationReason.PRERELEASE:
+                    return False  # A scheduled release still belongs to the prerelease recheck.
+                updated_metadata = self._parse_metadata(existing_entry.metadata) | metadata_payload
+                updated_metadata.setdefault("planned_release_date", planned_day.isoformat())
+                entries[key_hash] = replace(existing_entry, metadata=json.dumps(updated_metadata))
+                return entries[key_hash] != existing_entry
             # Use the same precision in memory and in the CSV when comparing queued entries.
             now = datetime.now(UTC).replace(microsecond=0)
             # The year search and its fallback mark a pending album on every run, each under its own reason; until the
@@ -610,7 +618,14 @@ class PendingVerificationService:
         return self._dry_run_actions
 
     async def record_recheck(
-        self, artist: str, album: str, *, strict: bool = False, expected_entry: PendingAlbumEntry | None = None, count_attempt: bool = True
+        self,
+        artist: str,
+        album: str,
+        *,
+        strict: bool = False,
+        expected_entry: PendingAlbumEntry | None = None,
+        count_attempt: bool = True,
+        planned_release_date: date | None = None,
     ) -> None:
         """Record a completed recheck for an album that is still pending.
 
@@ -620,6 +635,7 @@ class PendingVerificationService:
             strict: Raise OSError if the queue update cannot reach disk.
             expected_entry: Entry to compare with disk, defaulting to the cached entry.
             count_attempt: Increment the count as well as scheduling the next check.
+            planned_release_date: Confirmed date to persist for a read-only prerelease.
 
         """
         key = self._generate_album_key(artist, album)
@@ -630,7 +646,11 @@ class PendingVerificationService:
             selected = expected_entry if expected_entry is not None else self.pending_albums.get(key)
             if entry != selected or entry is None:
                 return False
-            entries[key] = entry.after_recheck(datetime.now(UTC).replace(microsecond=0), count_attempt=count_attempt)
+            checked = entry.after_recheck(datetime.now(UTC).replace(microsecond=0), count_attempt=count_attempt)
+            if planned_release_date is not None:
+                metadata = self._parse_metadata(entry.metadata) | {"planned_release_date": planned_release_date.isoformat()}
+                checked = replace(checked, reason=VerificationReason.PRERELEASE, metadata=json.dumps(metadata))
+            entries[key] = checked
             return True
 
         if await self._apply_pending_change(recheck_album, strict=strict, preview_entry_key=key) and self._dry_run:
@@ -757,7 +777,10 @@ class PendingVerificationService:
         if entry.reason == VerificationReason.PRERELEASE:
             override = self._normalize_recheck_days(self._parse_metadata(entry.metadata).get("recheck_days"))
             interval_days = override if override is not None else self.prerelease_recheck_days
-        return entry.last_check_at + timedelta(days=interval_days)
+        recheck_at = entry.last_check_at + timedelta(days=interval_days)
+        if (planned_day := entry.planned_release_date) is not None:
+            recheck_at = max(recheck_at, datetime.combine(planned_day, datetime.min.time(), tzinfo=UTC))
+        return recheck_at
 
     async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Remove an album from the pending list or preview its removal in dry-run mode.

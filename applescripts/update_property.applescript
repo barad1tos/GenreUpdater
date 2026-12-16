@@ -112,6 +112,13 @@ on run argv
         end if
 
         set propIdentifier to normalizedPropName
+        set onlyEmptyYear to false
+        if (count of argv) = 4 then
+            if propIdentifier is not "year" or item 4 of argv is not "only-if-empty" then
+                return "Error: Unsupported property update condition"
+            end if
+            set onlyEmptyYear to true
+        end if
 
         set rawPropValue to item 3 of argv
         set propValue to my trimText(rawPropValue)
@@ -174,6 +181,9 @@ on run argv
 
                 else if propIdentifier is "year" then
                     set currentValue to (year of trackRef) as string
+                    if onlyEmptyYear and currentValue is not "0" then
+                        return "No Change: Track " & tID & " already has year " & currentValue
+                    end if
                     if currentValue is not equal to propValue then
                         try
                             set propValueInt to propValue as integer
@@ -182,8 +192,17 @@ on run argv
                             if propValueInt < 1900 or propValueInt > maxValidYear then
                                 return "Error: Year value '" & propValueInt & "' is out of reasonable range (1900-" & maxValidYear & ")"
                             end if
-                            set year of trackRef to propValueInt
-                        on error yearErr
+                            if onlyEmptyYear then
+                                -- Resolve the empty-Year and prerelease guards as part of the write itself.
+                                set year of (first track of library playlist 1 whose persistent ID is tID and year is 0 and cloud status is not prerelease) to propValueInt
+                            else
+                                set year of trackRef to propValueInt
+                            end if
+                        on error yearErr number errorNumber
+                            if onlyEmptyYear and (errorNumber is -1728 or errorNumber is -1731) then
+                                set observedYear to year of trackRef
+                                if observedYear is not 0 then return "No Change: Track " & tID & " already has year " & observedYear
+                            end if
                             return "Error: Failed to set year '" & propValue & "': " & my explainWriteError(trackRef, tID, yearErr)
                         end try
                     end if

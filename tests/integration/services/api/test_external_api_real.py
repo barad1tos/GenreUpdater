@@ -21,6 +21,8 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.track_models import AppConfig
 from metrics.analytics import Analytics, LoggerContainer
 from services.api.api_base import ApiRateLimiter
+from services.api.discogs import DiscogsClient
+from services.api.musicbrainz import MusicBrainzClient
 from services.api.orchestrator import ExternalApiOrchestrator
 from services.cache.orchestrator import CacheOrchestrator
 from services.pending_verification import PendingVerificationService
@@ -165,7 +167,6 @@ class TestApiOrchestratorInitialization:
         api_orchestrator: ExternalApiOrchestrator,
     ) -> None:
         """Test orchestrator can be initialized with real config."""
-        assert api_orchestrator is not None
         assert api_orchestrator._initialized is True
         assert api_orchestrator.session is not None
 
@@ -183,12 +184,8 @@ class TestApiOrchestratorInitialization:
         api_orchestrator: ExternalApiOrchestrator,
     ) -> None:
         """Test API clients are initialized."""
-        # At least one of these should be initialized (MusicBrainz doesn't need key)
-        clients = [
-            api_orchestrator.musicbrainz_client,
-            api_orchestrator.discogs_client,
-        ]
-        assert any(c is not None for c in clients), "At least one API client should be initialized"
+        assert isinstance(api_orchestrator.musicbrainz_client, MusicBrainzClient)
+        assert isinstance(api_orchestrator.discogs_client, DiscogsClient)
 
 
 class TestMusicBrainzIntegration:
@@ -200,14 +197,12 @@ class TestMusicBrainzIntegration:
     ) -> None:
         """Test getting year for a well-known album (Abbey Road)."""
         # Abbey Road by The Beatles was released in 1969
-        # get_album_year returns (year_str, is_reliable) tuple
         result = await api_orchestrator.get_album_year(
             artist="The Beatles",
             album="Abbey Road",
         )
 
         # Should find the year - 1969 is well-documented
-        assert result is not None
         year, is_reliable, _confidence, _year_scores = result
         assert year == "1969"
         assert is_reliable is True
@@ -227,10 +222,7 @@ class TestMusicBrainzIntegration:
             pytest.skip(f"a year provider could not be reached: {error}")
 
         # Should return (None, False, 0, {}) for non-existent album
-        assert result is not None
-        year, is_reliable, _confidence, _year_scores = result
-        assert year is None
-        assert is_reliable is False
+        assert result == (None, False, 0, {})
 
     async def test_get_album_year_classic_rock(
         self,
@@ -243,7 +235,6 @@ class TestMusicBrainzIntegration:
             album="The Dark Side of the Moon",
         )
 
-        assert result is not None
         year, _, _confidence, _year_scores = result
         assert year == "1973"
 
@@ -258,7 +249,6 @@ class TestMusicBrainzIntegration:
             album="21",
         )
 
-        assert result is not None
         year, _, _confidence, _year_scores = result
         assert year == "2011"
 
@@ -293,18 +283,9 @@ class TestArtistActivityPeriod:
     ) -> None:
         """Test getting activity period for still-active artist."""
         # Taylor Swift - the APIs may return different dates
-        period = await api_orchestrator.get_artist_activity_period("Taylor Swift")
-
-        if period is not None:
-            start_year, _end_year = period
-
-            # APIs return various start years for Taylor Swift (1989 = birth year, or 2004-2006 = career start)
-            # Just verify we got some reasonable values
-            if start_year is not None:
-                assert 1985 <= start_year <= 2010  # Reasonable range
-
-            # _end_year should either be None (still active) or recent year
-            # APIs may report differently for active artists
+        start_year, _end_year = await api_orchestrator.get_artist_activity_period("Taylor Swift")
+        if start_year is not None:
+            assert 1985 <= start_year <= 2010
 
     async def test_get_activity_period_nonexistent_artist(
         self,
@@ -314,10 +295,7 @@ class TestArtistActivityPeriod:
         period = await api_orchestrator.get_artist_activity_period("Completely Fake Artist That Does Not Exist 12345")
 
         # Method returns (None, None) when artist not found
-        assert period is not None
-        start_year, end_year = period
-        assert start_year is None
-        assert end_year is None
+        assert period == (None, None)
 
 
 class TestConcurrentApiCalls:
@@ -338,6 +316,7 @@ class TestConcurrentApiCalls:
         async def get_year(artist: str, album: str) -> tuple[str, str, str | None]:
             """Fetch album year from API."""
             album_year, _, _confidence, _year_scores = await api_orchestrator.get_album_year(artist=artist, album=album)
+            assert album_year is None or isinstance(album_year, str), f"Unexpected planned release for {artist} - {album}"
             return artist, album, album_year
 
         # Run lookups concurrently
@@ -367,9 +346,8 @@ class TestApiErrorHandling:
 
         # Back in Black was released in 1980; API scoring may return
         # nearby reissue years (e.g. 1986 remaster) depending on response data
-        assert result is not None
         year, _, _confidence, _year_scores = result
-        assert year is not None, "Expected a year for Back in Black"
+        assert isinstance(year, str), "Expected a historical year for Back in Black"
         assert int(year) in range(1979, 1991), f"Expected ~1980 for Back in Black, got {year}"
 
     async def test_handles_unicode_artist(
@@ -384,9 +362,8 @@ class TestApiErrorHandling:
         )
 
         # Post was released in 1995
-        if result is not None:  # May not find if API doesn't handle Unicode well
-            year, _, _confidence, _year_scores = result
-            assert year == "1995"
+        year, _, _confidence, _year_scores = result
+        assert year == "1995"
 
     async def test_handles_very_long_album_name(
         self,

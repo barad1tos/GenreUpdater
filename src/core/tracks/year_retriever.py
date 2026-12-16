@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from services.year_locks import YearLockService
 
     from .track_processor import TrackProcessor
+    from .track_updater import FillMissingYear
 
 
 class YearRetriever:
@@ -370,7 +371,7 @@ class YearRetriever:
         album: str,
         *,
         album_tracks: list[TrackDict],
-        year: str,
+        year: str | FillMissingYear,
         reason: str,
         before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
     ) -> tuple[list[TrackDict], list[ChangeLogEntry]]:
@@ -380,7 +381,7 @@ class YearRetriever:
             artist: Album artist
             album: Album name
             album_tracks: The album's tracks
-            year: The year to write
+            year: The year to write, or a scheduled release whose year can fill blanks
             reason: The changes_report.csv reason
             before_write: Optional callback to persist candidate changes before writing them
 

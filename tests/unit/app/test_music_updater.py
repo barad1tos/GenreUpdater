@@ -7,7 +7,7 @@ import csv
 import os
 import sys
 import threading
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -17,10 +17,11 @@ import pytest
 from app.cli import CLI
 from app.music_updater import LibraryFetchError, MusicUpdater
 from app.orchestrator import Orchestrator
-from core.apple_script_names import NOTIFY_YEAR_CHANGES
+from core.apple_script_names import NOTIFY_YEAR_CHANGES, UPDATE_PROPERTY
 from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
 from core.models.protocols import PendingVerificationServiceProtocol, YearLookupFailedError, YearLookupUnavailableError
+from core.models.release_record import PlannedRelease
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
 from core.tracks.prerelease_handler import waits_for_album_release
@@ -1407,6 +1408,81 @@ class TestPendingVerificationWrites:
         await updater.run_verify_pending()
 
         remove.assert_awaited_once_with("A", "B", expected_entry=ANY)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("now_released", [False, True])
+    async def test_pianoboy_planned_release(self, tmp_path: Path, now_released: bool) -> None:
+        """Persist Pianoboy's planned day without writing prerelease metadata or replacing a filled year."""
+        deps = TestMusicUpdaterAllure.create_mock_dependencies()
+        deps.app_config.logs_base_dir = str(tmp_path)
+        deps.app_config.year_retrieval.processing.prerelease_handling = "process_editable"
+        queue = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        await queue.initialize()
+        deps.pending_verification_service = queue
+        artist, album = "Pianoboy", "Вщент Розхристаний Кіт та інші лоуФайні поТвори - EP"
+        await queue.mark_for_verification(artist, album)
+        planned = PlannedRelease(date(2027, 1, 15))
+        deps.external_api_service.get_album_year = AsyncMock(return_value=(planned, True, 70, {"2027": 70}))
+
+        async def run_write(operation: Callable[[], Awaitable[bool]], _operation_id: str) -> bool:
+            """Run the writer through the normal journal without real retries."""
+            return await operation()
+
+        deps.retry_handler.execute_with_retry = AsyncMock(side_effect=run_write)
+        updater = MusicUpdater(deps)
+        track = TrackDict(id="0000000000000001", name="Pianoboy", artist=artist, album=album, year="", track_status="prerelease")
+        protected = track.copy(id="0000000000000002", year="2026", track_status="purchased")
+        read_tracks = AsyncMock(return_value=[track, protected])
+        updater.track_processor.fetch_tracks_async = read_tracks
+        updater.track_processor.fetch_tracks_by_ids = AsyncMock(return_value=[track])
+        updater.snapshot_manager.persist_pending_years = AsyncMock()
+
+        async def apply_script(_script: str, arguments: list[str], **_options: object) -> str:
+            """Simulate a user filling a second track's year just before the write."""
+            if arguments[0] == protected.id:
+                return "No Change: Year is already filled"
+            return "Success: Changed year from 0 to 2027"
+
+        write = AsyncMock(side_effect=apply_script)
+        deps.ap_client.run_script = write
+        index = AsyncMock(return_value={track.id: TrackState("", "prerelease"), protected.id: TrackState("2026", "purchased")})
+        deps.ap_client.fetch_all_track_states = index
+
+        await updater.run_verify_pending(_force=True)
+
+        write.assert_not_awaited()
+        reloaded = PendingVerificationService(deps.app_config, deps.console_logger, deps.error_logger)
+        await reloaded.initialize()
+        item = await reloaded.get_entry(artist, album)
+        assert item is not None
+        assert item.reason == VerificationReason.PRERELEASE
+        assert item.attempt_count == 1
+        assert item.planned_release_date == date(2027, 1, 15)
+
+        released = track.copy(track_status="purchased")
+        read_tracks.return_value = [released, protected.copy(year="")]
+        updater.track_processor.fetch_tracks_by_ids = AsyncMock(return_value=[released, protected.copy(year="")])
+        if now_released:
+            deps.external_api_service.get_album_year.return_value = ("2027", True, 90, {"2027": 90})
+        index.side_effect = [
+            {track.id: TrackState("", "purchased"), protected.id: TrackState("2026", "purchased")},
+            {track.id: TrackState("2027", "purchased"), protected.id: TrackState("2026", "purchased")},
+        ]
+        await updater.run_verify_pending(_force=True)
+
+        assert [(call.args[0], call.args[1][1:]) for call in write.await_args_list] == [(UPDATE_PROPERTY, ["year", "2027", "only-if-empty"])] * 2
+        updater.snapshot_manager.persist_pending_years.assert_awaited_once()
+        (report,) = (tmp_path / "csv").glob("changes_pending_*.csv")
+        with report.open(encoding="utf-8", newline="") as report_file:
+            (row,) = csv.DictReader(report_file)
+        assert (row["year_before_mgu"], row["year_set_by_mgu"]) == ("", "2027")
+
+        read_tracks.return_value = [released.copy(year="2027"), protected]
+        index.side_effect = None
+        index.return_value = {track.id: TrackState("2027", "purchased"), protected.id: TrackState("2026", "purchased")}
+        await updater.run_verify_pending(_force=True)
+        assert await queue.get_entry(artist, album) is None
+        assert write.await_count == 2
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

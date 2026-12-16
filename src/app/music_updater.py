@@ -23,6 +23,7 @@ from core.models.cache_types import SNAPSHOT_VERSION
 from core.models.metadata_utils import is_music_app_running
 from core.models.track_status import can_edit_metadata, is_prerelease_status
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
+from core.models.release_record import PlannedRelease
 from core.run_tracking import IncrementalRunTracker
 from core.tracks.artist_renamer import ArtistRenamer
 from core.tracks.genre_manager import GenreManager
@@ -30,6 +31,7 @@ from core.tracks.incremental_filter import IncrementalFilterService
 from core.tracks.prerelease_handler import requires_album_release, waits_for_album_release
 from core.tracks.track_delta import carry_tool_record, find_changed_years, has_identity_changed, year_text
 from core.tracks.track_processor import TrackProcessor
+from core.tracks.track_updater import FillMissingYear
 from core.tracks.year_retriever import YearRetriever
 from core.tracks.year_utils import album_group_artist
 from metrics.change_reports import (
@@ -367,10 +369,11 @@ class MusicUpdater:
         )
         return True
 
-    async def _pending_release_state(self, entry: PendingAlbumEntry, album_rows: list[TrackDict]) -> Literal["prerelease", "unconfirmed"] | None:
+    async def _pending_release_state(
+        self, entry: PendingAlbumEntry, album_rows: list[TrackDict], mode: str
+    ) -> Literal["prerelease", "unconfirmed"] | None:
         """Check fresh index statuses, including prerelease tracks absent from the artist read."""
         artist, album = entry.artist, entry.album
-        mode = self.app_config.year_retrieval.processing.prerelease_handling
         if waits_for_album_release(mode, (track.track_status for track in album_rows if not track.id.strip())):
             return "prerelease"
 
@@ -397,7 +400,7 @@ class MusicUpdater:
         return None
 
     async def _verify_single_pending_album(
-        self, entry: PendingAlbumEntry, year: str | None, journal: PendingWriteJournal | None
+        self, entry: PendingAlbumEntry, year: str | PlannedRelease | None, journal: PendingWriteJournal | None
     ) -> tuple[bool, bool] | Literal["locked", "prerelease", "stale", "unconfirmed"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
@@ -412,7 +415,9 @@ class MusicUpdater:
 
         """
         artist, album = entry.artist, entry.album
-        prerelease_mode = self.app_config.year_retrieval.processing.prerelease_handling
+        recorded_day = entry.planned_release_date
+        fill_only = isinstance(year, PlannedRelease) or recorded_day is not None
+        prerelease_mode = "mark_only" if fill_only else self.app_config.year_retrieval.processing.prerelease_handling
         confirm_release = requires_album_release(prerelease_mode)
         tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=journal is not None or confirm_release) if year else []
         if self._skip_locked_pending_album(artist, album):
@@ -432,26 +437,36 @@ class MusicUpdater:
             if not is_current:
                 self.console_logger.info("Deferred year update for '%s - %s' because its pending entry could not be held current", artist, album)
                 return "stale"
-            if confirm_release and (release_state := await self._pending_release_state(entry, album_rows)) is not None:
+            if confirm_release and (release_state := await self._pending_release_state(entry, album_rows, prerelease_mode)) is not None:
                 if release_state == "prerelease":
                     self.console_logger.info("Deferred year update for '%s - %s': tracks in prerelease (%s mode)", artist, album, prerelease_mode)
                 else:
                     self.console_logger.warning("Deferred year update for '%s - %s': unconfirmed track statuses in Music.app", artist, album)
                 return release_state
+            target_year = year.year if isinstance(year, PlannedRelease) else year
+            write_year = FillMissingYear(target_year) if fill_only else target_year
+            pending_tracks = [track for track in album_tracks if not year_text(track.year)] if fill_only else album_tracks
             written, changes = await self.year_retriever.write_album_year(
-                artist, album, album_tracks=album_tracks, year=year, reason="pipeline", before_write=journal.prepare if journal is not None else None
+                artist,
+                album,
+                album_tracks=pending_tracks,
+                year=write_year,
+                reason="pipeline",
+                before_write=journal.prepare if journal is not None else None,
             )
         if journal is not None:
             journal.confirm(changes)
         # Wait for at least one editable track and include confirmed writes returned as copies.
         editable = [track for track in album_tracks if can_edit_metadata(track.track_status)]
-        confirmed_ids = {track.id for track in written if year_text(track.year) == year}
-        complete = bool(editable) and all(track.id in confirmed_ids or year_text(track.year) == year for track in editable)
+        confirmed_ids = {track.id for track in written if year_text(track.year) == target_year}
+        complete = bool(editable) and all(
+            track.id in confirmed_ids or (bool(year_text(track.year)) if fill_only else year_text(track.year) == target_year) for track in editable
+        )
 
         if complete:
             self.console_logger.debug(
                 "  %s %s - %s",
-                LogFormat.success(year),
+                LogFormat.success(target_year),
                 artist,
                 album,
             )
@@ -619,6 +634,7 @@ class MusicUpdater:
         failed_count = 0
         unavailable_count = 0
         deferred_count = 0
+        prerelease_count = 0
         wrote_tracks = False
         try:
             for entry in albums_to_verify:
@@ -627,13 +643,13 @@ class MusicUpdater:
                     continue
                 try:
                     refresh_records = schedule is not None and schedule.is_early_retry(entry)
-                    refresh_context = refresh_provider_cache() if refresh_records else nullcontext()
+                    refresh_context = refresh_provider_cache() if refresh_records or entry.planned_release_date is not None else nullcontext()
                     with refresh_context:
                         if refresh_records:
                             self.console_logger.info(
                                 "Retrying pending year search early for '%s - %s' after a search release", entry.artist, entry.album
                             )
-                        year_str, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
+                        year, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
                 except YearLookupFailedError:
                     # The lookup failed: a failed check, logged by the orchestrator; the entry waits for its next turn
                     failed_count += 1
@@ -644,9 +660,13 @@ class MusicUpdater:
                     continue
                 if refresh_records and schedule is not None:
                     schedule.finish_early_retry(entry)
-                result = await self._verify_single_pending_album(entry, year_str, journal)
+                result = await self._verify_single_pending_album(entry, year, journal)
                 if result == "prerelease":
-                    await pending_verification.record_recheck(entry.artist, entry.album, expected_entry=entry, count_attempt=False, strict=True)
+                    prerelease_count += 1
+                    planned_date = {"planned_release_date": year.release_date} if isinstance(year, PlannedRelease) else {}
+                    await pending_verification.record_recheck(
+                        entry.artist, entry.album, expected_entry=entry, count_attempt=False, strict=True, **planned_date
+                    )
                     continue
                 if isinstance(result, str):
                     deferred_count += 1
@@ -699,6 +719,8 @@ class MusicUpdater:
                 selection_label,
                 LogFormat.duration(duration),
             )
+        elif prerelease_count and not failed_count and not unavailable_count:
+            self.console_logger.info("Pending verification left %d prerelease album(s) read-only", prerelease_count)
         else:
             self.console_logger.info(
                 "%s %s | no years found, unavailable: %s %s",

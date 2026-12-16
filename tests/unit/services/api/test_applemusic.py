@@ -394,6 +394,7 @@ class TestFetchAndScore:
 
         assert mock_api_request_func.await_args_list[-1].kwargs["params"]["id"] == "928455196,337476584"
         assert [(record["artist"], record["title"], record["year"]) for record in records] == [(catalog_name, album, "2027")]
+        assert [(record.get("catalog_artist_id"), record.get("release_date")) for record in records] == [(337476584, "2027-01-15")]
         assert mock_score_func.call_args.kwargs["release"]["artist"] == artist
 
     @pytest.mark.asyncio

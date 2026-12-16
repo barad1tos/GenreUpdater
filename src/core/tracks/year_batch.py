@@ -26,14 +26,16 @@ from rich.progress import (
 from core.logger import PLAIN_TEXT, get_shared_console
 from core.models.cache_types import LockSource, is_lock_year
 from core.models.protocols import YearLookupUnavailableError
+from core.models.release_record import PlannedRelease
 from core.models.track_status import (
     can_edit_metadata,
     filter_available_tracks,
+    is_prerelease_status,
 )
 from core.tracks.track_delta import year_text
 
 from .prerelease_handler import PrereleaseHandler
-from .track_updater import TrackUpdater
+from .track_updater import FillMissingYear, TrackUpdater
 from .year_determination import YearDeterminator
 from .year_drift import DriftDecision, OutsideYearChange, YearDriftDecider, find_outside_changes, summarize_outside_changes
 from .year_utils import album_group_artist
@@ -424,6 +426,7 @@ class YearBatchProcessor:
             )
             return
 
+        has_prerelease = any(is_prerelease_status(track.track_status) for track in album_tracks)
         album_tracks = editable_tracks
 
         self.console_logger.debug("Processing album '%s - %s' with %d tracks", artist, album, len(album_tracks))
@@ -464,16 +467,20 @@ class YearBatchProcessor:
             self._handle_no_year_found(artist, album, album_tracks)
             return
 
-        # Update tracks for this album
-        await self._track_updater.update_tracks_for_album(
-            artist,
-            album,
-            album_tracks=album_tracks,
-            year=year,
-            updated_tracks=updated_tracks,
-            changes_log=changes_log,
-            reason="pipeline",
-        )
+        if isinstance(year, PlannedRelease) and has_prerelease:
+            await self.year_determinator.pending_verification.mark_for_verification(
+                artist, album, reason="prerelease", metadata={"planned_release_date": year.release_date.isoformat()}
+            )
+        else:
+            await self._track_updater.update_tracks_for_album(
+                artist,
+                album,
+                album_tracks=album_tracks,
+                year=FillMissingYear(year.year) if isinstance(year, PlannedRelease) else year,
+                updated_tracks=updated_tracks,
+                changes_log=changes_log,
+                reason="pipeline",
+            )
 
     async def _settle_lock_or_outside_change(
         self,
@@ -612,7 +619,7 @@ class YearBatchProcessor:
         album: str,
         *,
         album_tracks: list[TrackDict],
-        year: str,
+        year: str | FillMissingYear,
         reason: str,
         before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
     ) -> tuple[list[TrackDict], list[ChangeLogEntry]]:
@@ -622,7 +629,7 @@ class YearBatchProcessor:
             artist: Album artist
             album: Album name
             album_tracks: The album's tracks
-            year: The year to write
+            year: The year to write, or a scheduled release whose year can fill blanks
             reason: The changes_report.csv reason
             before_write: Optional callback to persist candidate changes before writing them
 

@@ -113,6 +113,7 @@ class TrackUpdateExecutor:
         artist: str | None = None,
         album: str | None = None,
         track_name: str | None = None,
+        only_empty_year: bool = False,
     ) -> tuple[bool, bool]:
         """Update a single property of a track via AppleScript.
 
@@ -123,6 +124,7 @@ class TrackUpdateExecutor:
             artist: Artist name for contextual logging (optional)
             album: Album name for contextual logging (optional)
             track_name: Track name for contextual logging (optional)
+            only_empty_year: Use Music.app's conditional year write
 
         Returns:
             Tuple of (success, changed) where:
@@ -135,9 +137,12 @@ class TrackUpdateExecutor:
             value_str = str(property_value)
 
             # Execute update with contextual information
+            arguments = [track_id, property_name, value_str]
+            if only_empty_year:
+                arguments.append("only-if-empty")
             result = await self.ap_client.run_script(
                 UPDATE_PROPERTY,
-                [track_id, property_name, value_str],
+                arguments,
                 timeout=30,
                 context_artist=artist,
                 context_album=album,
@@ -601,6 +606,7 @@ class TrackUpdateExecutor:
         original_artist: str | None = None,
         original_album: str | None = None,
         original_track: str | None = None,
+        only_empty_year: bool = False,
     ) -> bool:
         """Update multiple properties of a track.
 
@@ -614,6 +620,7 @@ class TrackUpdateExecutor:
             original_artist: Original artist name for contextual logging (optional)
             original_album: Original album name for contextual logging (optional)
             original_track: Original track name for contextual logging (optional)
+            only_empty_year: Run a single, conditional year write and report only actual writes
 
         Returns:
             True if all updates are successful, False if any failed
@@ -645,6 +652,20 @@ class TrackUpdateExecutor:
                 sanitized_genre,
                 sanitized_year,
             )
+
+        if only_empty_year and sanitized_year is not None:
+            _, changed = await self._update_property(
+                sanitized_track_id,
+                property_name="year",
+                property_value=sanitized_year,
+                artist=original_artist,
+                album=original_album,
+                track_name=original_track,
+                only_empty_year=True,
+            )
+            if changed:
+                await self._notify_track_cache_invalidation(sanitized_track_id, original_artist, original_album, original_track)
+            return changed
 
         # Perform actual updates
         return await self._perform_property_updates(

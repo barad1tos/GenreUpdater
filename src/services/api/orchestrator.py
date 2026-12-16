@@ -32,6 +32,7 @@ from core.debug_utils import debug
 from core.logger import PLAIN_TEXT, LogFormat
 from core.models.normalization import search_names
 from core.models.protocols import YearLookupFailedError
+from core.models.release_record import parse_release_date
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.tracks.year_fallback import MAX_VERIFICATION_ATTEMPTS
 from services.api.api_base import ApiRateLimiter, ScoredRelease
@@ -39,7 +40,7 @@ from services.api.applemusic import AppleMusicClient
 from services.api.discogs import DiscogsClient
 from services.api.musicbrainz import MusicBrainzClient
 from services.api.request_executor import ApiRequestError, ApiRequestExecutor
-from services.api.year_score_resolver import YearScoreResolver
+from services.api.year_score_resolver import YearScoreResolver, select_planned_release
 from services.api.year_scoring import ArtistContext, ArtistPeriodContext, create_release_scorer
 from services.api.year_search_coordinator import YearSearchCoordinator
 from stubs.cryptography.secure_config import SecureConfig, SecurityConfigError
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
     from collections.abc import Coroutine
 
     from core.models.track_models import AppConfig
+    from core.models.release_record import YearLookupResult
     from metrics import Analytics
     from services.cache.orchestrator import CacheOrchestrator
     from services.pending_verification import PendingVerificationService
@@ -761,7 +763,7 @@ class ExternalApiOrchestrator:
         current_library_year: str | None = None,
         *,
         update_pending: bool = True,
-    ) -> tuple[str | None, bool, int, dict[str, int]]:
+    ) -> YearLookupResult:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
         A lookup that no provider answered lets the coordinator's YearLookupUnavailableError through: the year is unknown, so
@@ -774,7 +776,7 @@ class ExternalApiOrchestrator:
             update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
-            Tuple of (year, is_definitive, confidence_score, year_scores)
+            Tuple of (year or confirmed planned release, is_definitive, confidence_score, year_scores)
             year_scores: dict mapping each year found by APIs to its max score
 
         Raises:
@@ -992,7 +994,7 @@ class ExternalApiOrchestrator:
         log_album: str,
         current_library_year: str | None,
         update_pending: bool = True,
-    ) -> tuple[str | None, bool, int, dict[str, int]]:
+    ) -> YearLookupResult:
         """Process API results and determine the best release year.
 
         Args:
@@ -1005,13 +1007,18 @@ class ExternalApiOrchestrator:
             update_pending: Whether the lookup owns updates to the pending queue
 
         Returns:
-            Tuple of (year, is_definitive, confidence_score, year_scores)
+            Tuple of (year or confirmed planned release, is_definitive, confidence_score, year_scores)
             year_scores: dict mapping each year found by APIs to its max score
         """
-        # Aggregate scores by year using YearScoreResolver
-        year_scores = self.year_score_resolver.aggregate_year_scores(all_releases)
+        today = dt.now(UTC).date()
+        released = [release for release in all_releases if (parse_release_date(release.get("release_date")) or today) <= today]
+        year_scores = self.year_score_resolver.aggregate_year_scores(released)
 
         if not year_scores:
+            planned, confidence = select_planned_release(all_releases, album, today)
+            if planned is not None:
+                self.console_logger.info("Confirmed planned date %s for '%s - %s'", planned.release_date.isoformat(), log_artist, log_album)
+                return planned, True, confidence, {planned.year: confidence}
             self.console_logger.warning(
                 "No valid years found for '%s - %s' (%d releases processed)",
                 log_artist,
@@ -1025,7 +1032,7 @@ class ExternalApiOrchestrator:
         # Determine the best year and definitive status using YearScoreResolver
         best_year, is_definitive, confidence_score = self.year_score_resolver.select_best_year(
             year_scores,
-            all_releases=all_releases,
+            all_releases=released,
             existing_year=current_library_year,
         )
 

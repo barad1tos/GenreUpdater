@@ -7,12 +7,15 @@ retry logic, and bulk update batching.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from core.models.track_models import ChangeLogEntry
 from core.models.track_status import can_edit_metadata
 from core.models.validators import is_empty_year
+from core.tracks.track_delta import year_text
+from core.tracks.year_utils import album_group_artist
 
 if TYPE_CHECKING:
     import logging
@@ -22,6 +25,13 @@ if TYPE_CHECKING:
     from core.models.types import TrackDict
     from core.retry_handler import DatabaseRetryHandler
     from core.tracks.track_processor import TrackProcessor
+
+
+@dataclass(frozen=True, slots=True)
+class FillMissingYear:
+    """A write that may fill an empty Year but cannot replace a value."""
+
+    year: str
 
 
 class TrackUpdater:
@@ -54,7 +64,7 @@ class TrackUpdater:
         album: str,
         *,
         album_tracks: list[TrackDict],
-        year: str,
+        year: str | FillMissingYear,
         updated_tracks: list[TrackDict],
         changes_log: list[ChangeLogEntry],
         reason: str,
@@ -66,13 +76,25 @@ class TrackUpdater:
             artist: Artist name
             album: Album name
             album_tracks: List of tracks in the album
-            year: Year to set
+            year: Year to set, or a scheduled release whose year can fill blanks
             updated_tracks: List to append updated tracks to
             changes_log: List to append change entries to
             reason: Why the year is written: pipeline, outside_change, lock_restore or recheck (changes_report.csv column)
             before_write: Optional callback to persist candidate changes before writing them
 
         """
+        fill_only = isinstance(year, FillMissingYear)
+        if isinstance(year, FillMissingYear):
+            blank_ids = {track.id for track in album_tracks if track.id and not year_text(track.year) and can_edit_metadata(track.track_status)}
+            if not blank_ids:
+                return
+            fresh_tracks = await self.track_processor.fetch_tracks_by_ids(sorted(blank_ids))
+            album_tracks = [
+                track
+                for track in fresh_tracks
+                if track.id in blank_ids and not year_text(track.year) and track.album == album and album_group_artist(track) == artist
+            ]
+            year = year.year
         track_ids, tracks_needing_update = self._collect_tracks_for_update(album_tracks, year)
 
         if not track_ids:
@@ -86,7 +108,7 @@ class TrackUpdater:
 
         if before_write is not None:
             before_write([self._describe_year_change(track, year, artist=artist, album=album, reason=reason) for track in tracks_needing_update])
-        updated_ids, _ = await self._apply_year(tracks_needing_update, year=year, artist=artist, album=album)
+        updated_ids, _ = await self._apply_year(tracks_needing_update, year=year, artist=artist, album=album, only_empty_year=fill_only)
 
         if updated_ids:
             updated = set(updated_ids)
@@ -284,6 +306,7 @@ class TrackUpdater:
         year: str,
         artist: str,
         album: str,
+        only_empty_year: bool = False,
     ) -> tuple[list[str], int]:
         """Write the year to the tracks in concurrent batches.
 
@@ -292,6 +315,7 @@ class TrackUpdater:
             year: Year to set
             artist: Artist name for contextual logging
             album: Album name for contextual logging
+            only_empty_year: Require Music.app to still report an empty Year at write time
 
         Returns:
             The ID of each track updated, once per successful update, and the number of updates that failed
@@ -329,6 +353,7 @@ class TrackUpdater:
                     original_artist=artist,
                     original_album=album,
                     original_track=track_names.get(track_id),
+                    only_empty_year=only_empty_year,
                 )
                 tasks.append(task)
 
@@ -372,6 +397,7 @@ class TrackUpdater:
         original_artist: str | None = None,
         original_album: str | None = None,
         original_track: str | None = None,
+        only_empty_year: bool = False,
     ) -> bool:
         """Update a track's year with retry logic via DatabaseRetryHandler.
 
@@ -383,6 +409,7 @@ class TrackUpdater:
             original_artist: Artist name for contextual logging
             original_album: Album name for contextual logging
             original_track: Track name for contextual logging
+            only_empty_year: Require Music.app to still report an empty Year at write time
 
         Returns:
             True if successful, False otherwise
@@ -390,13 +417,23 @@ class TrackUpdater:
         """
 
         async def _do_update() -> bool:
-            update_success = await self.track_processor.update_track_async(
-                track_id=track_id,
-                new_year=new_year,
-                original_artist=original_artist,
-                original_album=original_album,
-                original_track=original_track,
-            )
+            if only_empty_year:
+                update_success = await self.track_processor.update_executor.update_track_async(
+                    track_id=track_id,
+                    new_year=new_year,
+                    original_artist=original_artist,
+                    original_album=original_album,
+                    original_track=original_track,
+                    only_empty_year=True,
+                )
+            else:
+                update_success = await self.track_processor.update_track_async(
+                    track_id=track_id,
+                    new_year=new_year,
+                    original_artist=original_artist,
+                    original_album=original_album,
+                    original_track=original_track,
+                )
             if not update_success:
                 self.console_logger.debug(
                     "Update returned False for track %s (no-change or unsupported)",
