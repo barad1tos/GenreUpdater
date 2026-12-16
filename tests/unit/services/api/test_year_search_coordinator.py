@@ -10,13 +10,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from core.models.normalization import search_names
 from core.models.protocols import YearLookupUnavailableError
+from services.api.applemusic import AppleMusicClient
 from core.models.script_detection import ScriptType
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext
+from services.api.year_scoring import ArtistContext, ReleaseScorer
 from services.api.request_executor import refresh_provider_cache
 from services.api.year_search_coordinator import ProviderTally, YearSearchCoordinator
 from tests.factories import create_test_app_config, release_record
+from tests.mocks.csv_mock import MockAnalytics
 from tests.mocks.protocol_mocks import MockCacheService
 
 if TYPE_CHECKING:
@@ -1096,6 +1099,42 @@ class TestProviderResultCache:
             release_scorer=MagicMock(),
             cache_service=cache,
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("artist", ["Go_A", "Go_\N{CYRILLIC CAPITAL LETTER A}"], ids=["standard-search", "script-aware-search"])
+    async def test_itunes_confirms_complete_split_titles_and_caches_them_separately(self, coordinator: YearSearchCoordinator, artist: str) -> None:
+        """Send the shortened query, but confirm and cache each full library title separately."""
+        catalog_name = "Go_\N{CYRILLIC CAPITAL LETTER A}" if artist == "Go_A" else "Go_A"
+        credit = {"artistId": 1, "artistName": catalog_name}
+        home = {**credit, "wrapperType": "collection", "collectionName": "Home", "releaseDate": "2010"}
+
+        async def request(*, url: str, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+            """The iTunes catalog contains both a standalone release and a split release."""
+            if url.endswith("/lookup"):
+                return {
+                    "results": [
+                        home,
+                        {**home, "collectionName": "Home / Other", "releaseDate": "2020"},
+                        {**home, "collectionName": "A different release", "artistName": artist},
+                    ]
+                }
+            if params["entity"] == "musicArtist":
+                return {"results": [credit]}
+            assert params["term"] == f"{artist} Home"
+            return {"results": []}
+
+        logger = logging.getLogger("test.itunes.split")
+        lookup = AsyncMock(side_effect=request)
+        coordinator.applemusic_client = AppleMusicClient(logger, logger, lookup, ReleaseScorer().score_original_release, MockAnalytics())
+        coordinator.cache_service = MockCacheService()
+
+        for title, expected_year in (("Home", "2010"), ("Home / Other", "2020")):
+            artist_norm, album_norm = search_names(artist, title)
+            for _ in range(2):
+                results = await coordinator.fetch_all_api_results(artist_norm, album_norm, ArtistContext(), artist, title)
+                assert [release["year"] for release in results] == [expected_year]
+
+        assert sum(call.kwargs["url"].endswith("/lookup") for call in lookup.await_args_list) == 2
 
     @pytest.mark.asyncio
     async def test_one_fetch_is_scored_with_each_context(self, default_config: AppConfig) -> None:

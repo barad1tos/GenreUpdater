@@ -21,6 +21,7 @@ from typing import Any, TYPE_CHECKING
 from core.analytics_decorator import track_instance_method
 from anyascii import anyascii
 
+from core.models.normalization import search_names
 from core.models.script_detection import get_all_scripts
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
@@ -123,7 +124,9 @@ class AppleMusicClient(BaseApiClient):
 
         """
         # iTunes Search works best with "artist album"; aiohttp encodes the parameters
-        search_term = f"{artist_norm} {album_norm}".strip()
+        split_release = " / " in album_norm
+        query_title = search_names(artist_norm, album_norm)[1] if split_release else album_norm
+        search_term = f"{artist_norm} {query_title}".strip()
         params = {
             "term": search_term,
             "country": self.country_code,
@@ -143,7 +146,8 @@ class AppleMusicClient(BaseApiClient):
         records = [
             record
             for record in self._build_release_records(search_results, search_term)
-            if not self._is_transliterated_artist(record["artist"] or "", artist_norm)
+            if (not split_release or matches_lookup_release(record["title"], album_norm))
+            and not self._is_transliterated_artist(record["artist"] or "", artist_norm)
         ]
         if not self._has_candidate(records, artist_norm, album_norm):
             records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
@@ -260,6 +264,8 @@ class AppleMusicClient(BaseApiClient):
             return []
         if not confirmed:
             # Only exact names may use the scorer's broader release-title matching.
+            if " / " in album:
+                return []
             exact = [result for result in results if self._normalize_name(artists[result["artistId"]]) == target]
             return self._build_release_records(exact, search_term)
 
@@ -271,7 +277,7 @@ class AppleMusicClient(BaseApiClient):
         ):
             return []
         # An exact artist may also have dated editions under a longer title.
-        accepted = editions if exact_name else confirmed
+        accepted = editions if exact_name and " / " not in album else confirmed
         records = self._build_release_records(accepted, search_term)
         for record in records:
             if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(record["title"], album):
