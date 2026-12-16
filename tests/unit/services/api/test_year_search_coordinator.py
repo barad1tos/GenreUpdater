@@ -1200,24 +1200,27 @@ class TestProviderResultCache:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("legacy_title", ["Unrelated album", "Album", None])
-    @pytest.mark.parametrize("source", ["itunes", "itunes-artist-lookup-v2"])
-    async def test_lookup_refreshes_old_itunes_results(self, default_config: AppConfig, legacy_title: str | None, source: str) -> None:
-        """Refresh unverified legacy iTunes answers once and preserve the original cache entries."""
+    @pytest.mark.parametrize(
+        ("provider", "source"), [("itunes", "itunes"), ("itunes", "itunes-artist-lookup-v2"), ("discogs", "discogs"), ("musicbrainz", "musicbrainz")]
+    )
+    async def test_lookup_refreshes_old_provider_results(
+        self, default_config: AppConfig, legacy_title: str | None, provider: str, source: str
+    ) -> None:
+        """Refresh unverified legacy answers once and preserve the original cache entries."""
         cache = MockCacheService()
-        previous = [release_record(title=legacy_title, year="2000", source="itunes")] if legacy_title else []
+        previous = [release_record(title=legacy_title, year="2000", source=provider)] if legacy_title else []
         await cache.set_cached_api_result("artist", "album", source=source, records=previous)
-        itunes = self.create_client([{"title": "Album", "year": "2025"}])
-        itunes.score_records.side_effect = lambda records, *_args: [{**record, "score": 80} for record in records if record["title"] == "Album"]
-        coordinator = self.create_coordinator(
-            default_config, cache, musicbrainz=self.create_client([]), discogs=self.create_client([]), itunes=itunes
-        )
+        clients = {name: self.create_client([]) for name in ("itunes", "discogs", "musicbrainz")}
+        client = self.create_client([{"title": "Album", "year": "2025"}])
+        clients[provider] = client
+        coordinator = self.create_coordinator(default_config, cache, **clients)
 
         first = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
         second = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
 
         assert [release["year"] for release in first] == ["2025"]
         assert first == second
-        itunes.fetch_release_records.assert_awaited_once()
+        client.fetch_release_records.assert_awaited_once()
         legacy = await cache.get_cached_api_result("artist", "album", source)
         assert legacy is not None
         assert legacy.api_response == {"records": previous}
@@ -1260,13 +1263,13 @@ class TestProviderResultCache:
 
         await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
 
-        musicbrainz_entry = await cache.get_cached_api_result("artist", "album", "musicbrainz")
-        discogs_entry = await cache.get_cached_api_result("artist", "album", "discogs")
+        musicbrainz_entry = await cache.get_cached_api_result("artist", "album", "musicbrainz-artist-lookup-v1")
+        discogs_entry = await cache.get_cached_api_result("artist", "album", "discogs-artist-lookup-v1")
         assert musicbrainz_entry is not None
         assert musicbrainz_entry.api_response == {"records": [{"title": "Album", "year": "1999"}]}
         assert discogs_entry is not None
         assert discogs_entry.api_response == {"records": []}
-        assert {entry.source for entry in cache.api_cache.values()} == {"musicbrainz", "discogs"}
+        assert {entry.source for entry in cache.api_cache.values()} == {"musicbrainz-artist-lookup-v1", "discogs-artist-lookup-v1"}
 
         await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
 

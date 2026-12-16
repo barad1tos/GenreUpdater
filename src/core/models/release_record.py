@@ -27,6 +27,7 @@ class ReleaseRecord(_RequiredReleaseFields):
     releasegroup_first_date: NotRequired[str]  # The release group's first date, for the release-group match
     genre: NotRequired[str | None]
     itunes_artist_id: NotRequired[int]
+    catalog_artist_id: NotRequired[int | str]
     artist_alias: NotRequired[str]  # Search name verified by catalog artist ID and release
 
 

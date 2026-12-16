@@ -11,10 +11,19 @@ import urllib.parse
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from core.analytics_decorator import track_instance_method
-from core.models.normalization import normalize_for_matching
+from core.models.normalization import normalize_for_matching, search_names
+from core.models.script_detection import ScriptType, detect_primary_script
 
 from .api_base import BaseApiClient, ScoredRelease
 from .request_executor import ApiRequestError
+from .year_scoring import (
+    artist_search_terms,
+    confirm_catalog_releases,
+    is_transliterated_artist,
+    matches_lookup_release,
+    record_for_alias_scoring,
+    release_lookup_query,
+)
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -566,7 +575,8 @@ class DiscogsClient(BaseApiClient):
         """
         scored_releases: list[ScoredRelease] = []
         for record in records:
-            score = self._score_original_release(record, artist_norm, album_norm, artist_context=artist_context, source="discogs")
+            scoring_record = record_for_alias_scoring(record, artist_norm, album_norm)
+            score = self._score_original_release(scoring_record, artist_norm, album_norm, artist_context=artist_context, source="discogs")
             if score > 0:
                 release = {key: value for key, value in record.items() if key != "releasegroup_first_date"}
                 scored_releases.append(cast("ScoredRelease", {**release, "score": score}))
@@ -653,6 +663,77 @@ class DiscogsClient(BaseApiClient):
 
         return records
 
+    async def _lookup_alias_artists(self, artist: str) -> dict[int, tuple[str, bool]]:
+        """Find candidate IDs from Discogs names, name variations and explicit alias links."""
+        candidates: dict[int, tuple[str, bool]] = {}
+        target = self._normalize_artist_for_matching(artist)
+        for term in artist_search_terms(artist):
+            search = await self._execute_search({"q": term, "type": "artist", "per_page": "10"}, "Artist name search")
+            if search and search.get("pagination", {}).get("pages", 1) > 1:
+                return {}
+            for entry in (search or {}).get("results", []):
+                artist_id, name = entry.get("id"), entry.get("title")
+                if type(artist_id) is not int or artist_id <= 0 or not isinstance(name, str) or artist_id in candidates:
+                    continue
+                url = f"{DISCOGS_BASE_URL}/artists/{artist_id}"
+                response = await self._make_api_request("discogs", url, params={})
+                profile = response if response and response.get("id") == artist_id else {}
+                aliases: dict[int, str] = {}
+                for alias in profile.get("aliases", []):
+                    alias_id, alias_name = alias.get("id"), alias.get("name")
+                    if type(alias_id) is int and alias_id > 0 and isinstance(alias_name, str):
+                        aliases[alias_id] = alias_name
+                names = [name, profile.get("name"), *profile.get("namevariations", []), *aliases.values()]
+                exact_name = any(isinstance(variant, str) and self._normalize_artist_for_matching(variant) == target for variant in names)
+                if exact_name:
+                    candidates.update({alias_id: (alias_name, True) for alias_id, alias_name in aliases.items()})
+                if exact_name or is_transliterated_artist(self._normalize_artist_for_matching(name), target):
+                    candidates[artist_id] = name, exact_name
+        return candidates
+
+    async def _lookup_alias_records(self, artist: str, album: str) -> list[ReleaseRecord]:
+        """Confirm a uniquely credited Discogs artist and release before accepting a name variant."""
+        candidates = await self._lookup_alias_artists(artist)
+        target = self._normalize_artist_for_matching(artist)
+        items: dict[int, DiscogsRelease] = {}
+        for name in dict.fromkeys(name for name, _ in candidates.values()):
+            response = await self._perform_primary_search(name, release_lookup_query(album))
+            if response and response.get("pagination", {}).get("pages", 1) > 1:
+                return []
+            for item in (response or {}).get("results", []):
+                _, title = self._extract_artist_from_title(item.get("title", ""))
+                release_id = self._get_validated_release_id(item)
+                if release_id is not None and release_id > 0 and title and matches_lookup_release(title, album):
+                    items[release_id] = item
+
+        records: list[ReleaseRecord] = []
+        master_years: dict[int, int | None] = {}
+        for release_id, item in items.items():
+            detail = await self._fetch_discogs_release_details(release_id)
+            if not detail or detail.get("id") != release_id or not matches_lookup_release(detail.get("title") or "", album):
+                continue
+            for credit in detail.get("artists", []):
+                artist_id = credit.get("id")
+                if type(artist_id) is not int or artist_id not in candidates:
+                    continue
+                name, exact_name = candidates[artist_id]
+                if not exact_name and self._normalize_artist_for_matching(credit.get("anv") or "") != target:
+                    continue
+                year = self._extract_year_from_detail_data(detail) or str(item.get("year", ""))
+                album_item: DiscogsRelease = {
+                    **item,
+                    "title": f"{credit.get('anv') or credit.get('name') or name} - {detail['title']}",
+                    "formats": detail.get("formats", []),
+                }
+                master_id = detail.get("master_id")
+                if master_id and master_id not in master_years:
+                    master_years[master_id] = await self._fetch_master_release_year(master_id)
+                master_year = master_years.get(master_id) if master_id else None
+                record = self._build_release_record(album_item, artist, year_str=year, master_year=master_year)
+                record["catalog_artist_id"] = artist_id
+                records.append(record)
+        return confirm_catalog_releases(records, artist, album)
+
     @track_instance_method("discogs_release_search")
     async def fetch_release_records(
         self,
@@ -675,7 +756,10 @@ class DiscogsClient(BaseApiClient):
         Returns:
             Release records, empty when nothing matched
         """
-        discogs_response = await self._make_discogs_search_request(artist_norm, album_norm, artist_orig, album_orig)
-        if discogs_response is None:
-            return []
-        return await self._process_discogs_results(discogs_response.get("results", []), artist_norm)
+        if detect_primary_script(artist_norm) == ScriptType.MIXED:
+            return await self._lookup_alias_records(artist_norm, album_norm)
+        query_album = search_names(artist_norm, album_norm)[1] if " / " in album_norm else album_norm
+        discogs_response = await self._make_discogs_search_request(artist_norm, query_album, artist_orig, album_orig)
+        records = await self._process_discogs_results((discogs_response or {}).get("results", []), artist_norm)
+        records = [record for record in records if not is_transliterated_artist(record["artist"] or "", artist_norm)]
+        return records or await self._lookup_alias_records(artist_norm, album_norm)

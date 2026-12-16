@@ -55,7 +55,12 @@ _REJECTED_TOKEN = frozenset({401, 403})
 
 # Older iTunes results may come from a lookup of only the first matching artist ID.
 _ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v3"
-_CACHE_SOURCES = {"applemusic": _ITUNES_LOOKUP_CACHE, "itunes": _ITUNES_LOOKUP_CACHE}
+_CACHE_SOURCES = {
+    "applemusic": _ITUNES_LOOKUP_CACHE,
+    "itunes": _ITUNES_LOOKUP_CACHE,
+    "discogs": "discogs-artist-lookup-v1",
+    "musicbrainz": "musicbrainz-artist-lookup-v1",
+}
 
 
 @dataclass(slots=True)
@@ -360,8 +365,8 @@ class YearSearchCoordinator:
         """Score one provider's release records for the album, fetching them only when the result cache has none.
 
         The records are cached per provider and album, found ones for good and an empty answer until the negative TTL
-        runs out. A failed fetch stores nothing. The iTunes cache version requires a fresh lookup for results collected
-        before artist IDs and catalog credits were checked together.
+        runs out. A failed fetch stores nothing. Cache versions refresh results collected before artist IDs and catalog
+        credits were checked together.
 
         Args:
             api_client: The provider client
@@ -369,7 +374,7 @@ class YearSearchCoordinator:
             artist_norm: Normalized artist name
             album_norm: Normalized album name
             artist_context: Region and activity period of the artist, used in scoring
-            album_title: Full library title, used by iTunes to distinguish split releases
+            album_title: Full library title, used to distinguish split releases
 
         Returns:
             The provider's releases with a positive score
@@ -378,8 +383,8 @@ class YearSearchCoordinator:
             ApiRequestError: The provider could not be asked; nothing is cached for it
         """
         source = _CACHE_SOURCES.get(api_name, api_name)
-        # The two sides of a split share a search term but must not share iTunes release results.
-        split_title = normalize_split_title(album_title) if source == _ITUNES_LOOKUP_CACHE else ""
+        # The two sides of a split can share a search term, but must not share release results.
+        split_title = normalize_split_title(album_title)
         provider_album = split_title if " / " in split_title else album_norm
         is_discogs = api_client is self.discogs_client
         async with self._api_semaphore:

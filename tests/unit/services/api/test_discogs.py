@@ -14,7 +14,7 @@ import pytest
 
 from services.api.discogs import DiscogsClient, DiscogsRelease
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext
+from services.api.year_scoring import ArtistContext, ReleaseScorer
 from tests.mocks.csv_mock import MockAnalytics, MockLogger
 
 
@@ -113,8 +113,7 @@ class TestDiscogsClientAllure:
         mock_api_request = AsyncMock(return_value=mock_response)
         client = TestDiscogsClientAllure.create_discogs_client(mock_api_request=mock_api_request)
         result = await fetch_and_score(client, "The Beatles", "Abbey Road", ArtistContext(region="US"))
-        assert result is not None
-        assert len(result) > 0
+        assert len(result) == 1
 
         # Verify first release
         release = result[0]
@@ -153,6 +152,7 @@ class TestDiscogsClientAllure:
         1. Primary: fielded search (artist= + release_title=)
         2. Fallback 1: generic query (q=artist album)
         3. Fallback 2: album-only search (release_title=)
+        4. Fallback 3: resolve the artist by name or variation
 
         When results are empty, all strategies are tried.
         """
@@ -160,8 +160,7 @@ class TestDiscogsClientAllure:
         client = TestDiscogsClientAllure.create_discogs_client(mock_api_request=mock_api_request)
         await fetch_and_score(client, "Test Artist", "Test Album", ArtistContext())
 
-        # Verify all 3 search strategies were attempted (primary + 2 fallbacks)
-        expected_call_count = 3
+        expected_call_count = 4
         assert mock_api_request.call_count == expected_call_count
 
         # Check that proper Discogs API URL was used for all calls
@@ -331,8 +330,7 @@ class TestDiscogsClientAllure:
         client = TestDiscogsClientAllure.create_discogs_client(mock_api_request=mock_api_request)
         await fetch_and_score(client, artist, album, ArtistContext())
 
-        # All 3 strategies should be tried when no results found
-        assert mock_api_request.call_count == 3
+        assert mock_api_request.call_count == 4
 
         # Verify search parameters for each strategy
         calls = mock_api_request.call_args_list
@@ -347,6 +345,7 @@ class TestDiscogsClientAllure:
         # Call 3: Album-only
         assert "release_title" in calls[2][1]["params"]
         assert "artist" not in calls[2][1]["params"]
+        assert calls[3][1]["params"]["type"] == "artist"
 
     @pytest.mark.asyncio
     @pytest.mark.unit
@@ -448,6 +447,51 @@ class TestRequestFailurePropagation:
 
 class TestRecordsAndScoring:
     """Discogs fetches release records without the artist context and scores them with it."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["verified", "reverse", "linked-alias", "wrong-id", "ambiguous", "wrong-title", "wrong-kind", "truncated"])
+    async def test_confirms_mixed_artist_and_release_by_discogs_id(self, outcome: str) -> None:
+        """A Discogs name variation and the release credit must identify the same artist."""
+        mixed = "Piano\u0431\u043e\u0439"
+        artist, catalog = ("Pianoboy", mixed) if outcome == "reverse" else (mixed, "Pianoboy")
+        titles = {5163802: catalog, 55: f"{catalog} (2)"}
+        release_ids = {catalog: 101, f"{catalog} (2)": 102}
+
+        async def request(_source: str, url: str, *, params: dict[str, str]) -> dict[str, Any]:
+            """Only the alternate spelling finds the profiles and their releases."""
+            if url.endswith("/database/search"):
+                if params["type"] == "artist":
+                    if outcome == "linked-alias":
+                        return {"results": [{"id": 78, "title": artist}]}
+                    return {
+                        "pagination": {"pages": 2 if outcome == "truncated" and params["q"] == "Pianoboy" else 1},
+                        "results": [{"id": catalog_id, "title": title} for catalog_id, title in titles.items()] if params["q"] == "Pianoboy" else [],
+                    }
+                if release_id := release_ids.get(params.get("artist", "")):
+                    return {"results": [{"id": release_id, "title": f"{params['artist']} - Home", "year": 2020, "type": "release"}]}
+                return {"results": []}
+            catalog_id = 5163802 if url.endswith("/101") else 55
+            if "/artists/" in url:
+                profile_id = int(url.rsplit("/", 1)[1])
+                if profile_id == 78:
+                    return {"id": profile_id, "name": artist, "aliases": [{"id": 5163802, "name": catalog}]}
+                variants = [artist] if profile_id == 5163802 or outcome == "ambiguous" else []
+                return {"id": profile_id, "name": titles[profile_id], "namevariations": variants}
+            return {
+                "id": int(url.rsplit("/", 1)[1]),
+                "title": "Other" if outcome == "wrong-title" else "Home",
+                "artists": [{"id": 99 if outcome == "wrong-id" else catalog_id, "name": titles[catalog_id]}],
+                "formats": [{"name": "File", "descriptions": ["Single" if outcome == "wrong-kind" else "EP"]}],
+                "year": 2020,
+            }
+
+        client = TestDiscogsClientAllure.create_discogs_client(
+            mock_api_request=AsyncMock(side_effect=request), mock_score_release=MagicMock(side_effect=ReleaseScorer().score_original_release)
+        )
+        results = await fetch_and_score(client, artist, "Home - EP", ArtistContext())
+
+        expected = [(5163802, "2020")] if outcome in {"verified", "reverse", "linked-alias"} else []
+        assert [(result["catalog_artist_id"], result["year"]) for result in results] == expected
 
     @staticmethod
     def create_region_aware_client(request: AsyncMock) -> DiscogsClient:

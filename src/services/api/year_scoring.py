@@ -20,9 +20,12 @@ from datetime import datetime as dt
 from enum import StrEnum
 from typing import Any, ClassVar, TypedDict
 
+from anyascii import anyascii
+
 from core.models.metadata_utils import remove_parentheses_with_keywords
 from core.models.normalization import normalize_for_matching, normalize_search_name, normalize_split_title
-from core.models.script_detection import ScriptType, detect_primary_script
+from core.models.release_record import ReleaseRecord
+from core.models.script_detection import ScriptType, detect_primary_script, get_all_scripts
 
 from core.models.track_models import ScoringConfig
 
@@ -64,6 +67,72 @@ def _split_release_kind(title: str) -> tuple[str, _ReleaseKind | None]:
     if suffix and (base_title := title[: suffix.start()].strip()):
         return base_title, _RELEASE_KINDS[suffix[1].lower()]
     return title, None
+
+
+def release_lookup_query(title: str) -> str:
+    """Use the base title for discovery while keeping release kind evidence for confirmation."""
+    return _lookup_title(title, normalize_editions=True, markers=_LOOKUP_EDITION_MARKERS)[0]
+
+
+def matches_catalog_release(record: ReleaseRecord, album: str, *, edition_markers: list[str] | None = None) -> bool:
+    """Confirm a full title and reject conflicts with the catalog's own format."""
+    _, requested_kind = _split_release_kind(album)
+    catalog_kind = _RELEASE_KINDS.get((record["album_type"] or "").lower())
+    if record["source"] == "discogs":
+        catalog_kind = _discogs_release_kind(record["format"] or "")
+    elif record["source"] == "itunes":
+        # iTunes returns a generic collection type. Its title suffix carries the release kind.
+        catalog_kind = None
+    return not _ReleaseMatch(requested_kind, catalog_kind, False).has_kind_conflict() and matches_lookup_release(
+        record["title"], album, edition_markers=edition_markers
+    )
+
+
+def _artist_key(name: str) -> str:
+    """Normalize artist spelling without folding one script into another."""
+    return " ".join(_normalize_for_comparison(name.casefold().replace("&", " and ")).split())
+
+
+def is_transliterated_artist(name: str, artist: str) -> bool:
+    """Check whether differing scripts could represent the same spelling."""
+    if _artist_key(name) == _artist_key(artist):
+        return False
+    target = _artist_key(anyascii(artist))
+    return bool(target and _artist_key(anyascii(name)) == target and len(set(get_all_scripts(name)) | set(get_all_scripts(artist))) > 1)
+
+
+def artist_search_terms(artist: str) -> tuple[str, ...]:
+    """Search the original spelling and one distinct transliteration, when available."""
+    alternate = anyascii(artist)
+    return (artist, alternate) if is_transliterated_artist(alternate, artist) else (artist,)
+
+
+def confirm_catalog_releases(records: list[ReleaseRecord], artist: str, album: str) -> list[ReleaseRecord]:
+    """Return full release matches when the catalog credits resolve to a unique artist ID."""
+    matched = [record for record in records if record.get("catalog_artist_id") and matches_catalog_release(record, album)]
+    if len({record["catalog_artist_id"] for record in matched}) != 1:
+        return []
+    confirmed: list[ReleaseRecord] = []
+    for record in matched:
+        verified = ReleaseRecord(**record)
+        verified["artist_alias"] = artist
+        confirmed.append(verified)
+    return confirmed
+
+
+def record_for_alias_scoring(record: ReleaseRecord, artist: str, album: str, *, edition_markers: list[str] | None = None) -> ReleaseRecord:
+    """Use a verified spelling for scoring while preserving the raw catalog credit."""
+    alias = record.get("artist_alias")
+    if (
+        alias
+        and (record.get("catalog_artist_id") or record.get("itunes_artist_id"))
+        and _artist_key(alias) == _artist_key(artist)
+        and matches_catalog_release(record, album, edition_markers=edition_markers)
+    ):
+        scoring_record = ReleaseRecord(**record)
+        scoring_record["artist"] = alias
+        return scoring_record
+    return record
 
 
 def _discogs_release_kind(format_details: str) -> _ReleaseKind | None:

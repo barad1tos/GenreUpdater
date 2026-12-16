@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from core.models.release_record import ReleaseRecord
 from services.api.musicbrainz import MUSICBRAINZ_BASE_URL, MusicBrainzClient
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext, ReleaseScorer
@@ -245,7 +246,7 @@ class TestMusicBrainzClientAllure:
         """A broad search returns the artist's other releases; only the album itself may date it."""
         client = TestMusicBrainzClientAllure.create_scoring_client()
         records = client._build_release_records([TestMusicBrainzClientAllure.create_release_group_result()])
-        other = records[0].copy()
+        other = ReleaseRecord(**records[0])
         other["title"], other["year"] = "Let It Be", "1970"
 
         scored = client.score_records([*records, other], "the beatles", "abbey road", ArtistContext())
@@ -600,6 +601,68 @@ class TestRequestFailurePropagation:
 class TestRecordsAndScoring:
     """MusicBrainz fetches release records without the artist context and scores them with it."""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "outcome", ["verified", "reverse", "unverified-reverse", "wrong-id", "ambiguous", "wrong-title", "wrong-kind", "truncated"]
+    )
+    async def test_confirms_mixed_artist_and_release_by_mbid(self, outcome: str) -> None:
+        """An artist alias cannot establish the year of a release credited to a different MBID."""
+        mixed = "Piano\u0431\u043e\u0439"
+        artist, catalog = ("Pianoboy", mixed) if "reverse" in outcome else (mixed, "Pianoboy")
+        wanted = "6135b935-ef41-4c08-a95d-0b61628e47cb"
+        namesake = "90402332-1095-43c8-81c0-b7f5abec5902"
+
+        def credit(artist_id: str) -> list[dict[str, Any]]:
+            """Return a MusicBrainz artist credit with a stable ID."""
+            return [{"name": catalog, "artist": {"id": artist_id, "name": catalog}}]
+
+        async def request(_source: str, url: str, *, params: dict[str, str]) -> dict[str, Any]:
+            """Return catalog names, release groups searched by MBID, then their releases."""
+            if url.endswith("/artist/"):
+                if "Pianoboy" not in params["query"] or outcome == "unverified-reverse":
+                    return {"artists": []}
+                return {
+                    "artists": [
+                        {"id": wanted, "name": catalog, "aliases": [{"name": artist}]},
+                        {"id": namesake, "name": catalog, "aliases": [{"name": artist}] if outcome == "ambiguous" else []},
+                    ]
+                }
+            if url.endswith("/release-group/"):
+                if "arid:" not in params["query"]:
+                    if outcome == "unverified-reverse":
+                        return {"count": 1, "release-groups": [{"id": wanted, "title": "Home", "primary-type": "EP"}]}
+                    return {"count": 0, "release-groups": []}
+                assert wanted in params["query"]
+                assert namesake in params["query"]
+                groups = [
+                    {
+                        "id": artist_id,
+                        "title": "Home",
+                        "primary-type": "Single" if outcome == "wrong-kind" else "EP",
+                        "artist-credit": credit(artist_id),
+                    }
+                    for artist_id in (wanted, namesake)
+                ]
+                return {"count": len(groups) + (outcome == "truncated"), "release-groups": groups}
+            group_id = params["release-group"]
+            return {
+                "releases": [
+                    {
+                        "id": f"release-{group_id}",
+                        "title": "Other" if outcome == "wrong-title" else "Home",
+                        "artist-credit": credit(namesake if outcome == "wrong-id" else group_id),
+                        "date": "2020-01-01",
+                    }
+                ]
+            }
+
+        scorer = MagicMock(return_value=100) if outcome == "unverified-reverse" else MagicMock(side_effect=ReleaseScorer().score_original_release)
+        client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=AsyncMock(side_effect=request), mock_score_release=scorer)
+        results = await fetch_and_score(client, artist, "Home - EP", ArtistContext())
+
+        expected = [(wanted, "2020")] if outcome in {"verified", "reverse"} else []
+        assert [(result["catalog_artist_id"], result["year"]) for result in results] == expected
+
     @pytest.mark.parametrize(
         ("media", "expected_format"),
         [(None, None), ([], None), ([{}, {"format": None}, {"format": ""}], None), ([{"format": "CD"}, {}, {"format": "Vinyl"}], "CD, Vinyl")],
@@ -670,9 +733,11 @@ class TestMalformedAnswers:
     async def test_empty_search_is_nothing_found(self) -> None:
         """The empty answer MusicBrainz really sends reads as "nothing found"."""
         empty = {"count": 0, "offset": 0, "release-groups": []}
-        client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=AsyncMock(return_value=empty))
+        request = AsyncMock(side_effect=[empty, empty, empty, {"count": 0, "offset": 0, "artists": []}])
+        client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=request)
 
         assert await client.fetch_release_records("artist", "album") == []
+        assert request.await_args_list[-1].args[1].endswith("/artist/")
 
 
 def test_fallback_filter_matches_the_artist_whatever_its_case() -> None:

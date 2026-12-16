@@ -19,13 +19,11 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
-from anyascii import anyascii
 
 from core.models.normalization import normalize_split_title, search_names
-from core.models.script_detection import get_all_scripts
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext, matches_lookup_release
+from services.api.year_scoring import ArtistContext, artist_search_terms, is_transliterated_artist, matches_lookup_release, record_for_alias_scoring
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -151,7 +149,7 @@ class AppleMusicClient(BaseApiClient):
             record
             for record in self._build_release_records(search_results, search_term)
             if (not split_release or matches_lookup_release(record["title"], album_norm, edition_markers=self.edition_markers))
-            and not self._is_transliterated_artist(record["artist"] or "", artist_norm)
+            and not is_transliterated_artist(record["artist"] or "", artist_norm)
         ]
         if not self._has_candidate(records, artist_norm, album_norm):
             records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
@@ -195,17 +193,8 @@ class AppleMusicClient(BaseApiClient):
             Releases with a positive score, in iTunes order
         """
         scored_releases: list[ScoredRelease] = []
-        target = self._normalize_name(artist_norm)
         for record in records:
-            alias = record.get("artist_alias")
-            scoring_record = record
-            if (
-                alias
-                and record.get("itunes_artist_id")
-                and self._normalize_name(alias) == target
-                and matches_lookup_release(record["title"], album_norm, edition_markers=self.edition_markers)
-            ):
-                scoring_record = {**record, "artist": alias}
+            scoring_record = record_for_alias_scoring(record, artist_norm, album_norm, edition_markers=self.edition_markers)
             score = self.score_release_func(
                 release=scoring_record, artist_norm=artist_norm, album_norm=album_norm, artist_context=artist_context, source="itunes"
             )
@@ -478,8 +467,7 @@ class AppleMusicClient(BaseApiClient):
 
         """
         results = await self._search_artist_names(artist_norm)
-        alternate = anyascii(artist_norm)
-        if alternate and self._is_transliterated_artist(alternate, artist_norm):
+        for alternate in artist_search_terms(artist_norm)[1:]:
             try:
                 alternate_results = await self._search_artist_names(alternate)
             except ApiRequestError as error:
@@ -516,13 +504,6 @@ class AppleMusicClient(BaseApiClient):
 
         return _results_of(response_data, self.base_url)
 
-    def _is_transliterated_artist(self, name: str, artist: str) -> bool:
-        """Check if differing spellings can represent the same name across scripts."""
-        if self._normalize_name(name) == self._normalize_name(artist):
-            return False
-        target = self._normalize_name(anyascii(artist))
-        return bool(target and self._normalize_name(anyascii(name)) == target and len(set(get_all_scripts(name)) | set(get_all_scripts(artist))) > 1)
-
     def _matching_artist_names(self, results: list[dict[str, Any]], artist: str) -> dict[int, str]:
         """Collect distinct IDs from an iTunes search answer in result order.
 
@@ -542,7 +523,7 @@ class AppleMusicClient(BaseApiClient):
             artist_id = result.get("artistId")
             if not isinstance(name, str) or type(artist_id) is not int or artist_id <= 0:
                 continue
-            if self._normalize_name(name) == target or (artist_id not in artists and self._is_transliterated_artist(name, artist)):
+            if self._normalize_name(name) == target or (artist_id not in artists and is_transliterated_artist(name, artist)):
                 artists[artist_id] = name
         return artists
 
