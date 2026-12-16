@@ -1025,6 +1025,25 @@ async def test_independent_writers_preserve_each_others_pending_albums(service: 
     assert [(entry.album, entry.attempt_count) for entry in await service.get_all_pending_albums()] == [("Second album", 1)]
 
 
+async def test_alias_removal_preserves_both_entries_after_a_concurrent_edit(service: PendingVerificationService) -> None:
+    """A stale identity check must never acknowledge only one name in the persisted queue."""
+    await service.initialize()
+    for title in "Друже", "Друже - EP":
+        await service.mark_for_verification("Artist", title)
+    first, second = await service.get_all_pending_albums()
+    other = PendingVerificationService(service.config, MagicMock(), MagicMock())
+    await other.initialize()
+    await other.record_recheck(first.artist, first.album, expected_entry=first)
+
+    assert not await service.remove_confirmed_aliases((first, second))
+    current_first, current_second = await service.get_all_pending_albums()
+    assert current_first.attempt_count == first.attempt_count + 1
+    assert current_second == second
+    assert await service.remove_confirmed_aliases((current_first, current_second))
+    await other.initialize()
+    assert await other.get_all_pending_albums() == []
+
+
 @pytest.mark.asyncio
 async def test_a_second_writer_waits_for_the_active_csv_update(service: PendingVerificationService) -> None:
     """The shared file lock must cover the entire read, update, and save."""

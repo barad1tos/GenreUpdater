@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from core.models.track_models import AppConfig
     from core.models.release_record import YearLookupResult
     from metrics import Analytics
+    from services.api.applemusic import CatalogRelease
     from services.cache.orchestrator import CacheOrchestrator
     from services.pending_verification import PendingVerificationService
 
@@ -755,6 +756,23 @@ class ExternalApiOrchestrator:
             album,
             self.future_year_threshold,
         )
+
+    async def get_catalog_release(self, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
+        """Fetch iTunes identity evidence without updating the pending queue.
+
+        Args:
+            artist: Full album credit.
+            titles: The two pending titles to confirm.
+
+        Returns:
+            Confirmed catalog evidence, if iTunes supplies it.
+
+        """
+        try:
+            return await self.applemusic_client.get_catalog_release(artist, titles)
+        except ApiRequestError as error:
+            self.console_logger.warning("Could not confirm iTunes identity for '%s' with titles %s: %s", artist, titles, error)
+            return None
 
     async def get_album_year(
         self,

@@ -24,6 +24,7 @@ from services.api.api_base import ApiRateLimiter
 from services.api.discogs import DiscogsClient
 from services.api.musicbrainz import MusicBrainzClient
 from services.api.orchestrator import ExternalApiOrchestrator
+from services.api.request_executor import ApiRequestError
 from services.cache.orchestrator import CacheOrchestrator
 from services.pending_verification import PendingVerificationService
 
@@ -194,17 +195,26 @@ class TestMusicBrainzIntegration:
     async def test_get_album_year_known_album(
         self,
         api_orchestrator: ExternalApiOrchestrator,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Test getting year for a well-known album (Abbey Road)."""
         # Abbey Road by The Beatles was released in 1969
-        result = await api_orchestrator.get_album_year(
-            artist="The Beatles",
-            album="Abbey Road",
-        )
+        with caplog.at_level(logging.WARNING, logger=api_orchestrator.error_logger.name):
+            result = await api_orchestrator.get_album_year(
+                artist="The Beatles",
+                album="Abbey Road",
+            )
 
         # Should find the year - 1969 is well-documented
         year, is_reliable, _confidence, _year_scores = result
         assert year == "1969"
+        if not is_reliable:
+            # The coordinator logs provider failures before scoring the answers it could get. Preserve an actual
+            # MusicBrainz outage so CI's existing HTTP 503 retry still requires a reliable result on a later attempt.
+            for record in caplog.records:
+                error = record.exc_info[1] if record.exc_info else None
+                if isinstance(error, ApiRequestError) and error.api_name == "musicbrainz" and error.status == 503:
+                    raise error
         assert is_reliable is True
 
     async def test_get_album_year_returns_none_for_nonexistent(

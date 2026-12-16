@@ -783,6 +783,32 @@ class PendingVerificationService:
                 return release_at
         return entry.last_check_at + timedelta(days=interval_days)
 
+    async def remove_confirmed_aliases(self, aliases: tuple[PendingAlbumEntry, PendingAlbumEntry]) -> bool:
+        """Remove both confirmed names in one update if the queue entries still match.
+
+        Args:
+            aliases: The two entries observed before checking the release.
+
+        Returns:
+            Whether both pending entries were removed.
+
+        """
+        expected = {self._generate_album_key(alias.artist, alias.album): alias for alias in aliases}
+
+        def remove_aliases(entries: PendingQueue) -> bool:
+            """Keep the whole pair when either record changed during verification."""
+            if any(entries.get(key) != alias for key, alias in expected.items()):
+                return False
+            for key in expected:
+                del entries[key]
+            return True
+
+        removed = await self._apply_pending_change(remove_aliases)
+        if removed and self._dry_run:
+            for alias in aliases:
+                self._dry_run_actions.append({"action": "remove_from_pending", "artist": alias.artist, "album": alias.album})
+        return removed
+
     async def remove_from_pending(self, artist: str, album: str, *, expected_entry: PendingAlbumEntry | None = None) -> None:
         """Remove an album from the pending list or preview its removal in dry-run mode.
 

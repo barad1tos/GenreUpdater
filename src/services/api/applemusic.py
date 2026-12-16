@@ -21,13 +21,16 @@ from typing import Any, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
 
-from core.models.normalization import normalize_split_title, search_names
-from core.models.release_record import has_released_year
+from core.models.normalization import normalize_for_matching, normalize_split_title, search_names
+from core.models.release_record import has_released_year, parse_release_date
+from core.models.script_detection import has_cyrillic
+from core.tracks.year_utils import normalize_collaboration_artist
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext, artist_search_terms, is_transliterated_artist, matches_lookup_release, record_for_alias_scoring
 
 if TYPE_CHECKING:
+    from datetime import date
     from core.models.release_record import ReleaseRecord
     import logging
 
@@ -36,6 +39,76 @@ if TYPE_CHECKING:
 
 # iTunes Search API base URL
 ITUNES_BASE_URL: str = "https://itunes.apple.com"
+type CatalogRelease = tuple[int, str, tuple[str, ...]]  # Collection ID, confirmed year, and complete track list.
+
+
+def _collection_ids(results: list[dict[str, Any]], artist: str, titles: tuple[str, str]) -> set[int]:
+    """Collect IDs with the expected credit that could be either title.
+
+    Args:
+        results: iTunes album search or ID-lookup rows.
+        artist: Full credited artist.
+        titles: The two possible release titles.
+
+    Returns:
+        Distinct matching iTunes collection IDs.
+
+    """
+    ids: set[int] = set()
+    credit = normalize_for_matching(artist)
+    for result in results:
+        if not isinstance(result, dict) or result.get("wrapperType") != "collection":
+            continue
+        collection_id = result.get("collectionId")
+        if type(collection_id) is not int or collection_id <= 0 or normalize_for_matching(str(result.get("artistName") or "")) != credit:
+            continue
+        catalog_title = str(result.get("collectionName") or "")
+        if any(matches_lookup_release(catalog_title, title, normalize_editions=False) for title in titles):
+            ids.add(collection_id)
+    return ids
+
+
+def _read_catalog_release(
+    results: list[dict[str, Any]], collection_id: int, artist: str, titles: tuple[str, str], today: date
+) -> CatalogRelease | None:
+    """Confirm the release returned by an ID lookup and require its entire track list.
+
+    Args:
+        results: iTunes collection and song rows from the ID lookup.
+        collection_id: Collection ID requested.
+        artist: Full credited artist.
+        titles: Both titles the collection must account for.
+        today: Date used to exclude unreleased collections.
+
+    Returns:
+        Collection ID, confirmed year, and track names when the evidence is complete.
+
+    """
+    if _collection_ids(results, artist, titles) != {collection_id}:
+        return None
+    collections = [item for item in results if isinstance(item, dict) and item.get("wrapperType") == "collection"]
+    if len(collections) != 1:
+        return None
+    (collection,) = collections
+    if not all(matches_lookup_release(str(collection.get("collectionName") or ""), title, normalize_editions=False) for title in titles):
+        return None
+    released = parse_release_date(str(collection.get("releaseDate") or "").partition("T")[0])
+    track_count = collection.get("trackCount")
+    if released is None or released > today or type(track_count) is not int or track_count <= 0:
+        return None
+    songs: dict[int, str] = {}
+    for item in results:
+        if not isinstance(item, dict) or item.get("wrapperType") != "track":
+            continue
+        track_id, name = item.get("trackId"), item.get("trackName")
+        if item.get("collectionId") != collection_id or type(track_id) is not int or track_id <= 0 or not isinstance(name, str) or not name.strip():
+            return None
+        if track_id in songs:
+            return None
+        songs[track_id] = name
+    if len(songs) != track_count:
+        return None
+    return collection_id, str(released.year), tuple(songs.values())
 
 
 def _results_of(response: dict[str, Any], url: str) -> list[dict[str, Any]]:
@@ -110,6 +183,51 @@ class AppleMusicClient(BaseApiClient):
             self.entity,
             self.limit,
         )
+
+    async def get_catalog_release(self, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
+        """Confirm one iTunes collection ID and track list for both titles.
+
+        Provider request errors are handled by the API orchestrator.
+
+        Args:
+            artist: Full catalog credit to match.
+            titles: The two pending titles under consideration.
+
+        Returns:
+            Release evidence from iTunes, when exactly one collection matches.
+
+        """
+        lookup_url = f"{ITUNES_BASE_URL}/lookup"
+        regions = (self.country_code, "UA") if self.country_code.upper() != "UA" and any(map(has_cyrillic, titles)) else (self.country_code,)
+        lead_artist = normalize_collaboration_artist(artist)
+        for region in regions:
+            ids: set[int] = set()
+            for title in titles:
+                search = await self.make_api_request_func(
+                    api_name="itunes",
+                    url=self.base_url,
+                    params={"term": f"{lead_artist} {title}", "country": region, "entity": "album", "limit": str(self.limit)},
+                )
+                matches = _collection_ids(_results_of(search, self.base_url) if search is not None else [], artist, titles)
+                if not matches:
+                    break
+                ids.update(matches)
+            else:
+                if len(ids) != 1:
+                    return None
+                (collection_id,) = ids
+                lookup = await self.make_api_request_func(
+                    api_name="itunes",
+                    url=lookup_url,
+                    params={"id": str(collection_id), "country": region, "entity": "song", "limit": "200"},
+                )
+                if lookup is not None:
+                    evidence = _read_catalog_release(_results_of(lookup, lookup_url), collection_id, artist, titles, datetime.now(UTC).date())
+                    if evidence is not None:
+                        return evidence
+            if len(ids) > 1:
+                return None
+        return None
 
     @track_instance_method("itunes_release_search")
     async def fetch_release_records(self, artist_norm: str, album_norm: str) -> list[ReleaseRecord]:
