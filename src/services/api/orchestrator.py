@@ -50,9 +50,8 @@ if TYPE_CHECKING:
     from collections.abc import Coroutine
 
     from core.models.track_models import AppConfig
-    from core.models.release_record import YearLookupResult
+    from core.models.release_record import CatalogRelease, YearLookupResult
     from metrics import Analytics
-    from services.api.applemusic import CatalogRelease
     from services.cache.orchestrator import CacheOrchestrator
     from services.pending_verification import PendingVerificationService
 
@@ -757,22 +756,30 @@ class ExternalApiOrchestrator:
             self.future_year_threshold,
         )
 
-    async def get_catalog_release(self, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
-        """Fetch iTunes identity evidence without updating the pending queue.
+    async def get_catalog_release(self, artist: str, titles: tuple[str, str], *, year: str, track_names: tuple[str, ...]) -> CatalogRelease | None:
+        """Return the first catalog's identity evidence that confirms the settled library group.
 
         Args:
             artist: Full album credit.
             titles: The two pending titles to confirm.
+            year: Already confirmed library year.
+            track_names: All tracks in the settled library group.
 
         Returns:
-            Confirmed catalog evidence, if iTunes supplies it.
+            A confirmed release with the same year and track names, if any enabled catalog has one.
 
         """
-        try:
-            return await self.applemusic_client.get_catalog_release(artist, titles)
-        except ApiRequestError as error:
-            self.console_logger.warning("Could not confirm iTunes identity for '%s' with titles %s: %s", artist, titles, error)
-            return None
+        for provider, client in (("itunes", self.applemusic_client), ("discogs", self.discogs_client), ("musicbrainz", self.musicbrainz_client)):
+            if provider == "discogs" and not self.discogs_token:
+                continue
+            try:
+                evidence = await client.get_catalog_release(artist, titles)
+            except ApiRequestError as error:
+                self.console_logger.warning("Could not confirm %s identity for '%s' with titles %s: %s", provider, artist, titles, error)
+                continue
+            if evidence is not None and evidence.matches_library(year, track_names):
+                return evidence
+        return None
 
     async def get_album_year(
         self,

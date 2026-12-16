@@ -6,8 +6,9 @@ from tests.factories import fetch_and_score
 
 import time
 import inspect
+from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 import pytest
@@ -16,6 +17,91 @@ from services.api.discogs import DiscogsClient, DiscogsRelease
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext, ReleaseScorer
 from tests.mocks.csv_mock import MockAnalytics, MockLogger
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "",
+        "different_release",
+        "ambiguous",
+        "paginated",
+        "master",
+        "unrelated_search_title",
+        "wrong_search_artist",
+        "invalid_release_id",
+        "wrong_edition",
+        "wrong_kind",
+        "wrong_credit",
+        "missing_credit",
+        "missing_tracklist",
+        "incomplete",
+        "incomplete_index",
+        "undated_current_release",
+        "conflicting_release_year",
+    ],
+)
+async def test_pending_catalog_release_uses_concrete_discogs_id_and_tracklist(defect: str) -> None:
+    """Both names must find one concrete release with the full credited track list."""
+    artist = "Small Depo & DK Energetyk"
+    titles = "Друже", "Друже - EP"
+    search = TestDiscogsClientAllure.create_mock_discogs_response(artist, titles[0])
+    other = TestDiscogsClientAllure.create_mock_discogs_response(artist, titles[1])
+    hit = other["results"][0]
+    artist_credits = [{"name": "Small Depo", "join": "&"}, {"name": "DK Energetyk", "join": None}]
+    tracklist = [
+        {"type_": "heading", "title": "Side A"},
+        {"type_": "track", "position": "A1", "title": "Хто ти"},
+        {"type_": "track", "position": "A2", "title": "Друг"},
+    ]
+    detail = {
+        "id": hit["id"],
+        "title": titles[0],
+        "year": 2026 if defect == "undated_current_release" else 2021 if defect == "conflicting_release_year" else 2020,
+        "released": "2026-06-00" if defect == "undated_current_release" else "2020-01-00",
+        "artists": None if defect == "missing_credit" else artist_credits,
+        "formats": [{"name": "File", "descriptions": ["Single" if defect == "wrong_kind" else "EP"]}],
+        "tracklist": (
+            None
+            if defect == "missing_tracklist"
+            else [tracklist[0], {"type_": "index", "title": "Medley", "sub_tracks": [] if defect == "incomplete_index" else tracklist[1:]}]
+        ),
+    }
+    if defect == "different_release":
+        hit["id"] = 456789
+    elif defect == "ambiguous":
+        other["results"].append({**hit, "id": 456789})
+    elif defect == "paginated":
+        other["pagination"]["pages"] = 2
+    elif defect == "master":
+        hit["type"] = "master"
+    elif defect == "unrelated_search_title":
+        hit["title"] = f"{artist} - Another Release"
+    elif defect == "wrong_search_artist":
+        hit["title"] = "Other Artist - Друже"
+    elif defect == "invalid_release_id":
+        hit["id"] = "bad-id"
+    elif defect == "wrong_edition":
+        detail["title"] = "Друже (Deluxe Edition)"
+    elif defect == "wrong_credit":
+        artist_credits.pop()
+    elif defect == "incomplete":
+        tracklist[-1]["title"] = ""
+    request = AsyncMock(side_effect=[search, other, detail])
+    client = TestDiscogsClientAllure.create_discogs_client(mock_api_request=request)
+
+    with patch("services.api.discogs.datetime") as clock:
+        clock.now.return_value = datetime(2026, 6, 15, tzinfo=UTC)
+        evidence = await client.get_catalog_release(artist, titles)
+
+    if defect:
+        assert evidence is None
+    else:
+        assert evidence is not None
+        assert (evidence.provider, evidence.release_id, evidence.year, evidence.track_names) == ("discogs", "123456", "2020", ("Хто ти", "Друг"))
+        assert request.await_args_list[-1].args[1].endswith("/releases/123456")
+    if defect in {"different_release", "ambiguous", "paginated", "master", "unrelated_search_title", "wrong_search_artist", "invalid_release_id"}:
+        assert request.await_count == 2
 
 
 class TestDiscogsClientAllure:

@@ -88,6 +88,16 @@ def matches_catalog_release(record: ReleaseRecord, album: str, *, edition_marker
     )
 
 
+def matches_catalog_titles(title: str, titles: tuple[str, str], *, album_type: str = "", discogs_format: str = "") -> bool:
+    """Check both pending titles against a concrete release, retaining its edition and known kind."""
+    catalog_kind = _discogs_release_kind(discogs_format) if discogs_format else _RELEASE_KINDS.get(album_type.lower())
+    return all(
+        matches_lookup_release(title, requested, normalize_editions=False)
+        and not _ReleaseMatch(_split_release_kind(requested)[1], catalog_kind, False).has_kind_conflict()
+        for requested in titles
+    )
+
+
 def _artist_key(name: str) -> str:
     """Normalize artist spelling without folding one script into another."""
     return " ".join(_normalize_for_comparison(name.casefold().replace("&", " and ")).split())

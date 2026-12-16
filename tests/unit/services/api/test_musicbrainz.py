@@ -5,6 +5,7 @@ from __future__ import annotations
 from tests.factories import fetch_and_score
 
 import asyncio
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,6 +21,96 @@ from tests.mocks.csv_mock import MockLogger
 def _mock_analytics() -> MagicMock:
     """Create a mock Analytics instance for testing."""
     return MagicMock()
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "",
+        "different_release",
+        "paginated",
+        "unrelated_search_title",
+        "missing_search_credit",
+        "invalid_release_id",
+        "wrong_id",
+        "wrong_kind",
+        "wrong_credit",
+        "missing_date",
+        "missing_media",
+        "repeated_track",
+        "incomplete",
+        "undated_current_year",
+        "undated_current_month",
+        "historical_year",
+        "previous_month",
+        "release_day",
+    ],
+)
+async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_media(defect: str) -> None:
+    """Release-group siblings or incomplete media must never confirm a name variant."""
+    artist = "The Artist & The Band"
+    titles = "Together", "Together - Album"
+    release_id = "89aa455a-fedd-4542-9c3a-56c2b9284101"
+    different_id = "89aa455a-fedd-4542-9c3a-56c2b9284102"
+    artist_credits = [{"name": "The Artist", "joinphrase": " & "}, {"name": "The Band", "joinphrase": ""}]
+    group = {"id": "89aa455a-fedd-4542-9c3a-56c2b9284103", "primary-type": "Album", "first-release-date": "1998"}
+    hit: dict[str, Any] = {"id": release_id, "title": titles[0], "artist-credit": artist_credits, "release-group": group}
+    other = {**hit, "title": titles[1], "id": different_id if defect == "different_release" else release_id}
+    first_track_id = "89aa455a-fedd-4542-9c3a-56c2b9284104"
+    release_dates = {
+        "missing_date": None,
+        "undated_current_year": "2026",
+        "undated_current_month": "2026-06",
+        "historical_year": "2020",
+        "previous_month": "2026-05",
+        "release_day": "2026-06-15",
+    }
+    detail = {
+        **hit,
+        "id": different_id if defect == "wrong_id" else release_id,
+        "date": release_dates.get(defect, "2020-03"),
+        "media": [
+            {"track-count": 1, "tracks": [{"id": first_track_id, "title": "First"}]},
+            {
+                "track-count": 2 if defect == "incomplete" else 1,
+                "tracks": [{"id": first_track_id if defect == "repeated_track" else "89aa455a-fedd-4542-9c3a-56c2b9284105", "title": "Again"}],
+            },
+        ],
+    }
+    if defect == "unrelated_search_title":
+        other["title"] = "Another Release"
+    elif defect == "missing_search_credit":
+        other["artist-credit"] = None
+    elif defect == "invalid_release_id":
+        other["id"] = "not-an-mbid"
+    elif defect == "wrong_kind":
+        detail["release-group"] = {**group, "primary-type": "Single"}
+    elif defect == "wrong_credit":
+        detail["artist-credit"] = [{"name": "The Artist", "joinphrase": ""}]
+    elif defect == "missing_media":
+        detail["media"] = None
+    request = AsyncMock(side_effect=[{"count": 1, "releases": [hit]}, {"count": 2 if defect == "paginated" else 1, "releases": [other]}, detail])
+    client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=request)
+
+    with patch("services.api.musicbrainz.datetime") as clock:
+        clock.now.return_value = datetime(2026, 6, 15, tzinfo=UTC)
+        evidence = await client.get_catalog_release(artist, titles)
+
+    expected_year = {"": "2020", "historical_year": "2020", "previous_month": "2026", "release_day": "2026"}.get(defect)
+    if expected_year is None:
+        assert evidence is None
+    else:
+        assert evidence is not None
+        assert (evidence.provider, evidence.release_id, evidence.year, evidence.track_names) == (
+            "musicbrainz",
+            release_id,
+            expected_year,
+            ("First", "Again"),
+        )
+        assert request.await_args_list[-1].args[1].endswith(f"/release/{release_id}")
+        assert "recordings" in request.await_args_list[-1].kwargs["params"]["inc"]
+    if defect in {"different_release", "paginated", "unrelated_search_title", "missing_search_credit", "invalid_release_id"}:
+        assert request.await_count == 2
 
 
 class TestMusicBrainzClientAllure:
