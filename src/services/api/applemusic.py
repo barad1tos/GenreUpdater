@@ -191,7 +191,12 @@ class AppleMusicClient(BaseApiClient):
         for record in records:
             alias = record.get("artist_alias")
             scoring_record = record
-            if alias and self._normalize_name(alias) == target and matches_lookup_release(record["title"], album_norm):
+            if (
+                alias
+                and record.get("itunes_artist_id")
+                and self._normalize_name(alias) == target
+                and matches_lookup_release(record["title"], album_norm)
+            ):
                 scoring_record = {**record, "artist": alias}
             score = self.score_release_func(
                 release=scoring_record, artist_norm=artist_norm, album_norm=album_norm, artist_context=artist_context, source="itunes"
@@ -247,7 +252,7 @@ class AppleMusicClient(BaseApiClient):
     def _confirm_lookup_artist(
         self, results: list[dict[str, Any]], artists: dict[int, str], artist: str, album: str, search_term: str
     ) -> list[ReleaseRecord]:
-        """Accept alternate names only when one candidate ID owns the matching release."""
+        """Require a unique release match and a catalog credit linking the alternate spelling to its artist ID."""
         target = self._normalize_name(artist)
         confirmed = [result for result in results if isinstance(title := result.get("collectionName"), str) and matches_lookup_release(title, album)]
         if len({result["artistId"] for result in confirmed}) > 1:
@@ -259,9 +264,14 @@ class AppleMusicClient(BaseApiClient):
             return self._build_release_records(exact, search_term)
 
         confirmed_id = confirmed[0]["artistId"]
-        # An exact artist may also have dated editions under a longer title.
         editions = [result for result in results if result["artistId"] == confirmed_id]
-        accepted = editions if self._normalize_name(artists[confirmed_id]) == target else confirmed
+        exact_name = self._normalize_name(artists[confirmed_id]) == target
+        if not exact_name and not any(
+            isinstance(name := result.get("artistName"), str) and self._normalize_name(name) == target for result in editions
+        ):
+            return []
+        # An exact artist may also have dated editions under a longer title.
+        accepted = editions if exact_name else confirmed
         records = self._build_release_records(accepted, search_term)
         for record in records:
             if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(record["title"], album):
@@ -432,10 +442,12 @@ class AppleMusicClient(BaseApiClient):
             Positive artist IDs mapped to their best available name match, in search order
 
         """
-        artists = self._matching_artist_names(await self._search_artist_names(artist_norm), artist_norm)
+        results = await self._search_artist_names(artist_norm)
         alternate = anyascii(artist_norm)
-        if not artists and alternate and self._is_transliterated_artist(alternate, artist_norm):
-            artists = self._matching_artist_names(await self._search_artist_names(alternate), artist_norm)
+        if alternate and self._is_transliterated_artist(alternate, artist_norm):
+            alternate_results = await self._search_artist_names(alternate)
+            results = [*results, *alternate_results]
+        artists = self._matching_artist_names(results, artist_norm)
         self.console_logger.debug("[itunes] Found %d candidate artist IDs for '%s'", len(artists), artist_norm)
         return artists
 

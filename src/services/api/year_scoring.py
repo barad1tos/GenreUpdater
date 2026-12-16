@@ -106,11 +106,13 @@ def _title_key(title: str) -> str:
 
 
 def matches_lookup_release(title: str, album: str) -> bool:
-    """Require equal base titles and compatible release kinds to confirm an artist lookup."""
+    """Require the full base title and compatible release kinds to confirm an artist lookup."""
     release_title, release_kind = _split_release_kind(title)
     album_title, album_kind = _split_release_kind(album)
-    album_key = _title_key(album_title)
-    return bool(album_key and album_key == _title_key(release_title) and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict())
+    # Ordinary scoring accepts either side of a split release, but alias evidence must identify the whole release.
+    album_parts = tuple(_title_key(part) for part in album_title.split(" / "))
+    release_parts = tuple(_title_key(part) for part in release_title.split(" / "))
+    return all(album_parts) and album_parts == release_parts and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict()
 
 
 def _titles_related(release_title: str, album: str) -> bool:

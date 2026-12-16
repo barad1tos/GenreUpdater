@@ -1115,8 +1115,8 @@ class TestProviderResultCache:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("legacy_title", ["Unrelated album", "Album", None])
     @pytest.mark.parametrize("source", ["itunes", "itunes-artist-lookup-v2"])
-    async def test_lookup_refreshes_old_itunes_misses(self, default_config: AppConfig, legacy_title: str | None, source: str) -> None:
-        """Refresh legacy iTunes answers once when they lack a match, preserving usable and original records."""
+    async def test_lookup_refreshes_old_itunes_results(self, default_config: AppConfig, legacy_title: str | None, source: str) -> None:
+        """Refresh unverified legacy iTunes answers once and preserve the original cache entries."""
         cache = MockCacheService()
         previous = [release_record(title=legacy_title, year="2000", source="itunes")] if legacy_title else []
         await cache.set_cached_api_result("artist", "album", source=source, records=previous)
@@ -1129,10 +1129,9 @@ class TestProviderResultCache:
         first = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
         second = await coordinator.fetch_all_api_results("artist", "album", ArtistContext(), "Artist", "Album")
 
-        already_matched = legacy_title == "Album"
-        assert [release["year"] for release in first] == (["2000"] if already_matched else ["2025"])
+        assert [release["year"] for release in first] == ["2025"]
         assert first == second
-        assert itunes.fetch_release_records.await_count == (0 if already_matched else 1)
+        itunes.fetch_release_records.assert_awaited_once()
         legacy = await cache.get_cached_api_result("artist", "album", source)
         assert legacy is not None
         assert legacy.api_response == {"records": previous}

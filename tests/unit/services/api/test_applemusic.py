@@ -356,18 +356,24 @@ class TestFetchAndScore:
             "collectionType": "Album",
             "releaseDate": "2027-01-15T08:00:00Z",
         }
-        mock_api_request_func.side_effect = [
-            {"results": []},
-            {"results": [{"artistId": 928455196, "artistName": artist}, {"artistId": 337476584, "artistName": catalog_name}]},
-            {
-                "results": [
-                    {**release, "artistId": 1604072534},
-                    {**release, "artistId": 928455196, "collectionName": "Another album"},
-                    {**release, "collectionName": album.replace(" - EP", " - Single")},
-                    release,
-                ]
-            },
-        ]
+
+        async def request(*, url: str, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+            """Return both the target release and another catalog credit linking the two spellings."""
+            if url.endswith("/lookup"):
+                return {
+                    "results": [
+                        {**release, "artistId": 1604072534},
+                        {**release, "artistId": 928455196, "collectionName": "Another album"},
+                        {**release, "collectionName": album.replace(" - EP", " - Single")},
+                        {**release, "artistName": artist, "collectionName": "A different release by the confirmed artist"},
+                        release,
+                    ]
+                }
+            if params["entity"] == "musicArtist":
+                return {"results": [{"artistId": 928455196, "artistName": artist}, {"artistId": 337476584, "artistName": catalog_name}]}
+            return {"results": []}
+
+        mock_api_request_func.side_effect = request
         mock_score_func.return_value = 85.0
 
         records = await fetch_and_score(client, artist, album, ArtistContext())
@@ -453,15 +459,22 @@ class TestFetchAndScore:
         assert [(record["artist"], record["year"]) for record in records] == [(name, "1995")]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("namesake_id", [None, 928455196])
     async def test_search_retries_artist_name_in_latin_script(
-        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, namesake_id: int | None
     ) -> None:
-        """Try the transliterated query when the original spelling finds no candidate artist."""
+        """Try the transliterated query even if the original spelling finds a namesake."""
         artist = "Piano\u0431\u043e\u0439"
         album = "A Cats' EP"
         catalog_artist = {"artistId": 337476584, "artistName": "Pianoboy"}
         release = {**catalog_artist, "wrapperType": "collection", "collectionName": album, "releaseDate": "2026-01-15T08:00:00Z"}
-        mock_api_request_func.side_effect = [{"results": []}, {"results": []}, {"results": [catalog_artist]}, {"results": [release]}]
+        first_artists = [{"artistId": namesake_id, "artistName": artist}] if namesake_id else []
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {"results": first_artists},
+            {"results": [catalog_artist]},
+            {"results": [release, {**release, "artistName": artist, "collectionName": "A different release"}]},
+        ]
         mock_score_func.return_value = 85.0
 
         records = await fetch_and_score(client, artist, album, ArtistContext())
@@ -473,6 +486,26 @@ class TestFetchAndScore:
             None,
         ]
         assert [(record["artist"], record["title"]) for record in records] == [("Pianoboy", album)]
+        assert len(first_artists) == int(namesake_id is not None)
+        assert mock_api_request_func.await_args_list[-1].kwargs["params"]["id"] == (f"{namesake_id},337476584" if namesake_id else "337476584")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("has_exact_credit", [False, True], ids=["unverified-namesake", "unrelated-split"])
+    async def test_lookup_requires_both_a_catalog_alias_and_the_full_title(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, has_exact_credit: bool
+    ) -> None:
+        """Neither an unverified same-title name nor a different split release can confirm an alias."""
+        artist = {"artistId": 1, "artistName": "Go_\N{CYRILLIC CAPITAL LETTER A}"}
+        titled = {**artist, "wrapperType": "collection", "collectionName": "Home / Other" if has_exact_credit else "Home", "releaseDate": "2020"}
+        another_credit = {**titled, "artistName": "Go_A", "collectionName": "A different release"}
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {"results": [artist]},
+            {"results": [titled, another_credit] if has_exact_credit else [titled]},
+        ]
+
+        assert await fetch_and_score(client, "Go_A", "Home", ArtistContext()) == []
+        mock_score_func.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_album_search_cannot_confirm_a_transliterated_artist_without_their_id(
