@@ -282,8 +282,9 @@ class MusicBrainzClient(BaseApiClient):
         search_url = f"{MUSICBRAINZ_BASE_URL}/release"
         escaped_artist = self._escape_lucene(artist)
         matched_ids: set[str] = set()
-        for title in titles:
-            query = f'artist:"{escaped_artist}" AND release:"{self._escape_lucene(title)}"'
+        release_titles = dict.fromkeys(release_lookup_query(title, normalize_editions=False) for title in titles)
+        for release_title in release_titles:
+            query = f'artist:"{escaped_artist}" AND release:"{self._escape_lucene(release_title)}"'
             search = await self._make_api_request("musicbrainz", search_url, params={"query": query, "fmt": "json", "limit": "25"})
             _require_list(search, "releases", search_url)
             if not (release_ids := self._catalog_release_ids(search, artist, titles)):

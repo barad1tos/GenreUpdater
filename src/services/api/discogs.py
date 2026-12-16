@@ -190,8 +190,9 @@ class DiscogsClient(BaseApiClient):
     async def get_catalog_release(self, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
         """Find both titles under one concrete Discogs release and read its track list."""
         matched_ids: set[int] = set()
-        for title in titles:
-            search = await self._perform_primary_search(artist, title)
+        queries = dict.fromkeys(release_lookup_query(title, normalize_editions=False) for title in titles)
+        for query in queries:
+            search = await self._perform_primary_search(artist, query)
             if not (release_ids := self._catalog_release_ids(search, artist, titles)):
                 return None
             matched_ids.update(release_ids)
@@ -208,12 +209,13 @@ class DiscogsClient(BaseApiClient):
             return set()
         if not isinstance(results := response.get("results"), list):
             return set()
+        target_artist = DiscogsClient._normalize_artist_for_matching(artist)
         ids: set[int] = set()
         for item in results:
             if not isinstance(item, dict) or item.get("type") != "release" or not isinstance(title := item.get("title"), str):
                 continue
             credit, album = DiscogsClient._extract_artist_from_title(title)
-            if not credit or not album or normalize_for_matching(credit) != normalize_for_matching(artist):
+            if not credit or not album or DiscogsClient._normalize_artist_for_matching(credit) != target_artist:
                 continue
             if any(matches_lookup_release(album, requested, normalize_editions=False) for requested in titles):
                 if type(release_id := item.get("id")) is not int or release_id <= 0:
@@ -226,7 +228,7 @@ class DiscogsClient(BaseApiClient):
         if (
             not details
             or details.get("id") != release_id
-            or normalize_for_matching(_release_artist_credit(details.get("artists"))) != normalize_for_matching(artist)
+            or self._normalize_artist_for_matching(_release_artist_credit(details.get("artists"))) != self._normalize_artist_for_matching(artist)
         ):
             return None
         formats = details.get("formats", [])

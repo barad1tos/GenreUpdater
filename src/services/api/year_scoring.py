@@ -69,9 +69,9 @@ def _split_release_kind(title: str) -> tuple[str, _ReleaseKind | None]:
     return title, None
 
 
-def release_lookup_query(title: str) -> str:
+def release_lookup_query(title: str, *, normalize_editions: bool = True) -> str:
     """Use the base title for discovery while keeping release kind evidence for confirmation."""
-    return _lookup_title(title, normalize_editions=True, markers=_LOOKUP_EDITION_MARKERS)[0]
+    return _lookup_title(title, normalize_editions=normalize_editions, markers=_LOOKUP_EDITION_MARKERS)[0]
 
 
 def matches_catalog_release(record: ReleaseRecord, album: str, *, edition_markers: list[str] | None = None) -> bool:

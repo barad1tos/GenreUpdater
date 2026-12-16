@@ -49,13 +49,13 @@ def _mock_analytics() -> MagicMock:
 async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_media(defect: str) -> None:
     """Release-group siblings or incomplete media must never confirm a name variant."""
     artist = "The Artist & The Band"
-    titles = "Together", "Together - Album"
+    titles = "Together", "Together! - Album" if defect else "Together - Album"
     release_id = "89aa455a-fedd-4542-9c3a-56c2b9284101"
     different_id = "89aa455a-fedd-4542-9c3a-56c2b9284102"
     artist_credits = [{"name": "The Artist", "joinphrase": " & "}, {"name": "The Band", "joinphrase": ""}]
     group = {"id": "89aa455a-fedd-4542-9c3a-56c2b9284103", "primary-type": "Album", "first-release-date": "1998"}
     hit: dict[str, Any] = {"id": release_id, "title": titles[0], "artist-credit": artist_credits, "release-group": group}
-    other = {**hit, "title": titles[1], "id": different_id if defect == "different_release" else release_id}
+    other = {**hit, "id": different_id if defect == "different_release" else release_id}
     first_track_id = "89aa455a-fedd-4542-9c3a-56c2b9284104"
     release_dates = {
         "missing_date": None,
@@ -89,7 +89,10 @@ async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_medi
         detail["artist-credit"] = [{"name": "The Artist", "joinphrase": ""}]
     elif defect == "missing_media":
         detail["media"] = None
-    request = AsyncMock(side_effect=[{"count": 1, "releases": [hit]}, {"count": 2 if defect == "paginated" else 1, "releases": [other]}, detail])
+    searches = [{"count": 1, "releases": [hit]}]
+    if defect:
+        searches.append({"count": 2 if defect == "paginated" else 1, "releases": [other]})
+    request = AsyncMock(side_effect=[*searches, detail])
     client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=request)
 
     with patch("services.api.musicbrainz.datetime") as clock:
@@ -111,6 +114,9 @@ async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_medi
         assert "recordings" in request.await_args_list[-1].kwargs["params"]["inc"]
     if defect in {"different_release", "paginated", "unrelated_search_title", "missing_search_credit", "invalid_release_id"}:
         assert request.await_count == 2
+    if not defect:
+        assert request.await_count == 2
+        assert request.await_args_list[0].kwargs["params"]["query"].endswith('AND release:"Together"')
 
 
 class TestMusicBrainzClientAllure:
