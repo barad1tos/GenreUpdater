@@ -117,9 +117,17 @@ def matches_lookup_release(title: str, album: str, *, normalize_editions: bool =
     """Require the full base title and compatible release kinds to confirm an artist lookup."""
     release_title, release_kind = _lookup_title(title, normalize_editions=normalize_editions)
     album_title, album_kind = _lookup_title(album, normalize_editions=normalize_editions)
-    split = _SPACED_SLASH.search(album_title) or _SPACED_SLASH.search(release_title)
-    album_parts = tuple(_title_key(part) for part in (album_title.split("/") if split else [album_title]))
-    release_parts = tuple(_title_key(part) for part in (release_title.split("/") if split else [release_title]))
+    album_title = normalize_split_title(album_title)
+    release_title = normalize_split_title(release_title)
+    album_split = " / " in album_title
+    release_split = " / " in release_title
+    if album_split or release_split:
+        # Honor explicit component boundaries when neither title needs an unspaced separator inferred.
+        separator = " / " if album_split and release_split else "/"
+        album_parts = tuple(_title_key(part) for part in album_title.split(separator))
+        release_parts = tuple(_title_key(part) for part in release_title.split(separator))
+    else:
+        album_parts, release_parts = (_title_key(album_title),), (_title_key(release_title),)
     return all(album_parts) and album_parts == release_parts and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict()
 
 
