@@ -16,11 +16,13 @@ API Reference: https://developer.apple.com/library/archive/documentation/AudioVi
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
 
 from core.models.normalization import normalize_split_title, search_names
+from core.models.release_record import has_released_year
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
 from services.api.year_scoring import ArtistContext, artist_search_terms, is_transliterated_artist, matches_lookup_release, record_for_alias_scoring
@@ -169,8 +171,10 @@ class AppleMusicClient(BaseApiClient):
             Whether a record passes the shared scorer without context
         """
         context = ArtistContext()
+        today = datetime.now(UTC).date()
         return any(
-            self.score_release_func(release=record, artist_norm=artist, album_norm=album, artist_context=context, source="itunes") > 0
+            has_released_year(record, today)
+            and self.score_release_func(release=record, artist_norm=artist, album_norm=album, artist_context=context, source="itunes") > 0
             for record in records
         )
 
@@ -293,6 +297,8 @@ class AppleMusicClient(BaseApiClient):
         accepted = editions if exact_name and allow_related else [result for result in confirmed if result["artistId"] == confirmed_id]
         records = self._build_release_records(accepted, search_term)
         for record in records:
+            if (artist_id := record.get("itunes_artist_id")) and matches_lookup_release(record["title"], album, normalize_editions=False):
+                record["catalog_artist_id"] = artist_id
             if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(
                 record["title"], album, edition_markers=self.edition_markers
             ):
@@ -336,7 +342,8 @@ class AppleMusicClient(BaseApiClient):
             self.console_logger.debug("[itunes] Skipping result: missing artist or album name")
             return None
 
-        release_year = self._extract_year_from_date(result.get("releaseDate", "").strip())
+        release_date = result.get("releaseDate", "").strip()
+        release_year = self._extract_year_from_date(release_date)
         if not release_year:
             self.console_logger.debug("[itunes] Skipping '%s - %s': no valid release year", artist_name, collection_name)
             return None
@@ -354,6 +361,7 @@ class AppleMusicClient(BaseApiClient):
             "label": result.get("copyright", "") or None,
             "source": "itunes",
             "genre": result.get("primaryGenreName", ""),
+            "release_date": release_date.partition("T")[0],
         }
         artist_id = result.get("artistId")
         if type(artist_id) is int and artist_id > 0:

@@ -38,7 +38,7 @@ if TYPE_CHECKING:
         LibraryDeltaCache,
         PendingAlbumEntry,
     )
-    from core.models.release_record import ReleaseRecord
+    from core.models.release_record import ReleaseRecord, YearLookupResult
     from core.models.track_models import CachedApiResult
     from core.tracks.track_delta import TrackState
 
@@ -303,7 +303,7 @@ class ExternalApiServiceProtocol(Protocol):
         current_library_year: str | None = None,
         *,
         update_pending: bool = True,
-    ) -> tuple[str | None, bool, int, dict[str, int]]:
+    ) -> YearLookupResult:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
         A lookup that no provider answered raises YearLookupUnavailableError, and one that failed with an error its
@@ -318,7 +318,7 @@ class ExternalApiServiceProtocol(Protocol):
 
         Returns:
             Tuple of (year_string, is_definitive, confidence_score, year_scores) where:
-            - year_string: Best determined year or None
+            - year_string: Best determined year, a confirmed planned release, or None
             - is_definitive: True if high confidence in the result
             - confidence_score: 0-100 confidence percentage
             - year_scores: Dict mapping each year to its max score from APIs

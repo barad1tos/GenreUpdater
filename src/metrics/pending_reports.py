@@ -74,6 +74,14 @@ class PendingWriteJournal:
             unconfirmed = [change for change in self.state.prepared if _write_key(change) not in acknowledged]
             self._persist(PendingWriteState(confirmed=[*self.state.confirmed, *changes], prepared=unconfirmed))
 
+    def skip(self, track_id: str) -> None:
+        """Acknowledge that Music.app refused a write, leaving other in-flight writes recoverable."""
+        prepared = [change for change in self.state.prepared if change.track_id != track_id]
+        if len(prepared) != len(self.state.prepared):
+            # The acknowledgement is known even if the disk write fails. The current run must not recover it as a write.
+            self.state = self.state.model_copy(update={"prepared": prepared})
+            self._persist(self.state)
+
     def reconcile(self, observed: Mapping[str, TrackState]) -> set[tuple[str, str]]:
         """Confirm in-flight writes whose target year is visible in Music.app."""
         outside_edits = self.state.outside_edits | _find_outside_edits(self.state, observed)

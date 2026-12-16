@@ -24,6 +24,9 @@ from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR
 SCRIPTS = Path(__file__).resolve().parents[2] / "applescripts"
 OSACOMPILE = shutil.which("osacompile")
 OSASCRIPT = shutil.which("osascript")
+GUARDED_YEAR_SET = (
+    "set year of (first track of library playlist 1 whose persistent ID is tID and year is 0 and cloud status is not prerelease) to propValueInt"
+)
 
 
 def _use_music_terms(source: str) -> str:
@@ -152,6 +155,9 @@ def test_reports_track_becoming_prerelease_on_write_failure(name: str, reference
     pattern = rf"(?m)^( +)set (?:name|album|artist|album artist|genre|year) of {reference} to propValue(?:Int)?$"
     source, replaced = re.subn(pattern, r'\1error "fixture write failed" number -10006', source)
     assert replaced == 6
+    if name == UPDATE_PROPERTY:
+        assert GUARDED_YEAR_SET in source
+        source = source.replace(GUARDED_YEAR_SET, 'error "fixture write failed" number -10006')
     assert "(first track of library playlist 1" not in source
     source = _use_music_terms(source)
     source += """
@@ -181,6 +187,31 @@ end readStatus
         diagnostic = result.stdout
     assert "became prerelease (read-only)" in diagnostic
     assert "fixture write failed" in diagnostic
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+@pytest.mark.parametrize(("observed_year", "expected"), [(2026, "No Change:"), (0, "Error:")])
+def test_conditional_year_write_reports_a_lost_match(observed_year: int, expected: str) -> None:
+    """Distinguish a newly filled year from a failed write using synthetic Music.app events."""
+    source = (SCRIPTS / UPDATE_PROPERTY).read_text(encoding="utf-8")
+    assert GUARDED_YEAR_SET in source
+    source = source.replace(GUARDED_YEAR_SET, 'error "fixture track no longer matches" number -1731')
+    source = source.replace("set year of trackRef to propValueInt", 'error "unexpected unconditional write" number -10006')
+    source = source.replace("(first track of library playlist 1 whose persistent ID is tID)", '"fixture track"')
+    source = source.replace("cloud status of trackRef", "subscription")
+    source = source.replace("(year of trackRef) as string", '"0"')
+    source = source.replace("set observedYear to year of trackRef", f"set observedYear to {observed_year}")
+    assert OSASCRIPT is not None
+    result = subprocess.run(
+        [OSASCRIPT, "-", "0123456789ABCDEF", "year", "2027", "only-if-empty"],
+        input=_use_music_terms(source),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.stdout.startswith(expected)
 
 
 @pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")

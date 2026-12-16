@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import re
 import urllib.parse
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from core.analytics_decorator import track_instance_method
 from core.models.normalization import normalize_for_matching, search_names
+from core.models.release_record import has_released_year
 from core.models.script_detection import ScriptType, detect_primary_script
 
 from .api_base import BaseApiClient, ScoredRelease
@@ -731,6 +733,8 @@ class DiscogsClient(BaseApiClient):
                 master_year = master_years.get(master_id) if master_id else None
                 record = self._build_release_record(album_item, artist, year_str=year, master_year=master_year)
                 record["catalog_artist_id"] = artist_id
+                if not master_id and isinstance(released := detail.get("released"), str):
+                    record["release_date"] = released
                 records.append(record)
         return confirm_catalog_releases(records, artist, album)
 
@@ -762,4 +766,9 @@ class DiscogsClient(BaseApiClient):
         discogs_response = await self._make_discogs_search_request(artist_norm, query_album, artist_orig, album_orig)
         records = await self._process_discogs_results((discogs_response or {}).get("results", []), artist_norm)
         records = [record for record in records if not is_transliterated_artist(record["artist"] or "", artist_norm)]
-        return records or await self._lookup_alias_records(artist_norm, album_norm)
+        today = datetime.now(UTC).date()
+        return (
+            records
+            if any(has_released_year(record, today) for record in records)
+            else await self._lookup_alias_records(artist_norm, album_norm) or records
+        )

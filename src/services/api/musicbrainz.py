@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import re
 import urllib.parse
+from datetime import UTC, datetime
 from typing import Any, TypedDict, cast, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
 from core.models.normalization import search_names
+from core.models.release_record import has_released_year
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.track_models import MBArtist
 
@@ -730,6 +732,7 @@ class MusicBrainzClient(BaseApiClient):
         }
         if rg_first_date := rg_info.get("first-release-date"):
             record["releasegroup_first_date"] = rg_first_date
+            record["release_date"] = rg_first_date
         return record
 
     @staticmethod
@@ -827,7 +830,11 @@ class MusicBrainzClient(BaseApiClient):
             return await self._lookup_alias_records(artist_norm, album_norm)
         records = self._build_release_records(await self._fetch_releases_for_groups(all_release_groups))
         records = [record for record in records if not is_transliterated_artist(record["artist"] or "", artist_norm)]
-        if any(self._normalize_name(record["artist"] or "") == self._normalize_name(artist_norm) for record in records):
+        today = datetime.now(UTC).date()
+        if any(
+            has_released_year(record, today) and self._normalize_name(record["artist"] or "") == self._normalize_name(artist_norm)
+            for record in records
+        ):
             return records
         return await self._lookup_alias_records(artist_norm, album_norm) or records
 

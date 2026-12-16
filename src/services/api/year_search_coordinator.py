@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from core.debug_utils import debug
 from core.models.protocols import YearLookupUnavailableError
+from core.models.release_record import has_released_year
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from services.api.request_executor import ApiRequestError, refreshing_provider_cache
@@ -24,6 +26,7 @@ if TYPE_CHECKING:
 
     from core.models.protocols import CacheServiceProtocol
     from core.models.track_models import AppConfig
+    from core.models.track_models import CachedApiResult
     from services.api.api_base import ScoredRelease
     from services.api.applemusic import AppleMusicClient
     from services.api.discogs import DiscogsClient
@@ -53,13 +56,18 @@ class _ReleaseSource(Protocol):
 # credential: from iTunes (which throttles with 403) or MusicBrainz these statuses are ordinary failures
 _REJECTED_TOKEN = frozenset({401, 403})
 
-# Older iTunes results may come from a lookup of only the first matching artist ID.
-_ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v3"
+# Earlier results from the trusted identity lookups can answer only historical lookups.
+_ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v4"
 _CACHE_SOURCES = {
     "applemusic": _ITUNES_LOOKUP_CACHE,
     "itunes": _ITUNES_LOOKUP_CACHE,
-    "discogs": "discogs-artist-lookup-v1",
-    "musicbrainz": "musicbrainz-artist-lookup-v1",
+    "discogs": "discogs-artist-lookup-v2",
+    "musicbrainz": "musicbrainz-artist-lookup-v2",
+}
+_PREVIOUS_CACHE_SOURCES = {
+    _ITUNES_LOOKUP_CACHE: "itunes-artist-lookup-v3",
+    "discogs-artist-lookup-v2": "discogs-artist-lookup-v1",
+    "musicbrainz-artist-lookup-v2": "musicbrainz-artist-lookup-v1",
 }
 
 
@@ -154,17 +162,21 @@ class YearSearchCoordinator:
         album_script = detect_primary_script(log_album)
         primary_script = artist_script if artist_script != ScriptType.UNKNOWN else album_script
 
+        script_results = None
         if primary_script not in (ScriptType.LATIN, ScriptType.UNKNOWN):
             script_results = await self._try_script_optimized_search(
                 primary_script, artist_norm, album_norm, artist_context, tally=tally, album_title=log_album
             )
-            if script_results:
+            today = datetime.now(UTC).date()
+            if script_results and any(has_released_year(record, today) for record in script_results):
                 return script_results
 
         # Standard API search (all providers concurrently)
         results = await self._execute_standard_api_search(artist_norm, album_norm, artist_context, log_artist, log_album, tally=tally)
         if results:
             return results
+        if script_results:
+            return script_results
 
         # Fallback: try alternative search strategy
         results = await self._try_alternative_search(album_norm, artist_context, log_artist, log_album, tally=tally)
@@ -391,8 +403,7 @@ class YearSearchCoordinator:
             if is_discogs and self._discogs_rejected:
                 # Queued before the token was rejected; sending it now would only be refused again
                 return []
-            refresh = refreshing_provider_cache()
-            cached = None if refresh else await self.cache_service.get_cached_api_result(artist_norm, provider_album, source)
+            cached = None if refreshing_provider_cache() else await self._cached_records(artist_norm, provider_album, source)
             if cached is not None and cached.api_response is not None:
                 records: list[ReleaseRecord] = cached.api_response["records"]
             else:
@@ -408,6 +419,22 @@ class YearSearchCoordinator:
                     raise
                 await self.cache_service.set_cached_api_result(artist_norm, provider_album, source=source, records=records)
         return api_client.score_records(records, artist_norm, provider_album, artist_context)
+
+    async def _cached_records(self, artist: str, album: str, source: str) -> CachedApiResult | None:
+        """Use existing historical records and refresh recent results that lacked full-date evidence."""
+        cached = await self.cache_service.get_cached_api_result(artist, album, source)
+        previous_source = _PREVIOUS_CACHE_SOURCES.get(source)
+        if cached is not None or previous_source is None:
+            return cached
+        previous = await self.cache_service.get_cached_api_result(artist, album, previous_source)
+        records = previous.api_response["records"] if previous is not None and previous.api_response is not None else []
+        current_year = str(datetime.now(UTC).year)
+        if records and all(
+            (year := record.get("year")) is not None and len(year) == 4 and year.isascii() and year.isdecimal() and year < current_year
+            for record in records
+        ):
+            return previous
+        return None
 
     @staticmethod
     def _record_failure(api_name: str, error: BaseException, tally: ProviderTally) -> None:

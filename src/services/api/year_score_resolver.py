@@ -9,10 +9,13 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
+from core.models.release_record import PlannedRelease, parse_release_date
 from core.models.validators import is_valid_year
+from services.api.year_scoring import matches_catalog_release, matches_lookup_release
 
 if TYPE_CHECKING:
     import logging
+    from datetime import date
 
     from services.api.api_base import ScoredRelease
 
@@ -28,6 +31,30 @@ MIN_CONFIDENT_SCORE_THRESHOLD = 85  # Minimum score to consider result confident
 # Constants for ORIGINAL_RELEASE_FIX validation (Issue #72 plausibility)
 # Filter failed API lookups (score 0 or very low) - these are noise, not valid candidates
 MIN_VALID_SCORE_FOR_CANDIDATE = 10
+
+
+def select_planned_release(releases: list[ScoredRelease], album: str, today: date) -> tuple[PlannedRelease | None, int]:
+    """Accept one agreed full date within 12 calendar months for the confirmed original release."""
+    date_scores: dict[date, int] = {}
+    for release in releases:
+        day = parse_release_date(release.get("release_date"))
+        if (
+            day is not None
+            and today < day
+            and release["year"] == str(day.year)
+            and release.get("catalog_artist_id")
+            and (release.get("status") or "").casefold() == "official"
+            and matches_lookup_release(release["title"], album, normalize_editions=False)
+            and matches_catalog_release(release, album)
+            and release["score"] >= MIN_VALID_SCORE_FOR_CANDIDATE
+        ):
+            date_scores[day] = max(int(release["score"]), date_scores.get(day, 0))
+    if len(date_scores) != 1:
+        return None, 0
+    day, score = date_scores.popitem()
+    # A leap-day anniversary falls on February 28 in the following year.
+    anniversary_day = 28 if (today.month, today.day) == (2, 29) else today.day
+    return (PlannedRelease(day), score) if day <= today.replace(year=today.year + 1, day=anniversary_day) else (None, 0)
 
 
 class YearScoreResolver:

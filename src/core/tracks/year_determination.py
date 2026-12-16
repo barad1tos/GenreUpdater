@@ -14,6 +14,7 @@ from core.debug_utils import debug
 from core.logger import PLAIN_TEXT
 from core.models.cache_types import VerificationReason
 from core.models.protocols import YearLookupFailedError
+from core.models.release_record import PlannedRelease
 from core.models.track_status import is_prerelease_status
 from core.models.validators import is_empty_year, is_valid_year
 
@@ -128,9 +129,9 @@ class YearDeterminator:
         # No library hint: for a drifted album the most common year is the change itself, and the score resolver sides with
         # a hint that scores within 90% of the best candidate, which would confirm the change
         answer = await self._query_providers(artist, album, None)
-        return None if answer is None else await self._validate_provider_year(artist, album, album_tracks, answer)
+        return await self._validate_provider_year(artist, album, album_tracks, answer) if isinstance(answer, ProviderAnswer) else None
 
-    async def _query_providers(self, artist: str, album: str, library_year: str | None) -> ProviderAnswer | None:
+    async def _query_providers(self, artist: str, album: str, library_year: str | None) -> ProviderAnswer | PlannedRelease | None:
         """Ask the providers for the album's year.
 
         Returns None when no provider knows the album. A lookup that no provider answered raises
@@ -150,6 +151,8 @@ class YearDeterminator:
             raise YearLookupFailedError(message) from error
         if not year:
             return None
+        if isinstance(year, PlannedRelease):
+            return year
         return ProviderAnswer(year, is_definitive, confidence_score, year_scores)
 
     async def _validate_provider_year(self, artist: str, album: str, album_tracks: list[TrackDict], answer: ProviderAnswer) -> str | None:
@@ -190,7 +193,7 @@ class YearDeterminator:
         album: str,
         album_tracks: list[TrackDict],
         force: bool = False,
-    ) -> str | None:
+    ) -> str | PlannedRelease | None:
         """Determine the album's year.
 
         Order: cached year (fresh, confident) → providers, judged by the fallback rules → majority of the album's
@@ -204,7 +207,7 @@ class YearDeterminator:
             force: If True, bypass the cache and always query the providers
 
         Returns:
-            Year string if found, None otherwise
+            Year string or a confirmed planned release if found, None otherwise
 
         """
         if debug.year:
@@ -216,6 +219,8 @@ class YearDeterminator:
             return cached_year
         library_year = self.consistency_checker.get_most_common_year(album_tracks)
         answer = await self._query_providers(artist, album, library_year)
+        if isinstance(answer, PlannedRelease):
+            return answer
         if answer is None:
             # No provider year (none knows the album, or none scored a usable year): the majority of its tracks is the best year its outliers can get
             majority = self.consistency_checker.get_majority_year(album_tracks)

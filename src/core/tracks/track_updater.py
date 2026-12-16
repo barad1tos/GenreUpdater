@@ -11,8 +11,11 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from core.models.track_models import ChangeLogEntry
-from core.models.track_status import can_edit_metadata
+from core.models.track_status import can_edit_metadata, is_prerelease_status
 from core.models.validators import is_empty_year
+from core.tracks.track_delta import year_text
+from core.tracks.update_executor import FillMissingYear
+from core.tracks.year_utils import album_group_artist
 
 if TYPE_CHECKING:
     import logging
@@ -54,7 +57,7 @@ class TrackUpdater:
         album: str,
         *,
         album_tracks: list[TrackDict],
-        year: str,
+        year: str | FillMissingYear,
         updated_tracks: list[TrackDict],
         changes_log: list[ChangeLogEntry],
         reason: str,
@@ -66,13 +69,28 @@ class TrackUpdater:
             artist: Artist name
             album: Album name
             album_tracks: List of tracks in the album
-            year: Year to set
+            year: Year to set, or a scheduled release whose year can fill blanks
             updated_tracks: List to append updated tracks to
             changes_log: List to append change entries to
             reason: Why the year is written: pipeline, outside_change, lock_restore or recheck (changes_report.csv column)
             before_write: Optional callback to persist candidate changes before writing them
 
         """
+        year_fill = year if isinstance(year, FillMissingYear) else None
+        if isinstance(year, FillMissingYear):
+            blank_ids = {track.id for track in album_tracks if track.id and not year_text(track.year) and can_edit_metadata(track.track_status)}
+            if not blank_ids:
+                return
+            fresh_tracks = await self.track_processor.fetch_tracks_by_ids(sorted(blank_ids))
+            if any(is_prerelease_status(track.track_status) for track in fresh_tracks if track.id in blank_ids):
+                year.saw_prerelease = True
+                return
+            album_tracks = [
+                track
+                for track in fresh_tracks
+                if track.id in blank_ids and not year_text(track.year) and track.album == album and album_group_artist(track) == artist
+            ]
+            year = year.year
         track_ids, tracks_needing_update = self._collect_tracks_for_update(album_tracks, year)
 
         if not track_ids:
@@ -84,9 +102,11 @@ class TrackUpdater:
             )
             return
 
-        if before_write is not None:
+        if before_write is not None and year_fill is None:
             before_write([self._describe_year_change(track, year, artist=artist, album=album, reason=reason) for track in tracks_needing_update])
-        updated_ids, _ = await self._apply_year(tracks_needing_update, year=year, artist=artist, album=album)
+        updated_ids, _ = await self._apply_year(
+            tracks_needing_update, year=year, artist=artist, album=album, year_fill=year_fill, before_write=before_write, reason=reason
+        )
 
         if updated_ids:
             updated = set(updated_ids)
@@ -284,6 +304,9 @@ class TrackUpdater:
         year: str,
         artist: str,
         album: str,
+        year_fill: FillMissingYear | None = None,
+        before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
+        reason: str = "pipeline",
     ) -> tuple[list[str], int]:
         """Write the year to the tracks in concurrent batches.
 
@@ -292,6 +315,9 @@ class TrackUpdater:
             year: Year to set
             artist: Artist name for contextual logging
             album: Album name for contextual logging
+            year_fill: Require Music.app to still report an empty Year and acknowledge any refusal
+            before_write: Journal each conditional request before sending it to Music.app
+            reason: Reason to record in the changes report
 
         Returns:
             The ID of each track updated, once per successful update, and the number of updates that failed
@@ -310,15 +336,19 @@ class TrackUpdater:
             return [], len(tracks)
 
         # Build mapping from track_id to track name for logging
-        track_names: dict[str, str] = {str(track.get("id", "")): str(track.get("name", "")) for track in tracks if track.get("id")}
+        track_by_id = {track.id: track for track in tracks if track.id}
 
         # Process in batches
-        batch_size = self.config.apple_script_concurrency
+        batch_size = 1 if year_fill is not None else self.config.apple_script_concurrency
         updated_ids: list[str] = []
         failed = 0
 
         for i in range(0, len(valid_track_ids), batch_size):
+            if year_fill is not None and year_fill.saw_prerelease:
+                break
             batch = valid_track_ids[i : i + batch_size]
+            if year_fill is not None and before_write is not None:
+                before_write([self._describe_year_change(track_by_id[batch[0]], year, artist=artist, album=album, reason=reason)])
 
             # Create update tasks with retry logic
             tasks: list[Coroutine[Any, Any, bool]] = []
@@ -328,7 +358,8 @@ class TrackUpdater:
                     new_year=year,
                     original_artist=artist,
                     original_album=album,
-                    original_track=track_names.get(track_id),
+                    original_track=track_by_id[track_id].name,
+                    year_fill=year_fill,
                 )
                 tasks.append(task)
 
@@ -372,6 +403,7 @@ class TrackUpdater:
         original_artist: str | None = None,
         original_album: str | None = None,
         original_track: str | None = None,
+        year_fill: FillMissingYear | None = None,
     ) -> bool:
         """Update a track's year with retry logic via DatabaseRetryHandler.
 
@@ -383,6 +415,7 @@ class TrackUpdater:
             original_artist: Artist name for contextual logging
             original_album: Album name for contextual logging
             original_track: Track name for contextual logging
+            year_fill: Require Music.app to still report an empty Year and acknowledge any refusal
 
         Returns:
             True if successful, False otherwise
@@ -390,13 +423,23 @@ class TrackUpdater:
         """
 
         async def _do_update() -> bool:
-            update_success = await self.track_processor.update_track_async(
-                track_id=track_id,
-                new_year=new_year,
-                original_artist=original_artist,
-                original_album=original_album,
-                original_track=original_track,
-            )
+            if year_fill is not None:
+                update_success = await self.track_processor.update_executor.update_track_async(
+                    track_id=track_id,
+                    new_year=new_year,
+                    original_artist=original_artist,
+                    original_album=original_album,
+                    original_track=original_track,
+                    year_fill=year_fill,
+                )
+            else:
+                update_success = await self.track_processor.update_track_async(
+                    track_id=track_id,
+                    new_year=new_year,
+                    original_artist=original_artist,
+                    original_album=original_album,
+                    original_track=original_track,
+                )
             if not update_success:
                 self.console_logger.debug(
                     "Update returned False for track %s (no-change or unsupported)",
@@ -421,6 +464,9 @@ class TrackUpdater:
                 new_year,
             )
             return False
+        finally:
+            if year_fill is not None and track_id in year_fill.refused_ids and year_fill.acknowledge_skip is not None:
+                year_fill.acknowledge_skip(track_id)
 
     @staticmethod
     def _validate_retry_result(result: object, *, track_id: str) -> bool:
