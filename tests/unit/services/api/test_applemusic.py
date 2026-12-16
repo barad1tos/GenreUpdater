@@ -328,6 +328,148 @@ class TestFetchAndScore:
         assert [(record["title"], record["year"]) for record in records] == [("Crystallized - EP", "2025")]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("artist", "catalog_name", "album"),
+        [
+            ("Pianoboy", "Piano\u0431\u043e\u0439", "Вщент Розхристаний Кіт та інші лоуФайні поТвори - EP"),
+            ("Go_A", "Go_\N{CYRILLIC CAPITAL LETTER A}", "Шум - EP"),
+            ("M\u0423\u0420", "\u041c\u0423\u0420", "Ти [Романтика] - EP"),
+        ],
+        ids=["pianoboy", "cyrillic-at-end", "latin-at-start"],
+    )
+    async def test_lookup_confirms_mixed_artist_alias(
+        self,
+        client: AppleMusicClient,
+        mock_api_request_func: AsyncMock,
+        mock_score_func: MagicMock,
+        *,
+        artist: str,
+        catalog_name: str,
+        album: str,
+    ) -> None:
+        """Use a mixed spelling only when the artist ID owns the requested release."""
+        release = {
+            "wrapperType": "collection",
+            "artistId": 337476584,
+            "artistName": catalog_name,
+            "collectionName": album,
+            "collectionType": "Album",
+            "releaseDate": "2027-01-15T08:00:00Z",
+        }
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {"results": [{"artistId": 928455196, "artistName": artist}, {"artistId": 337476584, "artistName": catalog_name}]},
+            {
+                "results": [
+                    {**release, "artistId": 1604072534},
+                    {**release, "artistId": 928455196, "collectionName": "Another album"},
+                    {**release, "collectionName": album.replace(" - EP", " - Single")},
+                    release,
+                ]
+            },
+        ]
+        mock_score_func.return_value = 85.0
+
+        records = await fetch_and_score(client, artist, album, ArtistContext())
+
+        assert mock_api_request_func.await_args_list[-1].kwargs["params"]["id"] == "928455196,337476584"
+        assert [(record["artist"], record["title"], record["year"]) for record in records] == [(catalog_name, album, "2027")]
+        assert mock_score_func.call_args.kwargs["release"]["artist"] == artist
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("second_name", "second_date"),
+        [("Go_A", "2021-01-01T00:00:00Z"), ("Go_\N{CYRILLIC CAPITAL LETTER A}", "")],
+        ids=["exact-homonyms", "mixed-homonyms-without-date"],
+    )
+    async def test_lookup_cannot_confirm_an_alias_shared_by_two_artists(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, *, second_name: str, second_date: str
+    ) -> None:
+        """The same release title under two matching IDs leaves the artist unresolved."""
+        release = {
+            "wrapperType": "collection",
+            "collectionName": "Home - EP",
+            "collectionType": "Album",
+            "releaseDate": "2021-01-01T00:00:00Z",
+        }
+        other = {"artistId": 1, "artistName": second_name}
+        exact = {"artistId": 2, "artistName": "Go_A"}
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {"results": [other, exact]},
+            {
+                "results": [
+                    {**release, **other, "releaseDate": second_date},
+                    {**release, **exact, "releaseDate": "2022-01-01T00:00:00Z"},
+                ]
+            },
+        ]
+        mock_score_func.return_value = 85.0
+
+        assert await fetch_and_score(client, "Go_A", "Home - EP", ArtistContext()) == []
+        mock_score_func.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_lookup_scores_a_catalog_alias_from_the_same_artist_id(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
+    ) -> None:
+        """A verified catalog name can differ by more than its alphabet."""
+        name = "The Artist Formerly Known as Prince"
+        mock_api_request_func.side_effect = [
+            {"results": []},
+            {"results": [{"artistId": 1, "artistName": "Prince"}]},
+            {
+                "results": [
+                    {"wrapperType": "collection", "artistId": 1, "artistName": name, "collectionName": "The Gold Experience", "releaseDate": "1995"}
+                ]
+            },
+        ]
+        mock_score_func.side_effect = lambda *, release, **_options: 85.0 if release["artist"] == "Prince" else 0.0
+
+        records = await fetch_and_score(client, "Prince", "The Gold Experience", ArtistContext())
+
+        assert [(record["artist"], record["year"]) for record in records] == [(name, "1995")]
+
+    @pytest.mark.asyncio
+    async def test_search_retries_artist_name_in_latin_script(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
+    ) -> None:
+        """Try the transliterated query when the original spelling finds no candidate artist."""
+        artist = "Piano\u0431\u043e\u0439"
+        album = "A Cats' EP"
+        catalog_artist = {"artistId": 337476584, "artistName": "Pianoboy"}
+        release = {**catalog_artist, "wrapperType": "collection", "collectionName": album, "releaseDate": "2026-01-15T08:00:00Z"}
+        mock_api_request_func.side_effect = [{"results": []}, {"results": []}, {"results": [catalog_artist]}, {"results": [release]}]
+        mock_score_func.return_value = 85.0
+
+        records = await fetch_and_score(client, artist, album, ArtistContext())
+
+        assert [call.kwargs["params"].get("term") for call in mock_api_request_func.await_args_list] == [
+            f"{artist} {album}",
+            artist,
+            "Pianoboy",
+            None,
+        ]
+        assert [(record["artist"], record["title"]) for record in records] == [("Pianoboy", album)]
+
+    @pytest.mark.asyncio
+    async def test_album_search_cannot_confirm_a_transliterated_artist_without_their_id(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
+    ) -> None:
+        """A name match in the general search still needs the artist lookup's ID evidence."""
+        result = {
+            "wrapperType": "collection",
+            "artistName": "Go_\N{CYRILLIC CAPITAL LETTER A}",
+            "collectionName": "Home - EP",
+            "releaseDate": "2020-01-01T00:00:00Z",
+        }
+        mock_api_request_func.side_effect = [{"results": [result]}, {"results": []}]
+        mock_score_func.return_value = 85.0
+
+        assert await fetch_and_score(client, "Go_A", "Home - EP", ArtistContext()) == []
+        mock_score_func.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_lookup_fallback_no_artist_found(
         self,
         client: AppleMusicClient,
@@ -1301,7 +1443,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_ids("Pink Floyd") == [487143]
+        assert await client._find_artist_ids("Pink Floyd") == {487143: "Pink Floyd"}
 
     @pytest.mark.asyncio
     async def test_ampersand_artist_is_found(self, console_logger: logging.Logger, error_logger: logging.Logger) -> None:
@@ -1314,7 +1456,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_ids("Earth, Wind and Fire") == [1]
+        assert await client._find_artist_ids("Earth, Wind and Fire") == {1: "Earth, Wind & Fire"}
 
     def test_start_year_counts_an_ampersand_artist(self, client: AppleMusicClient) -> None:
         results = [{"artistName": "Earth, Wind & Fire", "releaseDate": "1971-01-01T08:00:00Z"}]

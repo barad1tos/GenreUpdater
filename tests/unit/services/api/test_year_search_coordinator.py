@@ -1114,11 +1114,12 @@ class TestProviderResultCache:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("legacy_title", ["Unrelated album", "Album", None])
-    async def test_lookup_refreshes_old_itunes_misses(self, default_config: AppConfig, legacy_title: str | None) -> None:
+    @pytest.mark.parametrize("source", ["itunes", "itunes-artist-lookup-v2"])
+    async def test_lookup_refreshes_old_itunes_misses(self, default_config: AppConfig, legacy_title: str | None, source: str) -> None:
         """Refresh legacy iTunes answers once when they lack a match, preserving usable and original records."""
         cache = MockCacheService()
         previous = [release_record(title=legacy_title, year="2000", source="itunes")] if legacy_title else []
-        await cache.set_cached_api_result("artist", "album", source="itunes", records=previous)
+        await cache.set_cached_api_result("artist", "album", source=source, records=previous)
         itunes = self.create_client([{"title": "Album", "year": "2025"}])
         itunes.score_records.side_effect = lambda records, *_args: [{**record, "score": 80} for record in records if record["title"] == "Album"]
         coordinator = self.create_coordinator(
@@ -1132,7 +1133,7 @@ class TestProviderResultCache:
         assert [release["year"] for release in first] == (["2000"] if already_matched else ["2025"])
         assert first == second
         assert itunes.fetch_release_records.await_count == (0 if already_matched else 1)
-        legacy = await cache.get_cached_api_result("artist", "album", "itunes")
+        legacy = await cache.get_cached_api_result("artist", "album", source)
         assert legacy is not None
         assert legacy.api_response == {"records": previous}
 
@@ -1142,7 +1143,7 @@ class TestProviderResultCache:
         cache = MockCacheService()
         previous = [release_record(title="Album", year="2000", source="itunes")]
         await cache.set_cached_api_result("artist", "album", source="itunes", records=previous)
-        await cache.set_cached_api_result("artist", "album", source="itunes-artist-lookup-v2", records=[])
+        await cache.set_cached_api_result("artist", "album", source="itunes-artist-lookup-v3", records=[])
         itunes = self.create_client([{"title": "Album", "year": "2025"}])
         coordinator = self.create_coordinator(
             default_config, cache, musicbrainz=self.create_client([]), discogs=self.create_client([]), itunes=itunes

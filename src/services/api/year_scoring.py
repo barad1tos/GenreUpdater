@@ -105,6 +105,14 @@ def _title_key(title: str) -> str:
     return "".join(char for char in folded if char.isalnum())
 
 
+def matches_lookup_release(title: str, album: str) -> bool:
+    """Require equal base titles and compatible release kinds to confirm an artist lookup."""
+    release_title, release_kind = _split_release_kind(title)
+    album_title, album_kind = _split_release_kind(album)
+    album_key = _title_key(album_title)
+    return bool(album_key and album_key == _title_key(release_title) and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict())
+
+
 def _titles_related(release_title: str, album: str) -> bool:
     """Return True when one title contains the other, compared by _title_key.
 

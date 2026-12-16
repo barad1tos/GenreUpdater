@@ -19,9 +19,12 @@ from __future__ import annotations
 from typing import Any, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
+from anyascii import anyascii
+
+from core.models.script_detection import get_all_scripts
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext
+from services.api.year_scoring import ArtistContext, matches_lookup_release
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -137,10 +140,13 @@ class AppleMusicClient(BaseApiClient):
         )
 
         search_results = _results_of(response_data, self.base_url) if response_data is not None else []
-        records = self._build_release_records(search_results, search_term)
+        records = [
+            record
+            for record in self._build_release_records(search_results, search_term)
+            if not self._is_transliterated_artist(record["artist"] or "", artist_norm)
+        ]
         if not self._has_candidate(records, artist_norm, album_norm):
-            lookup_results = await self._try_lookup_fallback(artist_norm, search_term)
-            records.extend(self._build_release_records(lookup_results, search_term))
+            records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
         if not records:
             self.console_logger.info("[itunes] No results found for query: '%s'", search_term)
         return records
@@ -181,9 +187,14 @@ class AppleMusicClient(BaseApiClient):
             Releases with a positive score, in iTunes order
         """
         scored_releases: list[ScoredRelease] = []
+        target = self._normalize_name(artist_norm)
         for record in records:
+            alias = record.get("artist_alias")
+            scoring_record = record
+            if alias and self._normalize_name(alias) == target and matches_lookup_release(record["title"], album_norm):
+                scoring_record = {**record, "artist": alias}
             score = self.score_release_func(
-                release=record, artist_norm=artist_norm, album_norm=album_norm, artist_context=artist_context, source="itunes"
+                release=scoring_record, artist_norm=artist_norm, album_norm=album_norm, artist_context=artist_context, source="itunes"
             )
             if score <= 0:
                 self.console_logger.debug(
@@ -197,14 +208,16 @@ class AppleMusicClient(BaseApiClient):
     async def _try_lookup_fallback(
         self,
         artist_norm: str,
+        album_norm: str,
         search_term: str,
-    ) -> list[dict[str, Any]]:
+    ) -> list[ReleaseRecord]:
         """Try artist lookup when the album search yields no usable candidate.
 
         An artist search or album lookup error propagates to the caller.
 
         Args:
             artist_norm: Normalized artist name
+            album_norm: Album title to confirm artist matches
             search_term: Original search term for logging
 
         Returns:
@@ -215,12 +228,12 @@ class AppleMusicClient(BaseApiClient):
             "[itunes] Search returned no usable candidates for '%s', trying artist lookup fallback",
             search_term,
         )
-        artist_ids = await self._find_artist_ids(artist_norm)
-        if not artist_ids:
+        artists = await self._find_artist_ids(artist_norm)
+        if not artists:
             self.console_logger.debug("[itunes] Could not find an artist ID for '%s', no fallback possible", artist_norm)
             return []
 
-        results = await self._lookup_artist_albums(artist_ids)
+        results = await self._lookup_artist_albums(list(artists))
         if results:
             self.console_logger.info(
                 "[itunes] Lookup fallback found %d albums for artist '%s'",
@@ -228,8 +241,28 @@ class AppleMusicClient(BaseApiClient):
                 artist_norm,
             )
         else:
-            self.console_logger.debug("[itunes] Lookup fallback found no albums for '%s' (artist IDs %s)", artist_norm, artist_ids)
-        return results
+            self.console_logger.debug("[itunes] Lookup fallback found no albums for '%s' (artist IDs %s)", artist_norm, list(artists))
+        return self._confirm_lookup_artist(results, artists, artist_norm, album_norm, search_term)
+
+    def _confirm_lookup_artist(
+        self, results: list[dict[str, Any]], artists: dict[int, str], artist: str, album: str, search_term: str
+    ) -> list[ReleaseRecord]:
+        """Accept alternate names only when one candidate ID owns the matching release."""
+        target = self._normalize_name(artist)
+        confirmed = [result for result in results if isinstance(title := result.get("collectionName"), str) and matches_lookup_release(title, album)]
+        if len({result["artistId"] for result in confirmed}) > 1:
+            self.console_logger.debug("[itunes] Multiple candidate artist IDs have release '%s' for '%s'", album, artist)
+            return []
+        if not confirmed:
+            # Only exact names may use the scorer's broader release-title matching.
+            exact = [result for result in results if self._normalize_name(artists[result["artistId"]]) == target]
+            return self._build_release_records(exact, search_term)
+
+        records = self._build_release_records(confirmed, search_term)
+        for record in records:
+            if self._normalize_name(record["artist"] or "") != target:
+                record["artist_alias"] = artist
+        return records
 
     def _build_release_records(self, results: list[dict[str, Any]], search_term: str) -> list[ReleaseRecord]:
         """Turn iTunes results into release records, skipping results that cannot be read.
@@ -275,7 +308,7 @@ class AppleMusicClient(BaseApiClient):
 
         # iTunes has no label field, so the copyright text stands in for it; the storefront searched is not where
         # the release came from, so it carries no country
-        return {
+        record: ReleaseRecord = {
             "title": collection_name,
             "year": release_year,
             "artist": artist_name,
@@ -287,6 +320,10 @@ class AppleMusicClient(BaseApiClient):
             "source": "itunes",
             "genre": result.get("primaryGenreName", ""),
         }
+        artist_id = result.get("artistId")
+        if type(artist_id) is int and artist_id > 0:
+            record["itunes_artist_id"] = artist_id
+        return record
 
     @track_instance_method("itunes_artist_period")
     async def get_artist_start_year(self, artist_norm: str) -> int | None:
@@ -379,8 +416,8 @@ class AppleMusicClient(BaseApiClient):
 
         return response_data
 
-    async def _find_artist_ids(self, artist_norm: str) -> list[int]:
-        """Find candidate IDs by searching iTunes for an exact normalized artist name.
+    async def _find_artist_ids(self, artist_norm: str) -> dict[int, str]:
+        """Find IDs for exact names and plausible alternate spellings in iTunes.
 
         A failed request or a malformed answer propagates as ApiRequestError.
 
@@ -388,11 +425,20 @@ class AppleMusicClient(BaseApiClient):
             artist_norm: Normalized artist name
 
         Returns:
-            Positive integer IDs for exact name matches in search order, without duplicates
+            Positive artist IDs mapped to their best available name match, in search order
 
         """
+        artists = self._matching_artist_names(await self._search_artist_names(artist_norm), artist_norm)
+        alternate = anyascii(artist_norm)
+        if not artists and alternate and self._is_transliterated_artist(alternate, artist_norm):
+            artists = self._matching_artist_names(await self._search_artist_names(alternate), artist_norm)
+        self.console_logger.debug("[itunes] Found %d candidate artist IDs for '%s'", len(artists), artist_norm)
+        return artists
+
+    async def _search_artist_names(self, term: str) -> list[dict[str, Any]]:
+        """Search iTunes for one spelling of the artist name."""
         params = {
-            "term": artist_norm,
+            "term": term,
             "country": self.country_code,
             "media": "music",
             "entity": "musicArtist",
@@ -409,15 +455,19 @@ class AppleMusicClient(BaseApiClient):
         )
 
         if response_data is None:
-            self.console_logger.debug("[itunes] Artist search returned HTTP 404 for '%s'", artist_norm)
+            self.console_logger.debug("[itunes] Artist search returned HTTP 404 for '%s'", term)
             return []
 
-        results = _results_of(response_data, self.base_url)
-        artist_ids = self._exact_artist_ids(results, artist_norm)
-        self.console_logger.debug("[itunes] Found %d exact artist IDs for '%s'", len(artist_ids), artist_norm)
-        return artist_ids
+        return _results_of(response_data, self.base_url)
 
-    def _exact_artist_ids(self, results: list[dict[str, Any]], artist: str) -> list[int]:
+    def _is_transliterated_artist(self, name: str, artist: str) -> bool:
+        """Check if differing spellings can represent the same name across scripts."""
+        if self._normalize_name(name) == self._normalize_name(artist):
+            return False
+        target = self._normalize_name(anyascii(artist))
+        return bool(target and self._normalize_name(anyascii(name)) == target and len(set(get_all_scripts(name)) | set(get_all_scripts(artist))) > 1)
+
+    def _matching_artist_names(self, results: list[dict[str, Any]], artist: str) -> dict[int, str]:
         """Collect distinct IDs from an iTunes search answer in result order.
 
         Args:
@@ -425,18 +475,20 @@ class AppleMusicClient(BaseApiClient):
             artist: Artist name to match after normalization
 
         Returns:
-            IDs for exact name matches
+            Catalog names by ID, with exact spellings preferred when an ID has more than one name
         """
         target = self._normalize_name(artist)
         if not target:
-            return []
-        artist_ids: dict[int, None] = {}
+            return {}
+        artists: dict[int, str] = {}
         for result in results:
             name = result.get("artistName")
             artist_id = result.get("artistId")
-            if isinstance(name, str) and self._normalize_name(name) == target and type(artist_id) is int and artist_id > 0:
-                artist_ids[artist_id] = None
-        return list(artist_ids)
+            if not isinstance(name, str) or type(artist_id) is not int or artist_id <= 0:
+                continue
+            if self._normalize_name(name) == target or (artist_id not in artists and self._is_transliterated_artist(name, artist)):
+                artists[artist_id] = name
+        return artists
 
     async def _lookup_artist_albums(self, artist_ids: list[int]) -> list[dict[str, Any]]:
         """Look up albums for all matching artist IDs in one request.
@@ -444,7 +496,7 @@ class AppleMusicClient(BaseApiClient):
         A failed request or a malformed answer propagates as ApiRequestError.
 
         Args:
-            artist_ids: iTunes artist IDs from exact name matches
+            artist_ids: iTunes artist IDs from name matches
 
         Returns:
             Albums credited to one of the requested artists
@@ -472,7 +524,11 @@ class AppleMusicClient(BaseApiClient):
 
         # Lookup can include collections credited to another artist, such as a compilation featuring a match.
         results = _results_of(response_data, lookup_url)
-        albums = [result for result in results if result.get("wrapperType") == "collection" and result.get("artistId") in artist_ids]
+        albums = [
+            result
+            for result in results
+            if result.get("wrapperType") == "collection" and type(result.get("artistId")) is int and result.get("artistId") in artist_ids
+        ]
 
         self.console_logger.debug("[itunes] Lookup found %d albums for artist IDs %s", len(albums), artist_ids)
         return albums
