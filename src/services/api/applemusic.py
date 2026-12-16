@@ -226,7 +226,8 @@ class AppleMusicClient(BaseApiClient):
     ) -> list[ReleaseRecord]:
         """Try artist lookup when the album search yields no usable candidate.
 
-        An artist search or album lookup error propagates to the caller.
+        An incomplete artist search can use a confirmed release from the original search. If no release is
+        confirmed, the error propagates so the caller can distinguish an incomplete search from a cache miss.
 
         Args:
             artist_norm: Normalized artist name
@@ -236,12 +237,15 @@ class AppleMusicClient(BaseApiClient):
         Returns:
             List of album results, empty when no matching artist or album was found
 
+        Raises:
+            ApiRequestError: The incomplete lookup could not confirm the release
+
         """
         self.console_logger.debug(
             "[itunes] Search returned no usable candidates for '%s', trying artist lookup fallback",
             search_term,
         )
-        artists = await self._find_artist_ids(artist_norm)
+        artists, alternate_error = await self._find_artist_ids(artist_norm)
         if not artists:
             self.console_logger.debug("[itunes] Could not find an artist ID for '%s', no fallback possible", artist_norm)
             return []
@@ -255,10 +259,18 @@ class AppleMusicClient(BaseApiClient):
             )
         else:
             self.console_logger.debug("[itunes] Lookup fallback found no albums for '%s' (artist IDs %s)", artist_norm, list(artists))
-        return self._confirm_lookup_artist(results, artists, artist_norm, album_norm, search_term)
+        records = self._confirm_lookup_artist(results, artists, artist_norm, album_norm, search_term, allow_related=alternate_error is None)
+        if alternate_error is not None:
+            if not self._has_candidate(records, artist_norm, album_norm):
+                reason = f"alternate search for '{artist_norm}' failed and no release matched '{album_norm}'"
+                raise ApiRequestError(alternate_error.api_name, alternate_error.url, reason, status=alternate_error.status) from alternate_error
+            self.error_logger.warning(
+                "[itunes] Alternate search for '%s' failed, using a confirmed catalog release: %s", artist_norm, alternate_error
+            )
+        return records
 
     def _confirm_lookup_artist(
-        self, results: list[dict[str, Any]], artists: dict[int, str], artist: str, album: str, search_term: str
+        self, results: list[dict[str, Any]], artists: dict[int, str], artist: str, album: str, search_term: str, *, allow_related: bool
     ) -> list[ReleaseRecord]:
         """Require a unique release match and a catalog credit linking the alternate spelling to its artist ID."""
         target = self._normalize_name(artist)
@@ -267,6 +279,7 @@ class AppleMusicClient(BaseApiClient):
             for result in results
             if isinstance(title := result.get("collectionName"), str) and matches_lookup_release(title, album, edition_markers=self.edition_markers)
         ]
+        allow_related = allow_related and " / " not in album
         # A literal title can identify the artist even if a namesake has a similarly titled edition.
         literal = [result for result in confirmed if matches_lookup_release(result["collectionName"], album, normalize_editions=False)]
         identity_matches = literal or confirmed
@@ -275,7 +288,7 @@ class AppleMusicClient(BaseApiClient):
             return []
         if not confirmed:
             # Only exact names may use the scorer's broader release-title matching.
-            if " / " in album:
+            if not allow_related:
                 return []
             exact = [result for result in results if self._normalize_name(artists[result["artistId"]]) == target]
             return self._build_release_records(exact, search_term)
@@ -288,7 +301,7 @@ class AppleMusicClient(BaseApiClient):
         ):
             return []
         # An exact artist may also have dated editions under a longer title.
-        accepted = editions if exact_name and " / " not in album else [result for result in confirmed if result["artistId"] == confirmed_id]
+        accepted = editions if exact_name and allow_related else [result for result in confirmed if result["artistId"] == confirmed_id]
         records = self._build_release_records(accepted, search_term)
         for record in records:
             if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(
@@ -449,26 +462,34 @@ class AppleMusicClient(BaseApiClient):
 
         return response_data
 
-    async def _find_artist_ids(self, artist_norm: str) -> dict[int, str]:
+    async def _find_artist_ids(self, artist_norm: str) -> tuple[dict[int, str], ApiRequestError | None]:
         """Find IDs for exact names and plausible alternate spellings in iTunes.
 
-        A failed request or a malformed answer propagates as ApiRequestError.
+        A failed alternate request is returned with the original matches so they can still be verified.
 
         Args:
             artist_norm: Normalized artist name
 
         Returns:
-            Positive artist IDs mapped to their best available name match, in search order
+            Positive artist IDs mapped to their best available name match, and any alternate request error
+
+        Raises:
+            ApiRequestError: The primary request failed or an alternate request failed without any original matches
 
         """
         results = await self._search_artist_names(artist_norm)
         alternate = anyascii(artist_norm)
         if alternate and self._is_transliterated_artist(alternate, artist_norm):
-            alternate_results = await self._search_artist_names(alternate)
+            try:
+                alternate_results = await self._search_artist_names(alternate)
+            except ApiRequestError as error:
+                if not (original_matches := self._matching_artist_names(results, artist_norm)):
+                    raise
+                return original_matches, error
             results = [*results, *alternate_results]
         artists = self._matching_artist_names(results, artist_norm)
         self.console_logger.debug("[itunes] Found %d candidate artist IDs for '%s'", len(artists), artist_norm)
-        return artists
+        return artists, None
 
     async def _search_artist_names(self, term: str) -> list[dict[str, Any]]:
         """Search iTunes for one spelling of the artist name."""

@@ -547,6 +547,30 @@ class TestFetchAndScore:
         assert mock_api_request_func.await_args_list[-1].kwargs["params"]["id"] == (f"{namesake_id},337476584" if namesake_id else "337476584")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("catalog_title", ["Home - EP", "Home - Single", None], ids=["confirmed", "different-kind", "no-original-id"])
+    async def test_alternate_search_failure_keeps_confirmed_releases(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, catalog_title: str | None
+    ) -> None:
+        """A failed transliteration can leave a verified release or an incomplete search, but cannot produce a cache miss."""
+        name = "Piano\u0431\u043e\u0439"
+        artist = {"artistId": 337476584, "artistName": name}
+        error = ApiRequestError("itunes", client.base_url, "HTTP 503", status=503)
+        answers: list[dict[str, Any] | ApiRequestError] = [{"results": []}, {"results": [artist] if catalog_title else []}, error]
+        if catalog_title:
+            answers.append({"results": [{**artist, "wrapperType": "collection", "collectionName": catalog_title, "releaseDate": "2020"}]})
+        mock_api_request_func.side_effect = answers
+
+        if catalog_title == "Home - EP":
+            records = await fetch_and_score(client, name, "Home - EP", ArtistContext())
+            assert [record["year"] for record in records] == ["2020"]
+        else:
+            with pytest.raises(ApiRequestError) as failure:
+                await client.fetch_release_records(name, "Home - EP")
+            assert failure.value.status == 503
+            assert (failure.value.__cause__ if catalog_title else failure.value) is error
+        assert mock_api_request_func.await_count == len(answers)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("has_exact_credit", [False, True], ids=["unverified-namesake", "unrelated-split"])
     async def test_lookup_requires_both_a_catalog_alias_and_the_full_title(
         self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, has_exact_credit: bool
@@ -1555,7 +1579,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_ids("Pink Floyd") == {487143: "Pink Floyd"}
+        assert await client._find_artist_ids("Pink Floyd") == ({487143: "Pink Floyd"}, None)
 
     @pytest.mark.asyncio
     async def test_ampersand_artist_is_found(self, console_logger: logging.Logger, error_logger: logging.Logger) -> None:
@@ -1568,7 +1592,7 @@ class TestArtistIdMatch:
             analytics=MagicMock(),
         )
 
-        assert await client._find_artist_ids("Earth, Wind and Fire") == {1: "Earth, Wind & Fire"}
+        assert await client._find_artist_ids("Earth, Wind and Fire") == ({1: "Earth, Wind & Fire"}, None)
 
     def test_start_year_counts_an_ampersand_artist(self, client: AppleMusicClient) -> None:
         results = [{"artistName": "Earth, Wind & Fire", "releaseDate": "1971-01-01T08:00:00Z"}]
