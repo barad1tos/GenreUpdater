@@ -14,7 +14,7 @@ import pytest
 from metrics.analytics import Analytics
 from services.api.applemusic import AppleMusicClient
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext, ReleaseScorer
+from services.api.year_scoring import ArtistContext, ReleaseScorer, matches_lookup_release
 from services.cache.api_cache import ApiCacheService
 from tests.mocks.csv_mock import MockAnalytics
 
@@ -66,6 +66,12 @@ def sample_itunes_result() -> dict[str, Any]:
         "copyright": "℗ 1973 Pink Floyd Records",
         "collectionCensoredName": "The Dark Side of the Moon",
     }
+
+
+@pytest.mark.parametrize("catalog_title", ["Home / Else (Deluxe Edition)", "Home / Other (Live)"])
+def test_lookup_match_preserves_meaningful_split_title_parts(catalog_title: str) -> None:
+    """Edition normalization must preserve the other side of a split and non-edition qualifiers."""
+    assert not matches_lookup_release(catalog_title, "Home / Other")
 
 
 class TestInitialization:

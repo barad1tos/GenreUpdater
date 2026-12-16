@@ -1102,7 +1102,18 @@ class TestProviderResultCache:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("artist", ["Go_A", "Go_\N{CYRILLIC CAPITAL LETTER A}"], ids=["standard-search", "script-aware-search"])
-    async def test_itunes_confirms_complete_split_titles_and_caches_them_separately(self, coordinator: YearSearchCoordinator, artist: str) -> None:
+    @pytest.mark.parametrize(
+        ("library_title", "catalog_title"),
+        [
+            ("Home / Other", "Home / Other"),
+            ("Home / Other (Deluxe Edition)", "Home / Other"),
+            ("Home / Other", "Home / Other [Deluxe Edition]"),
+        ],
+        ids=["same-title", "library-edition", "catalog-edition"],
+    )
+    async def test_itunes_confirms_complete_split_titles_and_caches_them_separately(
+        self, coordinator: YearSearchCoordinator, artist: str, library_title: str, catalog_title: str
+    ) -> None:
         """Send the shortened query, but confirm and cache each full library title separately."""
         catalog_name = "Go_\N{CYRILLIC CAPITAL LETTER A}" if artist == "Go_A" else "Go_A"
         credit = {"artistId": 1, "artistName": catalog_name}
@@ -1114,7 +1125,7 @@ class TestProviderResultCache:
                 return {
                     "results": [
                         home,
-                        {**home, "collectionName": "Home / Other", "releaseDate": "2020"},
+                        {**home, "collectionName": catalog_title, "releaseDate": "2020"},
                         {**home, "collectionName": "A different release", "artistName": artist},
                     ]
                 }
@@ -1128,7 +1139,7 @@ class TestProviderResultCache:
         coordinator.applemusic_client = AppleMusicClient(logger, logger, lookup, ReleaseScorer().score_original_release, MockAnalytics())
         coordinator.cache_service = MockCacheService()
 
-        for title, expected_year in (("Home", "2010"), ("Home / Other", "2020")):
+        for title, expected_year in (("Home", "2010"), (library_title, "2020")):
             artist_norm, album_norm = search_names(artist, title)
             for _ in range(2):
                 results = await coordinator.fetch_all_api_results(artist_norm, album_norm, ArtistContext(), artist, title)

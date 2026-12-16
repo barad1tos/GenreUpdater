@@ -30,6 +30,7 @@ from core.models.track_models import ScoringConfig
 _NON_ALPHANUM_PATTERN = r"[^\w\s]"
 _RELEASE_KIND_SUFFIX = re.compile(r"\s[-\u2013\u2014]\s+(album|ep|single)\s*$", re.IGNORECASE)
 _DISCOGS_FORMAT_KIND = re.compile(r"[(,]\s*(album|ep|single)\s*(?=[,)])", re.IGNORECASE)
+_LOOKUP_EDITION_MARKERS = ["deluxe", "remaster", "reissue", "expanded edition", "anniversary edition", "special edition"]
 
 
 class _ReleaseKind(StrEnum):
@@ -107,12 +108,18 @@ def _title_key(title: str) -> str:
 
 def matches_lookup_release(title: str, album: str) -> bool:
     """Require the full base title and compatible release kinds to confirm an artist lookup."""
-    release_title, release_kind = _split_release_kind(title)
-    album_title, album_kind = _split_release_kind(album)
-    # Ordinary scoring accepts either side of a split release, but alias evidence must identify the whole release.
-    album_parts = tuple(_title_key(part) for part in album_title.split(" / "))
-    release_parts = tuple(_title_key(part) for part in release_title.split(" / "))
+    release_parts, release_kind = _lookup_title_parts(title)
+    album_parts, album_kind = _lookup_title_parts(album)
     return all(album_parts) and album_parts == release_parts and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict()
+
+
+def _lookup_title_parts(title: str) -> tuple[tuple[str, ...], _ReleaseKind | None]:
+    """Strip recognized edition labels and keep every split-title component in order."""
+    if " / " in title and ("(" in title or "[" in title):
+        logger = logging.getLogger(__name__)
+        title = remove_parentheses_with_keywords(title, _LOOKUP_EDITION_MARKERS, logger, logger)
+    base_title, kind = _split_release_kind(title)
+    return tuple(_title_key(part) for part in base_title.split(" / ")), kind
 
 
 def _titles_related(release_title: str, album: str) -> bool:
