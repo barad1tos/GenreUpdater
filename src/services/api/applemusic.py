@@ -21,11 +21,11 @@ from typing import Any, TYPE_CHECKING
 from core.analytics_decorator import track_instance_method
 from anyascii import anyascii
 
-from core.models.normalization import search_names
+from core.models.normalization import normalize_split_title, search_names
 from core.models.script_detection import get_all_scripts
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext, matches_lookup_release, normalize_split_title
+from services.api.year_scoring import ArtistContext, matches_lookup_release
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord

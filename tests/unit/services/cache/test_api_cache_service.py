@@ -613,6 +613,23 @@ class TestInvalidationBySearchNames:
     """A track event names the album as the library does; invalidation finds the entries under the names the search used."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("library_artist", "cached_artist"), [("Fire & Water", "Fire and Water"), ("Various Artists", "")], ids=["search-name", "alternative-search"]
+    )
+    async def test_invalidation_includes_full_split_search_keys(self, library_artist: str, cached_artist: str) -> None:
+        """Invalidating a split must reach the cache key used by both iTunes search paths."""
+        config = create_test_app_config(album_type_detection={"soundtrack_patterns": ["soundtrack"], "various_artists_names": ["Various Artists"]})
+        service = TestApiCacheService.create_service(config)
+        source = "itunes-artist-lookup-v3"
+        await service.set_cached_result(cached_artist, "Home / Other", source=source, records=[release_record(year="1975")])
+        await service.set_cached_result(cached_artist, "Different / Split", source=source, records=[release_record(year="1980")])
+
+        await service.invalidate_for_album(library_artist, "Home/ Other")
+
+        assert await service.get_cached_result(cached_artist, "Home / Other", source) is None
+        assert await service.get_cached_result(cached_artist, "Different / Split", source) is not None
+
+    @pytest.mark.asyncio
     async def test_rewritten_names_are_invalidated(self) -> None:
         """An album whose names the search rewrote (&, quotes, a parenthetical edition) is dropped by its library names."""
         service = TestApiCacheService.create_service()

@@ -21,7 +21,7 @@ from enum import StrEnum
 from typing import Any, ClassVar, TypedDict
 
 from core.models.metadata_utils import remove_parentheses_with_keywords
-from core.models.normalization import normalize_for_matching, normalize_search_name
+from core.models.normalization import normalize_for_matching, normalize_search_name, normalize_split_title
 from core.models.script_detection import ScriptType, detect_primary_script
 
 from core.models.track_models import ScoringConfig
@@ -31,7 +31,6 @@ _NON_ALPHANUM_PATTERN = r"[^\w\s]"
 _RELEASE_KIND_SUFFIX = re.compile(r"\s[-\u2013\u2014]\s+(album|ep|single)\s*$", re.IGNORECASE)
 _DISCOGS_FORMAT_KIND = re.compile(r"[(,]\s*(album|ep|single)\s*(?=[,)])", re.IGNORECASE)
 _LOOKUP_EDITION_MARKERS = ["deluxe", "remaster", "reissue", "expanded edition", "anniversary edition", "special edition"]
-_SPACED_SLASH = re.compile(r"(?<=\s)/|/(?=\s)")
 
 
 class _ReleaseKind(StrEnum):
@@ -105,12 +104,6 @@ def _title_key(title: str) -> str:
     """
     folded = unicodedata.normalize("NFKD", normalize_search_name(title.casefold()))
     return "".join(char for char in folded if char.isalnum())
-
-
-def normalize_split_title(title: str) -> str:
-    """Standardize explicitly spaced separators while preserving embedded slashes."""
-    normalized, count = _SPACED_SLASH.subn(" / ", title)
-    return " ".join(normalized.split()) if count else title
 
 
 def matches_lookup_release(title: str, album: str, *, normalize_editions: bool = True) -> bool:

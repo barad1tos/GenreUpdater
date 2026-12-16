@@ -1151,6 +1151,30 @@ class TestProviderResultCache:
         assert sum(call.kwargs["url"].endswith("/lookup") for call in lookup.await_args_list) == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("title", "catalog_title"),
+        [("Split w/ Band", "Split with Band"), ("Split w/Band", "Split with Band"), ("Split W/ Band", "Split with Band"), ("w/ Band", "with Band")],
+    )
+    async def test_itunes_preserves_with_abbreviation_in_a_title(self, coordinator: YearSearchCoordinator, title: str, catalog_title: str) -> None:
+        """A supported abbreviation is normalized before deciding whether a title is a split."""
+
+        async def request(*, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+            """The catalog spells out the abbreviation and only needs the album search."""
+            assert params["term"] == f"Artist {catalog_title}"
+            return {"results": [{"artistName": "Artist", "collectionName": catalog_title, "releaseDate": "2015"}]}
+
+        logger = logging.getLogger("test.itunes.with_abbreviation")
+        lookup = AsyncMock(side_effect=request)
+        coordinator.applemusic_client = AppleMusicClient(logger, logger, lookup, ReleaseScorer().score_original_release, MockAnalytics())
+
+        artist, album = search_names("Artist", title)
+
+        releases = await coordinator.fetch_all_api_results(artist, album, ArtistContext(), "Artist", title)
+
+        assert [release["year"] for release in releases] == ["2015"]
+        lookup.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_one_fetch_is_scored_with_each_context(self, default_config: AppConfig) -> None:
         """A second search of the album reuses the cached records and scores them with its own context."""
         musicbrainz = self.create_client([{"title": "Album", "year": "1999"}])

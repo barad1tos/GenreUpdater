@@ -15,7 +15,7 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from services.api.request_executor import ApiRequestError, refreshing_provider_cache
-from services.api.year_scoring import normalize_split_title
+from core.models.normalization import normalize_split_title
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
