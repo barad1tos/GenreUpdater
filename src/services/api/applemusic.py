@@ -259,7 +259,10 @@ class AppleMusicClient(BaseApiClient):
         """Require a unique release match and a catalog credit linking the alternate spelling to its artist ID."""
         target = self._normalize_name(artist)
         confirmed = [result for result in results if isinstance(title := result.get("collectionName"), str) and matches_lookup_release(title, album)]
-        if len({result["artistId"] for result in confirmed}) > 1:
+        # A literal title can identify the artist even if a namesake has a similarly titled edition.
+        literal = [result for result in confirmed if matches_lookup_release(result["collectionName"], album, normalize_editions=False)]
+        identity_matches = literal or confirmed
+        if len({result["artistId"] for result in identity_matches}) > 1:
             self.console_logger.debug("[itunes] Multiple candidate artist IDs have release '%s' for '%s'", album, artist)
             return []
         if not confirmed:
@@ -269,7 +272,7 @@ class AppleMusicClient(BaseApiClient):
             exact = [result for result in results if self._normalize_name(artists[result["artistId"]]) == target]
             return self._build_release_records(exact, search_term)
 
-        confirmed_id = confirmed[0]["artistId"]
+        confirmed_id = identity_matches[0]["artistId"]
         editions = [result for result in results if result["artistId"] == confirmed_id]
         exact_name = self._normalize_name(artists[confirmed_id]) == target
         if not exact_name and not any(
@@ -277,7 +280,7 @@ class AppleMusicClient(BaseApiClient):
         ):
             return []
         # An exact artist may also have dated editions under a longer title.
-        accepted = editions if exact_name and " / " not in album else confirmed
+        accepted = editions if exact_name and " / " not in album else [result for result in confirmed if result["artistId"] == confirmed_id]
         records = self._build_release_records(accepted, search_term)
         for record in records:
             if self._normalize_name(record["artist"] or "") != target and matches_lookup_release(record["title"], album):

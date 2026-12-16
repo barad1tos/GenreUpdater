@@ -390,17 +390,27 @@ class TestFetchAndScore:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("second_name", "second_date"),
-        [("Go_A", "2021-01-01T00:00:00Z"), ("Go_\N{CYRILLIC CAPITAL LETTER A}", "")],
-        ids=["exact-homonyms", "mixed-homonyms-without-date"],
+        ("second_name", "second_date", "titles"),
+        [
+            ("Go_A", "2021-01-01T00:00:00Z", ("Home - EP", "Home - EP")),
+            ("Go_\N{CYRILLIC CAPITAL LETTER A}", "", ("Home - EP", "Home - EP")),
+            ("Go_A", "2021-01-01T00:00:00Z", ("Home (Deluxe Edition) - EP", "Home (2022 Remaster) - EP")),
+        ],
+        ids=["exact-homonyms", "mixed-homonyms-without-date", "ambiguous-editions"],
     )
     async def test_lookup_cannot_confirm_an_alias_shared_by_two_artists(
-        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock, *, second_name: str, second_date: str
+        self,
+        client: AppleMusicClient,
+        mock_api_request_func: AsyncMock,
+        mock_score_func: MagicMock,
+        *,
+        second_name: str,
+        second_date: str,
+        titles: tuple[str, str],
     ) -> None:
         """The same release title under two matching IDs leaves the artist unresolved."""
         release = {
             "wrapperType": "collection",
-            "collectionName": "Home - EP",
             "collectionType": "Album",
             "releaseDate": "2021-01-01T00:00:00Z",
         }
@@ -411,8 +421,8 @@ class TestFetchAndScore:
             {"results": [other, exact]},
             {
                 "results": [
-                    {**release, **other, "releaseDate": second_date},
-                    {**release, **exact, "releaseDate": "2022-01-01T00:00:00Z"},
+                    {**release, **other, "collectionName": titles[0], "releaseDate": second_date},
+                    {**release, **exact, "collectionName": titles[1], "releaseDate": "2022-01-01T00:00:00Z"},
                 ]
             },
         ]
@@ -442,6 +452,32 @@ class TestFetchAndScore:
         records = await fetch_and_score(client, "Artist", "Home", ArtistContext())
 
         assert [(record["title"], record["year"]) for record in records] == [("Home (Deluxe Edition)", "2020")]
+
+    @pytest.mark.asyncio
+    async def test_lookup_can_confirm_a_catalog_alias_from_a_dated_edition(
+        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, mock_score_func: MagicMock
+    ) -> None:
+        """An alternate name may be confirmed by a dated edition with the correct release kind."""
+        artist = "\u041c\u0423\u0420"
+        catalog_artist = {"artistId": 1, "artistName": "MUR"}
+        edition = {**catalog_artist, "wrapperType": "collection", "collectionName": "Home (Deluxe Edition) - EP", "releaseDate": "2020"}
+        mock_api_request_func.side_effect = [
+            {"results": [edition]},
+            {"results": [catalog_artist]},
+            {"results": [catalog_artist]},
+            {
+                "results": [
+                    {**edition, "artistName": artist, "collectionName": "A different release"},
+                    {**edition, "collectionName": "Home (Deluxe Edition) - Single", "releaseDate": "2010"},
+                    edition,
+                ]
+            },
+        ]
+        mock_score_func.side_effect = lambda *, release, **_options: 85.0 if release["artist"] == artist else 0.0
+
+        records = await fetch_and_score(client, artist, "Home - EP", ArtistContext())
+
+        assert [(record["title"], record["year"]) for record in records] == [("Home (Deluxe Edition) - EP", "2020")]
 
     @pytest.mark.asyncio
     async def test_lookup_scores_a_catalog_alias_from_the_same_artist_id(

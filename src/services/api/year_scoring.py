@@ -106,16 +106,16 @@ def _title_key(title: str) -> str:
     return "".join(char for char in folded if char.isalnum())
 
 
-def matches_lookup_release(title: str, album: str) -> bool:
+def matches_lookup_release(title: str, album: str, *, normalize_editions: bool = True) -> bool:
     """Require the full base title and compatible release kinds to confirm an artist lookup."""
-    release_parts, release_kind = _lookup_title_parts(title)
-    album_parts, album_kind = _lookup_title_parts(album)
+    release_parts, release_kind = _lookup_title_parts(title, normalize_editions=normalize_editions)
+    album_parts, album_kind = _lookup_title_parts(album, normalize_editions=normalize_editions)
     return all(album_parts) and album_parts == release_parts and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict()
 
 
-def _lookup_title_parts(title: str) -> tuple[tuple[str, ...], _ReleaseKind | None]:
+def _lookup_title_parts(title: str, *, normalize_editions: bool) -> tuple[tuple[str, ...], _ReleaseKind | None]:
     """Strip recognized edition labels and keep every split-title component in order."""
-    if " / " in title and ("(" in title or "[" in title):
+    if normalize_editions and ("(" in title or "[" in title):
         logger = logging.getLogger(__name__)
         title = remove_parentheses_with_keywords(title, _LOOKUP_EDITION_MARKERS, logger, logger)
     base_title, kind = _split_release_kind(title)
