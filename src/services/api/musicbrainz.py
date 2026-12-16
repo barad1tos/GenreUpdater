@@ -552,11 +552,14 @@ class MusicBrainzClient(BaseApiClient):
             album_fb, artist_norm, attempt_num=3
         )
 
-    async def _fetch_releases_for_groups(self, release_groups: list[MBApiData]) -> list[tuple[MBApiData | None, MBApiData]]:
+    async def _fetch_releases_for_groups(
+        self, release_groups: list[MBApiData], *, max_groups: int | None = 3
+    ) -> list[tuple[MBApiData | None, MBApiData]]:
         """Fetch releases for given release groups.
 
         Args:
             release_groups: List of release groups
+            max_groups: Limit for ordinary scoring, or None to check all groups for identity confirmation
 
         Returns:
             List of (release_data, group_info) tuples
@@ -566,9 +569,7 @@ class MusicBrainzClient(BaseApiClient):
 
         """
         release_fetch_tasks: list[tuple[Awaitable[MBApiData | None], MBApiData]] = []
-        max_groups_to_process = 3
-
-        for rg_info in release_groups[:max_groups_to_process]:
+        for rg_info in release_groups[:max_groups]:
             rg_id = str(rg_info.get("id") or "")
             if not rg_id:
                 continue
@@ -770,8 +771,11 @@ class MusicBrainzClient(BaseApiClient):
             return []
         groups = [group for group in matched_groups if matches_lookup_release(group.get("title", ""), album)]
         records: list[ReleaseRecord] = []
-        for result, group in await self._fetch_releases_for_groups(groups):
-            for release in (result or {}).get("releases", []):
+        for result, group in await self._fetch_releases_for_groups(groups, max_groups=None):
+            releases = (result or {}).get("releases", [])
+            if result and result.get("release-count", 0) > len(releases):
+                return []
+            for release in releases:
                 release_ids = self._credit_ids(release) & self._credit_ids(group) & candidates.keys()
                 for artist_id in release_ids:
                     release_credits = [credit for credit in release.get("artist-credit", []) if credit.get("artist", {}).get("id") == artist_id]

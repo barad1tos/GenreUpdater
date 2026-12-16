@@ -603,7 +603,19 @@ class TestRecordsAndScoring:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "outcome", ["verified", "reverse", "unverified-reverse", "wrong-id", "ambiguous", "wrong-title", "wrong-kind", "truncated"]
+        "outcome",
+        [
+            "verified",
+            "reverse",
+            "unverified-reverse",
+            "wrong-id",
+            "ambiguous",
+            "late-namesake",
+            "wrong-title",
+            "wrong-kind",
+            "truncated",
+            "release-page",
+        ],
     )
     async def test_confirms_mixed_artist_and_release_by_mbid(self, outcome: str) -> None:
         """An artist alias cannot establish the year of a release credited to a different MBID."""
@@ -624,7 +636,7 @@ class TestRecordsAndScoring:
                 return {
                     "artists": [
                         {"id": wanted, "name": catalog, "aliases": [{"name": artist}]},
-                        {"id": namesake, "name": catalog, "aliases": [{"name": artist}] if outcome == "ambiguous" else []},
+                        {"id": namesake, "name": catalog, "aliases": [{"name": artist}] if outcome in {"ambiguous", "late-namesake"} else []},
                     ]
                 }
             if url.endswith("/release-group/"):
@@ -643,17 +655,21 @@ class TestRecordsAndScoring:
                     }
                     for artist_id in (wanted, namesake)
                 ]
+                if outcome == "late-namesake":
+                    groups[:1] = [{**groups[0], "id": f"{wanted}-{edition}"} for edition in range(3)]
                 return {"count": len(groups) + (outcome == "truncated"), "release-groups": groups}
             group_id = params["release-group"]
+            owner = wanted if group_id.startswith(wanted) and outcome != "wrong-id" else namesake
             return {
+                "release-count": 2 if outcome == "release-page" else 1,
                 "releases": [
                     {
                         "id": f"release-{group_id}",
                         "title": "Other" if outcome == "wrong-title" else "Home",
-                        "artist-credit": credit(namesake if outcome == "wrong-id" else group_id),
+                        "artist-credit": credit(owner),
                         "date": "2020-01-01",
                     }
-                ]
+                ],
             }
 
         scorer = MagicMock(return_value=100) if outcome == "unverified-reverse" else MagicMock(side_effect=ReleaseScorer().score_original_release)
