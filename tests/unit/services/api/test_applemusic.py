@@ -547,9 +547,19 @@ class TestFetchAndScore:
         assert mock_api_request_func.await_args_list[-1].kwargs["params"]["id"] == (f"{namesake_id},337476584" if namesake_id else "337476584")
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("catalog_title", ["Home - EP", "Home - Single", None], ids=["confirmed", "different-kind", "no-original-id"])
+    @pytest.mark.parametrize(
+        ("catalog_title", "catalog_alias"),
+        [("Home - EP", False), ("Home - EP", True), ("Home - Single", False), (None, False)],
+        ids=["confirmed", "confirmed-alias", "different-kind", "no-original-id"],
+    )
     async def test_alternate_search_failure_keeps_confirmed_releases(
-        self, client: AppleMusicClient, mock_api_request_func: AsyncMock, catalog_title: str | None
+        self,
+        client: AppleMusicClient,
+        mock_api_request_func: AsyncMock,
+        mock_score_func: MagicMock,
+        catalog_title: str | None,
+        *,
+        catalog_alias: bool,
     ) -> None:
         """A failed transliteration can leave a verified release or an incomplete search, but cannot produce a cache miss."""
         name = "Piano\u0431\u043e\u0439"
@@ -557,8 +567,10 @@ class TestFetchAndScore:
         error = ApiRequestError("itunes", client.base_url, "HTTP 503", status=503)
         answers: list[dict[str, Any] | ApiRequestError] = [{"results": []}, {"results": [artist] if catalog_title else []}, error]
         if catalog_title:
-            answers.append({"results": [{**artist, "wrapperType": "collection", "collectionName": catalog_title, "releaseDate": "2020"}]})
+            collection = {**artist, "wrapperType": "collection", "collectionName": catalog_title, "releaseDate": "2020"}
+            answers.append({"results": [{**collection, "artistName": "Pianoboy"} if catalog_alias else collection]})
         mock_api_request_func.side_effect = answers
+        mock_score_func.side_effect = lambda *, release, **_options: 85.0 if release["artist"] == name else 0.0
 
         if catalog_title == "Home - EP":
             records = await fetch_and_score(client, name, "Home - EP", ArtistContext())

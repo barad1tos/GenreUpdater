@@ -261,7 +261,7 @@ class AppleMusicClient(BaseApiClient):
             self.console_logger.debug("[itunes] Lookup fallback found no albums for '%s' (artist IDs %s)", artist_norm, list(artists))
         records = self._confirm_lookup_artist(results, artists, artist_norm, album_norm, search_term, allow_related=alternate_error is None)
         if alternate_error is not None:
-            if not self._has_candidate(records, artist_norm, album_norm):
+            if not self.score_records(records, artist_norm, album_norm, ArtistContext()):
                 reason = f"alternate search for '{artist_norm}' failed and no release matched '{album_norm}'"
                 raise ApiRequestError(alternate_error.api_name, alternate_error.url, reason, status=alternate_error.status) from alternate_error
             self.error_logger.warning(
