@@ -15,6 +15,7 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from services.api.request_executor import ApiRequestError, refreshing_provider_cache
+from services.api.year_scoring import normalize_split_title
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -378,7 +379,8 @@ class YearSearchCoordinator:
         """
         source = _CACHE_SOURCES.get(api_name, api_name)
         # The two sides of a split share a search term but must not share iTunes release results.
-        provider_album = album_title if source == _ITUNES_LOOKUP_CACHE and " / " in album_title else album_norm
+        split_title = normalize_split_title(album_title) if source == _ITUNES_LOOKUP_CACHE else ""
+        provider_album = split_title if " / " in split_title else album_norm
         is_discogs = api_client is self.discogs_client
         async with self._api_semaphore:
             if is_discogs and self._discogs_rejected:
@@ -483,7 +485,7 @@ class YearSearchCoordinator:
             alt_album_norm,
             artist_context,
             alt_artist or log_artist,
-            log_album if " / " in log_album else alt_album or log_album,
+            log_album if " / " in normalize_split_title(log_album) else alt_album or log_album,
             tally=tally,
         )
 

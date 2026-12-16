@@ -25,7 +25,7 @@ from core.models.normalization import search_names
 from core.models.script_detection import get_all_scripts
 from services.api.api_base import BaseApiClient, ScoredRelease
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext, matches_lookup_release
+from services.api.year_scoring import ArtistContext, matches_lookup_release, normalize_split_title
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -124,6 +124,7 @@ class AppleMusicClient(BaseApiClient):
 
         """
         # iTunes Search works best with "artist album"; aiohttp encodes the parameters
+        album_norm = normalize_split_title(album_norm)
         split_release = " / " in album_norm
         query_title = search_names(artist_norm, album_norm)[1] if split_release else album_norm
         search_term = f"{artist_norm} {query_title}".strip()

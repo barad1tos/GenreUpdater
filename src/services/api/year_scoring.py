@@ -31,6 +31,7 @@ _NON_ALPHANUM_PATTERN = r"[^\w\s]"
 _RELEASE_KIND_SUFFIX = re.compile(r"\s[-\u2013\u2014]\s+(album|ep|single)\s*$", re.IGNORECASE)
 _DISCOGS_FORMAT_KIND = re.compile(r"[(,]\s*(album|ep|single)\s*(?=[,)])", re.IGNORECASE)
 _LOOKUP_EDITION_MARKERS = ["deluxe", "remaster", "reissue", "expanded edition", "anniversary edition", "special edition"]
+_SPACED_SLASH = re.compile(r"(?<=\s)/|/(?=\s)")
 
 
 class _ReleaseKind(StrEnum):
@@ -106,20 +107,28 @@ def _title_key(title: str) -> str:
     return "".join(char for char in folded if char.isalnum())
 
 
+def normalize_split_title(title: str) -> str:
+    """Standardize explicitly spaced separators while preserving embedded slashes."""
+    normalized, count = _SPACED_SLASH.subn(" / ", title)
+    return " ".join(normalized.split()) if count else title
+
+
 def matches_lookup_release(title: str, album: str, *, normalize_editions: bool = True) -> bool:
     """Require the full base title and compatible release kinds to confirm an artist lookup."""
-    release_parts, release_kind = _lookup_title_parts(title, normalize_editions=normalize_editions)
-    album_parts, album_kind = _lookup_title_parts(album, normalize_editions=normalize_editions)
+    release_title, release_kind = _lookup_title(title, normalize_editions=normalize_editions)
+    album_title, album_kind = _lookup_title(album, normalize_editions=normalize_editions)
+    split = _SPACED_SLASH.search(album_title) or _SPACED_SLASH.search(release_title)
+    album_parts = tuple(_title_key(part) for part in (album_title.split("/") if split else [album_title]))
+    release_parts = tuple(_title_key(part) for part in (release_title.split("/") if split else [release_title]))
     return all(album_parts) and album_parts == release_parts and not _ReleaseMatch(album_kind, release_kind, False).has_kind_conflict()
 
 
-def _lookup_title_parts(title: str, *, normalize_editions: bool) -> tuple[tuple[str, ...], _ReleaseKind | None]:
-    """Strip recognized edition labels and keep every split-title component in order."""
+def _lookup_title(title: str, *, normalize_editions: bool) -> tuple[str, _ReleaseKind | None]:
+    """Remove format metadata and, when requested, recognized edition labels."""
     if normalize_editions and ("(" in title or "[" in title):
         logger = logging.getLogger(__name__)
         title = remove_parentheses_with_keywords(title, _LOOKUP_EDITION_MARKERS, logger, logger)
-    base_title, kind = _split_release_kind(title)
-    return tuple(_title_key(part) for part in base_title.split(" / ")), kind
+    return _split_release_kind(title)
 
 
 def _titles_related(release_title: str, album: str) -> bool:

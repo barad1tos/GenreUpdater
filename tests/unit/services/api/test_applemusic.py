@@ -74,6 +74,13 @@ def test_lookup_match_preserves_meaningful_split_title_parts(catalog_title: str)
     assert not matches_lookup_release(catalog_title, "Home / Other")
 
 
+def test_lookup_matches_a_split_with_an_embedded_slash() -> None:
+    """A separator with different spacing must preserve a slash within a component's name."""
+    assert matches_lookup_release("24/7/Other", "24/7 / Other")
+    assert not matches_lookup_release("24/7/Else", "24/7 / Other")
+    assert matches_lookup_release("24/7", "24 7")
+
+
 class TestInitialization:
     """Tests for AppleMusicClient initialization."""
 

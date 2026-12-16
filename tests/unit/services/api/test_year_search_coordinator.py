@@ -1108,8 +1108,11 @@ class TestProviderResultCache:
             ("Home / Other", "Home / Other"),
             ("Home / Other (Deluxe Edition)", "Home / Other"),
             ("Home / Other", "Home / Other [Deluxe Edition]"),
+            ("Home / Other", "Home/Other"),
+            ("Home / Other", "Home /Other"),
+            ("Home/ Other", "Home / Other"),
         ],
-        ids=["same-title", "library-edition", "catalog-edition"],
+        ids=["same-title", "library-edition", "catalog-edition", "catalog-tight-slash", "catalog-left-space", "library-right-space"],
     )
     async def test_itunes_confirms_complete_split_titles_and_caches_them_separately(
         self, coordinator: YearSearchCoordinator, artist: str, library_title: str, catalog_title: str
