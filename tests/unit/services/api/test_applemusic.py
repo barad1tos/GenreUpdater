@@ -68,6 +68,43 @@ def sample_itunes_result() -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("defect", ["", "different_collection", "missing_track", "wrong_credit"])
+async def test_catalog_release_requires_unambiguous_identity(client: AppleMusicClient, mock_api_request_func: AsyncMock, defect: str) -> None:
+    """Use the regional collection by ID only when both searches agree and its songs are complete."""
+    artist = "Small Depo & DK Energetyk"
+    titles = "Друже", "Друже - EP"
+    collection: dict[str, Any] = {
+        "wrapperType": "collection",
+        "collectionId": 6838291582,
+        "collectionName": titles[1],
+        "artistName": artist,
+        "releaseDate": "2020-12-04T08:00:00Z",
+        "trackCount": 2,
+    }
+    other = collection | {"collectionId": 111} if defect == "different_collection" else collection
+    lookup_collection = collection | {"artistName": "Another Artist"} if defect == "wrong_credit" else collection
+    songs = [
+        {"wrapperType": "track", "collectionId": collection["collectionId"], "trackId": track_id, "trackName": name}
+        for track_id, name in enumerate(("Хто ти", "Друг"), start=1)
+    ]
+    if defect == "missing_track":
+        songs.pop()
+    mock_api_request_func.side_effect = [
+        {"results": []},
+        {"results": [collection]},
+        {"results": [other]},
+        {"results": [lookup_collection, *songs]},
+    ]
+
+    result = await client.get_catalog_release(artist, titles)
+
+    assert result == (None if defect else (6838291582, "2020", ("Хто ти", "Друг")))
+    calls = [request.kwargs["params"] for request in mock_api_request_func.await_args_list]
+    assert [params["country"] for params in calls] == (["US", "UA", "UA"] if defect == "different_collection" else ["US", "UA", "UA", "UA"])
+    if not defect:
+        assert calls[-1]["id"] == "6838291582"
+
+
 @pytest.mark.parametrize("catalog_title", ["Home / Else (Deluxe Edition)", "Home / Other (Live)"])
 def test_lookup_match_preserves_meaningful_split_title_parts(catalog_title: str) -> None:
     """Edition normalization must preserve the other side of a split and non-edition qualifiers."""

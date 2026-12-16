@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -19,9 +20,11 @@ from app.track_cleaning import TrackCleaningService
 from app.year_update import YearUpdateService
 from core.apple_script_names import NOTIFY_YEAR_CHANGES
 from core.logger import LogFormat, get_full_log_path
-from core.models.cache_types import SNAPSHOT_VERSION
+from core.models.cache_types import SNAPSHOT_VERSION, VerificationReason
 from core.models.metadata_utils import is_music_app_running
-from core.models.track_status import can_edit_metadata, is_prerelease_status
+from core.models.normalization import normalize_for_matching
+from core.models.track_status import can_edit_metadata, is_available_status, is_prerelease_status
+from core.models.validators import is_valid_year
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
 from core.models.release_record import PlannedRelease
 from core.run_tracking import IncrementalRunTracker
@@ -41,6 +44,7 @@ from metrics.change_reports import (
 )
 from metrics.pending_reports import PendingReports
 from services.api.request_executor import refresh_provider_cache
+from services.api.year_scoring import matches_lookup_release
 from services.apple.applescript_executor import inherit_script_lock
 
 if TYPE_CHECKING:
@@ -56,6 +60,49 @@ if TYPE_CHECKING:
 
 NOTIFIED_ALBUMS = 3
 NOTIFY_TIMEOUT_SECONDS = 15
+
+
+def _settled_album(tracks: list[TrackDict], artist: str, titles: tuple[str, str]) -> list[TrackDict]:
+    """Find one current library group whose year agrees with its release dates.
+
+    Args:
+        tracks: Current Music.app tracks for the artist.
+        artist: Exact album artist used in the queue.
+        titles: The two names under consideration.
+    Returns:
+        The matching group with a complete set of distinct persistent IDs, if its year is settled.
+
+    """
+    album_tracks = [track for track in tracks if album_group_artist(track) == artist and track.album in titles]
+    if len({track.album for track in album_tracks}) != 1:
+        return []
+    track_ids = {track.id.strip() for track in album_tracks}
+    if "" in track_ids or len(track_ids) != len(album_tracks):
+        return []
+    year = year_text(album_tracks[0].year)
+    return (
+        album_tracks
+        if is_valid_year(year)
+        and all(is_available_status(track.track_status) and year_text(track.year) == year_text(track.release_year) == year for track in album_tracks)
+        else []
+    )
+
+
+def _same_track_ids(previous: list[TrackDict], current: list[TrackDict], artist: str, previous_title: str) -> bool:
+    """Confirm a renamed album against the snapshot's complete persistent ID set.
+
+    Args:
+        previous: Tracks in the saved snapshot.
+        current: The settled Music.app group.
+        artist: Album artist common to both names.
+        previous_title: The name absent from the current group.
+
+    Returns:
+        Whether every track of the old group belongs to the current group and vice versa.
+
+    """
+    prior_ids = [track.id for track in previous if album_group_artist(track) == artist and track.album == previous_title]
+    return len(prior_ids) == len(current) and set(prior_ids) == {track.id for track in current}
 
 
 class LibraryFetchError(RuntimeError):
@@ -369,6 +416,65 @@ class MusicUpdater:
         )
         return True
 
+    async def _close_pending_aliases(
+        self,
+        entry: PendingAlbumEntry,
+        siblings: list[PendingAlbumEntry],
+    ) -> tuple[tuple[PendingAlbumEntry, PendingAlbumEntry], bool] | None:
+        """Close records for a release whose identity and year are already established.
+
+        Args:
+            entry: The currently selected queue entry.
+            siblings: Other current entries for the same artist eligible for alias matching.
+
+        Returns:
+            The confirmed pair and whether it was removed, or None when the identity is unconfirmed.
+
+        """
+        if not siblings:
+            return None
+        artist = entry.artist
+        previous = await self.deps.library_snapshot_service.load_snapshot() or []
+        tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=True)
+        for sibling in siblings:
+            titles = entry.album, sibling.album
+            if self._skip_locked_pending_album(artist, sibling.album):
+                continue
+            current = _settled_album(tracks, artist, titles)
+            if not current:
+                continue
+            former_title = sibling.album if current[0].album == entry.album else entry.album
+            if _same_track_ids(previous, current, artist, former_title):
+                identity = "matching Music.app persistent IDs"
+            elif matches_lookup_release(*titles, normalize_editions=False):
+                evidence = await self.deps.external_api_service.get_catalog_release(artist, titles)
+                if evidence is None:
+                    continue
+                tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=True)
+                current = _settled_album(tracks, artist, titles)
+                collection_id, catalog_year, names = evidence
+                if (
+                    not current
+                    or year_text(current[0].year) != catalog_year
+                    or Counter(map(normalize_for_matching, names)) != Counter(normalize_for_matching(track.name) for track in current)
+                ):
+                    continue
+                identity = f"iTunes collection {collection_id} and its complete track list"
+            else:
+                continue
+            if any(self._skip_locked_pending_album(artist, title) for title in titles):
+                continue
+            aliases = entry, sibling
+            removed = await self.deps.pending_verification_service.remove_confirmed_aliases(aliases)
+            if removed:
+                self.console_logger.info("Verified pending titles '%s' and '%s' for '%s' using %s", *titles, artist, identity)
+            else:
+                self.console_logger.warning(
+                    "Deferred verified titles '%s' and '%s' for '%s' because the queue update could not be applied", *titles, artist
+                )
+            return aliases, removed
+        return None
+
     async def _pending_release_state(
         self, entry: PendingAlbumEntry, album_rows: list[TrackDict], mode: str
     ) -> Literal["prerelease", "unconfirmed"] | None:
@@ -635,6 +741,13 @@ class MusicUpdater:
         )
 
         verified: list[PendingAlbumEntry] = []
+        aliases_closed: set[PendingAlbumEntry] = set()
+        aliases_deferred: set[PendingAlbumEntry] = set()
+        possible_aliases = (
+            await pending_verification.get_all_pending_albums()
+            if pending_count > 1 and any(e.reason == VerificationReason.NO_YEAR_FOUND for e in albums_to_verify)
+            else []
+        )
         failed_count = 0
         unavailable_count = 0
         deferred_count = 0
@@ -642,9 +755,38 @@ class MusicUpdater:
         wrote_tracks = False
         try:
             for entry in albums_to_verify:
+                if entry in aliases_closed or entry in aliases_deferred:
+                    continue
                 if self._skip_locked_pending_album(entry.artist, entry.album):
                     deferred_count += 1
                     continue
+                if entry.reason == VerificationReason.NO_YEAR_FOUND:
+                    siblings = [
+                        sibling
+                        for sibling in possible_aliases
+                        if sibling.artist == entry.artist
+                        and sibling.album != entry.album
+                        and sibling.reason == VerificationReason.NO_YEAR_FOUND
+                        and sibling not in aliases_closed
+                        and sibling not in aliases_deferred
+                        and sibling not in verified
+                        and (sibling.artist, sibling.album) not in outside_edits
+                    ]
+                    early_pair = schedule is not None and any(schedule.is_early_retry(item) for item in (entry, *siblings))
+                    with refresh_provider_cache() if early_pair else nullcontext():
+                        result = await self._close_pending_aliases(entry, siblings)
+                    if result is not None:
+                        matched, removed = result
+                        if removed:
+                            aliases_closed.update(matched)
+                            if schedule is not None:
+                                for alias in matched:
+                                    if schedule.is_early_retry(alias):
+                                        schedule.finish_early_retry(alias)
+                        else:
+                            aliases_deferred.update(matched)
+                            deferred_count += sum(alias in albums_to_verify for alias in matched)
+                        continue
                 try:
                     refresh_records = schedule is not None and schedule.is_early_retry(entry)
                     refresh_context = refresh_provider_cache() if refresh_records or entry.planned_release_date is not None else nullcontext()
@@ -704,12 +846,12 @@ class MusicUpdater:
             await pending_verification.update_verification_timestamp()
 
         duration = time.time() - start_time
-        if verified or wrote_tracks or (journal is not None and journal.state.confirmed):
+        if verified or aliases_closed or wrote_tracks or (journal is not None and journal.state.confirmed):
             self.console_logger.info(
                 "%s %s | verified: %s failed: %s unavailable: %s %s",
                 LogFormat.label("PENDING"),
                 LogFormat.success("DONE"),
-                LogFormat.success(str(len(verified))),
+                LogFormat.success(str(len(verified) + len(aliases_closed))),
                 LogFormat.dim(str(failed_count)),
                 LogFormat.dim(str(unavailable_count)),
                 LogFormat.duration(duration),

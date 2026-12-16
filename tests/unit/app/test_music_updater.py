@@ -17,6 +17,7 @@ import pytest
 from app.cli import CLI
 from app.music_updater import LibraryFetchError, MusicUpdater
 from app.orchestrator import Orchestrator
+from app.pending_schedule import PendingSchedule
 from core.apple_script_names import NOTIFY_YEAR_CHANGES, UPDATE_PROPERTY
 from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
@@ -28,6 +29,7 @@ from core.tracks.prerelease_handler import waits_for_album_release
 from core.tracks.track_delta import TrackDelta, TrackState
 from metrics import pending_reports
 from metrics.pending_reports import PendingWriteJournal, PendingWriteState
+from services.api.request_executor import refreshing_provider_cache
 from services.apple.applescript_executor import AppleScriptExecutor
 from services.cache.snapshot import LibrarySnapshotService
 from services.pending_verification import PendingVerificationService
@@ -1906,6 +1908,98 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
     assert not await restarted.run_scheduled_pending("changed-search")
     assert list((tmp_path / "csv").glob("changes_pending_*.csv")) == [report]
     cast(AsyncMock, restarted.deps.external_api_service.get_album_year).assert_not_awaited()
+
+
+@pytest.mark.parametrize(("scheduled", "concurrent_edit"), [(True, False), (False, False), (False, True)])
+async def test_pending_ep_aliases_close_after_catalog_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheduled: bool, concurrent_edit: bool
+) -> None:
+    """Close both spellings of a verified EP without recording a Music.app write."""
+    updater = await pending_recovery_updater(tmp_path)
+    queue = updater.deps.pending_verification_service
+    artist = "Small Depo & DK Energetyk"
+    album, catalog_title = "Друже", "Друже - EP"
+    await queue.mark_for_verification(artist, album)
+    await queue.mark_for_verification(artist, catalog_title)
+    track_names = ("Хто ти", "Друг", "Павук", "Жаль")
+    tracks = [
+        TrackDict(
+            id=f"{index:016X}",
+            name=name,
+            artist=artist,
+            album_artist=artist,
+            album=album,
+            year="2026",
+            release_year="2026",
+            track_status="subscription",
+        )
+        for index, name in enumerate(track_names, start=1)
+    ]
+    updater.track_processor.fetch_tracks_async = AsyncMock(return_value=tracks)
+    year_lookup = AsyncMock(return_value=(None, False, 0, {}))
+    monkeypatch.setattr(updater.deps.external_api_service, "get_album_year", year_lookup)
+
+    async def confirm_catalog(*_inputs: object) -> tuple[int, str, tuple[str, ...]]:
+        """Simulate another process changing the sibling while the catalog is in flight."""
+        assert refreshing_provider_cache() is scheduled
+        if concurrent_edit:
+            other = PendingVerificationService(updater.app_config, updater.console_logger, updater.error_logger)
+            await other.initialize()
+            await other.record_recheck(artist, catalog_title)
+        return 6838291582, "2026", track_names
+
+    catalog_lookup = AsyncMock(side_effect=confirm_catalog)
+    monkeypatch.setattr(updater.deps.external_api_service, "get_catalog_release", catalog_lookup, raising=False)
+    updater.year_retriever.write_album_year = AsyncMock()
+
+    if scheduled:
+        active_entries = await queue.get_all_pending_albums()
+        schedule_file = updater.pending_reports.schedule_path
+        schedule_file.parent.mkdir(exist_ok=True)
+        schedule = PendingSchedule.open(schedule_file, "changed-search", active_entries)
+        schedule.finish_early_retry(active_entries[1])
+        await updater.run_scheduled_pending("changed-search")
+    else:
+        await updater.run_verify_pending(_force=True)
+
+    if concurrent_edit:
+        assert await queue.get_attempt_count(artist, album) == 1
+        assert await queue.get_attempt_count(artist, catalog_title) == 2
+    else:
+        assert await queue.get_entry(artist, album) is None
+        assert await queue.get_entry(artist, catalog_title) is None
+    catalog_lookup.assert_awaited_once_with(artist, (album, catalog_title))
+    year_lookup.assert_not_awaited()
+    updater.year_retriever.write_album_year.assert_not_awaited()
+    assert not list((tmp_path / "csv").glob("changes_pending_*.csv"))
+
+
+@pytest.mark.parametrize("different_id", [False, True])
+async def test_pending_album_rename_uses_persistent_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, different_id: bool) -> None:
+    """Reconcile any proven rename while keeping a different recording pending."""
+    updater = await pending_recovery_updater(tmp_path)
+    queue = updater.deps.pending_verification_service
+    artist, old_title, new_title = "Artist", "Original Album", "New Album Name"
+    for title in old_title, new_title:
+        await queue.mark_for_verification(artist, title)
+    old_track = TrackDict(id="0000000000000001", name="Song", artist=artist, album=old_title, year="2020", track_status="subscription")
+    await updater.deps.library_snapshot_service.save_snapshot([old_track])
+    new_track = old_track.copy(album=new_title, release_year="2020", id="0000000000000002" if different_id else old_track.id)
+    updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[new_track])
+    year_lookup = AsyncMock(return_value=(None, False, 0, {}))
+    monkeypatch.setattr(updater.deps.external_api_service, "get_album_year", year_lookup)
+    catalog_lookup = AsyncMock()
+    monkeypatch.setattr(updater.deps.external_api_service, "get_catalog_release", catalog_lookup, raising=False)
+    updater.year_retriever.write_album_year = AsyncMock()
+
+    await updater.run_verify_pending(_force=True)
+
+    assert (await queue.get_entry(artist, old_title) is not None) is different_id
+    assert (await queue.get_entry(artist, new_title) is not None) is different_id
+    assert year_lookup.await_count == (2 if different_id else 0)
+    catalog_lookup.assert_not_awaited()
+    updater.year_retriever.write_album_year.assert_not_awaited()
+    assert not list((tmp_path / "csv").glob("changes_pending_*.csv"))
 
 
 async def test_scheduled_retry_survives_failed_provider_lookup(tmp_path: Path) -> None:
