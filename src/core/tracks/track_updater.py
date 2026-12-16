@@ -102,9 +102,11 @@ class TrackUpdater:
             )
             return
 
-        if before_write is not None:
+        if before_write is not None and year_fill is None:
             before_write([self._describe_year_change(track, year, artist=artist, album=album, reason=reason) for track in tracks_needing_update])
-        updated_ids, _ = await self._apply_year(tracks_needing_update, year=year, artist=artist, album=album, year_fill=year_fill)
+        updated_ids, _ = await self._apply_year(
+            tracks_needing_update, year=year, artist=artist, album=album, year_fill=year_fill, before_write=before_write, reason=reason
+        )
 
         if updated_ids:
             updated = set(updated_ids)
@@ -303,6 +305,8 @@ class TrackUpdater:
         artist: str,
         album: str,
         year_fill: FillMissingYear | None = None,
+        before_write: Callable[[list[ChangeLogEntry]], None] | None = None,
+        reason: str = "pipeline",
     ) -> tuple[list[str], int]:
         """Write the year to the tracks in concurrent batches.
 
@@ -312,6 +316,8 @@ class TrackUpdater:
             artist: Artist name for contextual logging
             album: Album name for contextual logging
             year_fill: Require Music.app to still report an empty Year and acknowledge any refusal
+            before_write: Journal each conditional request before sending it to Music.app
+            reason: Reason to record in the changes report
 
         Returns:
             The ID of each track updated, once per successful update, and the number of updates that failed
@@ -330,15 +336,19 @@ class TrackUpdater:
             return [], len(tracks)
 
         # Build mapping from track_id to track name for logging
-        track_names: dict[str, str] = {str(track.get("id", "")): str(track.get("name", "")) for track in tracks if track.get("id")}
+        track_by_id = {track.id: track for track in tracks if track.id}
 
         # Process in batches
-        batch_size = self.config.apple_script_concurrency
+        batch_size = 1 if year_fill is not None else self.config.apple_script_concurrency
         updated_ids: list[str] = []
         failed = 0
 
         for i in range(0, len(valid_track_ids), batch_size):
+            if year_fill is not None and year_fill.saw_prerelease:
+                break
             batch = valid_track_ids[i : i + batch_size]
+            if year_fill is not None and before_write is not None:
+                before_write([self._describe_year_change(track_by_id[batch[0]], year, artist=artist, album=album, reason=reason)])
 
             # Create update tasks with retry logic
             tasks: list[Coroutine[Any, Any, bool]] = []
@@ -348,7 +358,7 @@ class TrackUpdater:
                     new_year=year,
                     original_artist=artist,
                     original_album=album,
-                    original_track=track_names.get(track_id),
+                    original_track=track_by_id[track_id].name,
                     year_fill=year_fill,
                 )
                 tasks.append(task)
@@ -454,6 +464,9 @@ class TrackUpdater:
                 new_year,
             )
             return False
+        finally:
+            if year_fill is not None and track_id in year_fill.refused_ids and year_fill.acknowledge_skip is not None:
+                year_fill.acknowledge_skip(track_id)
 
     @staticmethod
     def _validate_retry_result(result: object, *, track_id: str) -> bool:

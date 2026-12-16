@@ -78,7 +78,9 @@ class PendingWriteJournal:
         """Acknowledge that Music.app refused a write, leaving other in-flight writes recoverable."""
         prepared = [change for change in self.state.prepared if change.track_id != track_id]
         if len(prepared) != len(self.state.prepared):
-            self._persist(self.state.model_copy(update={"prepared": prepared}))
+            # The acknowledgement is known even if the disk write fails. The current run must not recover it as a write.
+            self.state = self.state.model_copy(update={"prepared": prepared})
+            self._persist(self.state)
 
     def reconcile(self, observed: Mapping[str, TrackState]) -> set[tuple[str, str]]:
         """Confirm in-flight writes whose target year is visible in Music.app."""

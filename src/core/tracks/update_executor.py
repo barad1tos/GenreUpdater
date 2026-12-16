@@ -9,7 +9,7 @@ This module handles track update operations including:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from core.analytics_decorator import track_instance_method
@@ -41,12 +41,12 @@ class FillMissingYear:
     year: str
     acknowledge_skip: Callable[[str], None] | None = None
     saw_prerelease: bool = False
+    refused_ids: set[str] = field(default_factory=set)
 
     def refuse(self, track_id: str, *, prerelease: bool) -> None:
         """Record that Music.app acknowledged the request without writing."""
         self.saw_prerelease |= prerelease
-        if self.acknowledge_skip is not None:
-            self.acknowledge_skip(track_id)
+        self.refused_ids.add(track_id)
 
 
 class TrackUpdateExecutor:
