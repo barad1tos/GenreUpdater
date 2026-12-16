@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from core.logger import LogFormat, ensure_directory, get_full_log_path
-from core.models.normalization import normalize_for_matching, search_names
+from core.models.normalization import normalize_for_matching, normalize_split_title, search_names
 from core.models.release_record import RELEASE_RECORD_REQUIRED_KEYS
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from core.models.track_models import CachedApiResult
@@ -242,14 +242,22 @@ class ApiCacheService:
             album: The album name as the library has it
 
         Returns:
-            The library names, the search names, and the alternative search names when a strategy applies
+            The library and search names, including iTunes split titles and any alternative search names
         """
         search_artist, search_album = search_names(artist, album)
         pairs = {(artist, album), (search_artist, search_album)}
+        split_title = normalize_split_title(album)
+        is_split_release = " / " in split_title
+        if is_split_release:
+            pairs.add((search_artist, split_title))
         alternative = detect_search_strategy(artist, album, self.config)
         if alternative.strategy is not SearchStrategy.NORMAL:
             # The same fallbacks the coordinator uses when it asks under the alternative names
-            pairs.add((alternative.modified_artist or "", alternative.modified_album or search_album))
+            alternative_artist = alternative.modified_artist or ""
+            pairs.add((alternative_artist, alternative.modified_album or search_album))
+            if is_split_release:
+                pairs.add((alternative_artist, split_title))
+                pairs.add((alternative_artist, normalize_split_title(alternative.modified_album or album)))
         return {(normalize_for_matching(pair_artist), normalize_for_matching(pair_album)) for pair_artist, pair_album in pairs}
 
     async def invalidate_all(self) -> None:
@@ -375,9 +383,9 @@ class ApiCacheService:
                     cache_data = json.load(file)
 
                 cache_entries: dict[str, CachedApiResult] = {}
-                for key, item in cache_data.items():
-                    if (cached_result := self._parse_cache_entry(key, item)) is not None:
-                        cache_entries[key] = cached_result
+                for entry_key, item in cache_data.items():
+                    if (cached_result := self._parse_cache_entry(entry_key, item)) is not None:
+                        cache_entries[entry_key] = cached_result
 
                 self.logger.info("Loaded %d API cache entries from %s", len(cache_entries), self.api_cache_file)
                 return cache_entries

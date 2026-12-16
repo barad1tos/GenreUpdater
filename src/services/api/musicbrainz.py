@@ -7,15 +7,25 @@ and scoring music releases from the MusicBrainz database.
 from __future__ import annotations
 
 import asyncio
+import re
 import urllib.parse
 from typing import Any, TypedDict, cast, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
+from core.models.normalization import search_names
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.track_models import MBArtist
 
 from .api_base import BaseApiClient, ScoredRelease
 from .request_executor import ApiRequestError
+from .year_scoring import (
+    artist_search_terms,
+    confirm_catalog_releases,
+    is_transliterated_artist,
+    matches_lookup_release,
+    record_for_alias_scoring,
+    release_lookup_query,
+)
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -30,6 +40,7 @@ MBApiData = dict[str, Any]
 
 # MusicBrainz Web Service v2 base URL
 MUSICBRAINZ_BASE_URL: str = "https://musicbrainz.org/ws/2"
+_MBID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 # MusicBrainz Type Definitions
@@ -541,11 +552,14 @@ class MusicBrainzClient(BaseApiClient):
             album_fb, artist_norm, attempt_num=3
         )
 
-    async def _fetch_releases_for_groups(self, release_groups: list[MBApiData]) -> list[tuple[MBApiData | None, MBApiData]]:
+    async def _fetch_releases_for_groups(
+        self, release_groups: list[MBApiData], *, max_groups: int | None = 3
+    ) -> list[tuple[MBApiData | None, MBApiData]]:
         """Fetch releases for given release groups.
 
         Args:
             release_groups: List of release groups
+            max_groups: Limit for ordinary scoring, or None to check all groups for identity confirmation
 
         Returns:
             List of (release_data, group_info) tuples
@@ -555,9 +569,7 @@ class MusicBrainzClient(BaseApiClient):
 
         """
         release_fetch_tasks: list[tuple[Awaitable[MBApiData | None], MBApiData]] = []
-        max_groups_to_process = 3
-
-        for rg_info in release_groups[:max_groups_to_process]:
+        for rg_info in release_groups[:max_groups]:
             rg_id = str(rg_info.get("id") or "")
             if not rg_id:
                 continue
@@ -649,10 +661,12 @@ class MusicBrainzClient(BaseApiClient):
         """
         scored_releases: list[ScoredRelease] = []
         for record in records:
-            score = self._score_original_release(record, artist_norm, album_norm, artist_context=artist_context, source="musicbrainz")
+            scoring_record = record_for_alias_scoring(record, artist_norm, album_norm)
+            score = self._score_original_release(scoring_record, artist_norm, album_norm, artist_context=artist_context, source="musicbrainz")
             if score > 0:
                 release = {key: value for key, value in record.items() if key != "releasegroup_first_date"}
-                scored_releases.append(cast("ScoredRelease", {**release, "artist": artist_norm, "score": score}))
+                credited_artist = record["artist"] if record.get("artist_alias") else artist_norm
+                scored_releases.append(cast("ScoredRelease", {**release, "artist": credited_artist, "score": score}))
         return sorted(scored_releases, key=lambda scored: scored["score"], reverse=True)
 
     @staticmethod
@@ -718,6 +732,60 @@ class MusicBrainzClient(BaseApiClient):
             record["releasegroup_first_date"] = rg_first_date
         return record
 
+    @staticmethod
+    def _credit_ids(data: MBApiData) -> set[str]:
+        """Read artist MBIDs from the credits of a release or release group."""
+        return {artist_id for credit in data.get("artist-credit", []) if isinstance(artist_id := credit.get("artist", {}).get("id"), str)}
+
+    async def _lookup_alias_records(self, artist: str, album: str) -> list[ReleaseRecord]:
+        """Search for plausible artist MBIDs, then confirm the group and release against catalog credits."""
+        terms = artist_search_terms(artist)
+        artist_url = f"{MUSICBRAINZ_BASE_URL}/artist/"
+        query = " OR ".join(f'"{self._escape_lucene(term)}"' for term in terms)
+        response = await self._make_api_request("musicbrainz", artist_url, params={"query": query, "fmt": "json", "limit": "10"})
+        _require_list(response, "artists", artist_url)
+        artists = (response or {}).get("artists", [])
+        if response and response.get("count", 0) > len(artists):
+            return []
+        target = self._normalize_name(artist)
+        candidates: dict[str, bool] = {}
+        for entry in artists:
+            artist_id = entry.get("id")
+            if not isinstance(artist_id, str) or not _MBID.fullmatch(artist_id):
+                continue
+            names = [entry.get("name"), *(alias.get("name") for alias in entry.get("aliases", []))]
+            exact_name = any(isinstance(name, str) and self._normalize_name(name) == target for name in names)
+            if exact_name or any(isinstance(name, str) and is_transliterated_artist(name, artist) for name in names):
+                candidates[artist_id] = exact_name or candidates.get(artist_id, False)
+        if not candidates:
+            return []
+
+        artist_filter = " OR ".join(f"arid:{artist_id}" for artist_id in candidates)
+        title = self._escape_lucene(release_lookup_query(album))
+        group_url = f"{MUSICBRAINZ_BASE_URL}/release-group/"
+        query = f'({artist_filter}) AND releasegroup:"{title}"'
+        response = await self._make_api_request("musicbrainz", group_url, params={"query": query, "fmt": "json", "limit": "10"})
+        _require_list(response, "release-groups", group_url)
+        matched_groups = (response or {}).get("release-groups", [])
+        if response and response.get("count", 0) > len(matched_groups):
+            return []
+        groups = [group for group in matched_groups if matches_lookup_release(group.get("title", ""), album)]
+        records: list[ReleaseRecord] = []
+        for result, group in await self._fetch_releases_for_groups(groups, max_groups=None):
+            releases = (result or {}).get("releases", [])
+            if result and result.get("release-count", 0) > len(releases):
+                return []
+            for release in releases:
+                release_ids = self._credit_ids(release) & self._credit_ids(group) & candidates.keys()
+                for artist_id in release_ids:
+                    release_credits = [credit for credit in release.get("artist-credit", []) if credit.get("artist", {}).get("id") == artist_id]
+                    if not candidates[artist_id] and not any(self._normalize_name(credit.get("name") or "") == target for credit in release_credits):
+                        continue
+                    record = self._build_release_record(release, group, self._extract_artist_from_credit(release))
+                    record["catalog_artist_id"] = artist_id
+                    records.append(record)
+        return confirm_catalog_releases(records, artist, album)
+
     @track_instance_method("musicbrainz_release_search")
     async def fetch_release_records(
         self,
@@ -748,13 +816,20 @@ class MusicBrainzClient(BaseApiClient):
             album_orig or album_norm,
             album_norm,
         )
-        all_release_groups = await self._perform_primary_search(artist_norm, album_norm) or await self._perform_fallback_searches(
-            artist_norm, album_norm, artist_orig, album_orig
+        if detect_primary_script(artist_norm) == ScriptType.MIXED:
+            return await self._lookup_alias_records(artist_norm, album_norm)
+        query_album = search_names(artist_norm, album_norm)[1] if " / " in album_norm else album_norm
+        all_release_groups = await self._perform_primary_search(artist_norm, query_album) or await self._perform_fallback_searches(
+            artist_norm, query_album, artist_orig, album_orig
         )
         if not all_release_groups:
             self.console_logger.warning("[musicbrainz] All search attempts failed for '%s - %s'.", artist_norm, album_norm)
-            return []
-        return self._build_release_records(await self._fetch_releases_for_groups(all_release_groups))
+            return await self._lookup_alias_records(artist_norm, album_norm)
+        records = self._build_release_records(await self._fetch_releases_for_groups(all_release_groups))
+        records = [record for record in records if not is_transliterated_artist(record["artist"] or "", artist_norm)]
+        if any(self._normalize_name(record["artist"] or "") == self._normalize_name(artist_norm) for record in records):
+            return records
+        return await self._lookup_alias_records(artist_norm, album_norm) or records
 
     @staticmethod
     def _get_format_from_media(media: list[Medium] | list[dict[str, Any]] | None) -> str | None:

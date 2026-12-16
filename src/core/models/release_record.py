@@ -21,11 +21,14 @@ class _RequiredReleaseFields(TypedDict):
 class ReleaseRecord(_RequiredReleaseFields):
     """One provider release as every client hands it to the scorer, and as the provider result cache stores it.
 
-    It holds only what the provider answered: nothing that depends on the artist context, the clock or configuration.
+    It holds provider metadata and evidence from the search that found it, independent of the clock and scoring context.
     """
 
     releasegroup_first_date: NotRequired[str]  # The release group's first date, for the release-group match
     genre: NotRequired[str | None]
+    itunes_artist_id: NotRequired[int]
+    catalog_artist_id: NotRequired[int | str]
+    artist_alias: NotRequired[str]  # Search name verified by catalog artist ID and release
 
 
 RELEASE_RECORD_REQUIRED_KEYS = frozenset(get_type_hints(_RequiredReleaseFields))

@@ -15,6 +15,7 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from services.api.request_executor import ApiRequestError, refreshing_provider_cache
+from core.models.normalization import normalize_split_title
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -53,8 +54,13 @@ class _ReleaseSource(Protocol):
 _REJECTED_TOKEN = frozenset({401, 403})
 
 # Older iTunes results may come from a lookup of only the first matching artist ID.
-_ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v2"
-_CACHE_SOURCES = {"applemusic": _ITUNES_LOOKUP_CACHE, "itunes": _ITUNES_LOOKUP_CACHE}
+_ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v3"
+_CACHE_SOURCES = {
+    "applemusic": _ITUNES_LOOKUP_CACHE,
+    "itunes": _ITUNES_LOOKUP_CACHE,
+    "discogs": "discogs-artist-lookup-v1",
+    "musicbrainz": "musicbrainz-artist-lookup-v1",
+}
 
 
 @dataclass(slots=True)
@@ -149,7 +155,9 @@ class YearSearchCoordinator:
         primary_script = artist_script if artist_script != ScriptType.UNKNOWN else album_script
 
         if primary_script not in (ScriptType.LATIN, ScriptType.UNKNOWN):
-            script_results = await self._try_script_optimized_search(primary_script, artist_norm, album_norm, artist_context, tally=tally)
+            script_results = await self._try_script_optimized_search(
+                primary_script, artist_norm, album_norm, artist_context, tally=tally, album_title=log_album
+            )
             if script_results:
                 return script_results
 
@@ -193,6 +201,7 @@ class YearSearchCoordinator:
         artist_context: ArtistContext,
         *,
         tally: ProviderTally,
+        album_title: str = "",
     ) -> list[ScoredRelease] | None:
         """Try script-optimized API search based on detected script type."""
         if debug.api:
@@ -209,6 +218,7 @@ class YearSearchCoordinator:
             script_type=script_type,
             is_fallback=False,
             tally=tally,
+            album_title=album_title,
         )
         if results:
             return results
@@ -224,6 +234,7 @@ class YearSearchCoordinator:
             script_type=script_type,
             is_fallback=True,
             tally=tally,
+            album_title=album_title,
         )
 
     def _get_script_api_priorities(self, script_type: ScriptType) -> dict[str, list[str]]:
@@ -277,6 +288,7 @@ class YearSearchCoordinator:
         script_type: ScriptType,
         is_fallback: bool,
         tally: ProviderTally,
+        album_title: str = "",
     ) -> list[ScoredRelease] | None:
         """Try a list of API names and return the first successful result."""
         normalized_names = [self._normalize_api_name(name) for name in api_names]
@@ -289,6 +301,7 @@ class YearSearchCoordinator:
                 script_type=script_type,
                 is_fallback=is_fallback,
                 tally=tally,
+                album_title=album_title,
             )
             if results:
                 return results
@@ -304,6 +317,7 @@ class YearSearchCoordinator:
         script_type: ScriptType,
         is_fallback: bool,
         tally: ProviderTally,
+        album_title: str = "",
     ) -> list[ScoredRelease] | None:
         """Try a single API and return results if successful."""
         try:
@@ -315,7 +329,7 @@ class YearSearchCoordinator:
 
             if debug.api:
                 self.console_logger.info("Trying %s for %s text", api_name, script_type.value)
-            results = await self._call_api_with_proper_params(api_client, api_name, artist_norm, album_norm, artist_context)
+            results = await self._call_api_with_proper_params(api_client, api_name, artist_norm, album_norm, artist_context, album_title=album_title)
 
             if results:
                 if debug.api:
@@ -345,12 +359,14 @@ class YearSearchCoordinator:
         artist_norm: str,
         album_norm: str,
         artist_context: ArtistContext,
+        *,
+        album_title: str = "",
     ) -> list[ScoredRelease]:
         """Score one provider's release records for the album, fetching them only when the result cache has none.
 
         The records are cached per provider and album, found ones for good and an empty answer until the negative TTL
-        runs out. A failed fetch stores nothing. Older iTunes answers can still supply candidates if they score for this
-        search. Otherwise the lookup covering all matching artist IDs gets a chance to find the album.
+        runs out. A failed fetch stores nothing. Cache versions refresh results collected before artist IDs and catalog
+        credits were checked together.
 
         Args:
             api_client: The provider client
@@ -358,6 +374,7 @@ class YearSearchCoordinator:
             artist_norm: Normalized artist name
             album_norm: Normalized album name
             artist_context: Region and activity period of the artist, used in scoring
+            album_title: Full library title, used to distinguish split releases
 
         Returns:
             The provider's releases with a positive score
@@ -366,26 +383,21 @@ class YearSearchCoordinator:
             ApiRequestError: The provider could not be asked; nothing is cached for it
         """
         source = _CACHE_SOURCES.get(api_name, api_name)
+        # The two sides of a split can share a search term, but must not share release results.
+        split_title = normalize_split_title(album_title)
+        provider_album = split_title if " / " in split_title else album_norm
         is_discogs = api_client is self.discogs_client
         async with self._api_semaphore:
             if is_discogs and self._discogs_rejected:
                 # Queued before the token was rejected; sending it now would only be refused again
                 return []
             refresh = refreshing_provider_cache()
-            cached = None if refresh else await self.cache_service.get_cached_api_result(artist_norm, album_norm, source)
+            cached = None if refresh else await self.cache_service.get_cached_api_result(artist_norm, provider_album, source)
             if cached is not None and cached.api_response is not None:
                 records: list[ReleaseRecord] = cached.api_response["records"]
             else:
-                if source == _ITUNES_LOOKUP_CACHE and not refresh:
-                    previous = await self.cache_service.get_cached_api_result(artist_norm, album_norm, "itunes")
-                    if (
-                        previous is not None
-                        and previous.api_response is not None
-                        and (scored := api_client.score_records(previous.api_response["records"], artist_norm, album_norm, artist_context))
-                    ):
-                        return scored
                 try:
-                    records = await api_client.fetch_release_records(artist_norm, album_norm)
+                    records = await api_client.fetch_release_records(artist_norm, provider_album)
                 except ApiRequestError as error:
                     # Switch Discogs off here, not when the search ends, so calls queued by other searches are not sent
                     if is_discogs and error.status in _REJECTED_TOKEN and not self._discogs_rejected:
@@ -394,8 +406,8 @@ class YearSearchCoordinator:
                             "discogs rejected the token (HTTP %d); it is not queried again this run, so check discogs_token", error.status
                         )
                     raise
-                await self.cache_service.set_cached_api_result(artist_norm, album_norm, source=source, records=records)
-        return api_client.score_records(records, artist_norm, album_norm, artist_context)
+                await self.cache_service.set_cached_api_result(artist_norm, provider_album, source=source, records=records)
+        return api_client.score_records(records, artist_norm, provider_album, artist_context)
 
     @staticmethod
     def _record_failure(api_name: str, error: BaseException, tally: ProviderTally) -> None:
@@ -434,7 +446,7 @@ class YearSearchCoordinator:
             if api_client := self._get_api_client(api_name):
                 active_api_names.append(api_name)
                 api_tasks.append(
-                    self._call_api_with_proper_params(api_client, api_name, artist_norm, album_norm, artist_context),
+                    self._call_api_with_proper_params(api_client, api_name, artist_norm, album_norm, artist_context, album_title=log_album),
                 )
 
         # Execute all API calls concurrently
@@ -463,6 +475,9 @@ class YearSearchCoordinator:
 
         alt_artist_norm = alt_artist.lower().strip() if alt_artist else ""
         alt_album_norm = alt_album.lower().strip() if alt_album else album_norm
+        lookup_title = alt_album or log_album
+        if " / " in normalize_split_title(log_album) and " / " not in normalize_split_title(lookup_title):
+            lookup_title = log_album
 
         self.console_logger.info(
             "Alternative search: %s - %s -> strategy=%s, query=(%s, %s)",
@@ -478,7 +493,7 @@ class YearSearchCoordinator:
             alt_album_norm,
             artist_context,
             alt_artist or log_artist,
-            alt_album or log_album,
+            lookup_title,
             tally=tally,
         )
 

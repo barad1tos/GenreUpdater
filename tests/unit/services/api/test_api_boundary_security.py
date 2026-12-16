@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from tests.factories import fetch_and_score
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -33,8 +34,13 @@ class TestMusicBrainzInputBoundary:
         error_logger = MagicMock()
         analytics = MagicMock()
 
-        make_api_request_func = AsyncMock()
-        make_api_request_func.return_value = {"release-groups": [], "count": 0}
+        async def request(_source: str, url: str, *, params: dict[str, str]) -> dict[str, Any]:
+            """Answer each catalog endpoint in its real shape for adversarial search inputs."""
+            del params
+            field = "artists" if url.endswith("/artist/") else "release-groups"
+            return {field: [], "count": 0}
+
+        make_api_request_func = AsyncMock(side_effect=request)
 
         score_release_func = MagicMock(return_value=0.0)
 
