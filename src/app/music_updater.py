@@ -630,6 +630,9 @@ class MusicUpdater:
         tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=refresh) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
+        if recorded_day is not None and isinstance(year, str) and year != str(recorded_day.year):
+            self.console_logger.warning("Catalog year %s for '%s - %s' disagrees with its recorded release day %s", year, artist, album, recorded_day)
+            return None
         album_rows = [track for track in tracks if track.album == album and album_group_artist(track) == artist]
         album_tracks = _unique_pending_tracks(album_rows)
         if year and scored_tracklist and not isinstance(year, PlannedRelease):
@@ -760,15 +763,34 @@ class MusicUpdater:
                 return False
             due, _ = await queue.get_verification_batch()
             candidates = schedule.select(entries, due)
-            if not candidates and not recovering:
+            date_checks = queue.prerelease_date_candidates(entries)
+            if not candidates and not date_checks and not recovering:
                 self.console_logger.info("LaunchAgent found no pending albums due for verification")
                 return False
             if not self.pending_reports.retry():
                 return False
             schedule.start_pending()
-            self.console_logger.info("LaunchAgent selected pending verification (%d eligible albums, recovery=%s)", len(candidates), recovering)
-            await self._run_locked_pending(False, descriptor, selection=(candidates, len(entries)), schedule=schedule)
+            self.console_logger.info(
+                "LaunchAgent selected pending verification (%d eligible albums, recovery=%s)", len(set(candidates) | set(date_checks)), recovering
+            )
+            await self._run_locked_pending(False, descriptor, selection=(candidates, len(entries)), schedule=schedule, date_checks=date_checks)
             return True
+
+    async def _confirm_prerelease_dates(self, entries: list[PendingAlbumEntry], outside_edits: set[tuple[str, str]]) -> None:
+        """Look up dates for the pending rows while leaving Music.app untouched."""
+        for entry in entries:
+            if (entry.artist, entry.album) in outside_edits:
+                continue
+            try:
+                with refresh_provider_cache():
+                    planned, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, planned_release_only=True)
+            except YearLookupUnavailableError:
+                # The catalog reports the failure. Keep the original year verification due time and retry date discovery tomorrow.
+                planned = None
+            release_day = planned.release_date if isinstance(planned, PlannedRelease) else None
+            saved = await self.deps.pending_verification_service.record_prerelease_date_check(entry, release_day)
+            if saved and release_day is not None:
+                self.console_logger.info("Scheduled prerelease verification for '%s - %s' on %s", entry.artist, entry.album, release_day.isoformat())
 
     async def run_verify_pending(self, _force: bool = False) -> None:
         """Re-verify albums that are pending year verification.
@@ -793,12 +815,19 @@ class MusicUpdater:
         *,
         selection: tuple[list[PendingAlbumEntry], int] | None = None,
         schedule: PendingSchedule | None = None,
+        date_checks: list[PendingAlbumEntry] | None = None,
     ) -> None:
         """Recover prior writes and run verification under the inherited lock."""
         outside_edits = await self._recover_pending_writes()
         if outside_edits is None:
             msg = "Pending year verification stopped because interrupted writes could not be recovered"
             raise RuntimeError(msg)
+        if date_checks and schedule is not None:
+            await self._confirm_prerelease_dates(date_checks, outside_edits)
+            queue = self.deps.pending_verification_service
+            entries = await queue.get_all_pending_albums()
+            due, _ = await queue.get_verification_batch()
+            selection = schedule.select(entries, due), len(entries)
         with inherit_script_lock(descriptor):
             await self._run_verify_pending(force, self.pending_reports.new_journal(), outside_edits, selection=selection, schedule=schedule)
 

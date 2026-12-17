@@ -66,6 +66,7 @@ if TYPE_CHECKING:
 PENDING_LAST_VERIFY_SUFFIX: str = "_last_verify.txt"
 _LEGACY_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 _UTC_TIMESTAMP_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+_PRERELEASE_DATE_CHECKED_ON = "prerelease_date_checked_on"
 
 
 # Type alias for error callback used in blocking I/O operations
@@ -566,12 +567,16 @@ class PendingVerificationService:
             else:
                 marked_at, attempt_count, deferred_at = now, (existing_entry.attempt_count + 1) if existing_entry else 1, None
 
+            existing_metadata = self._parse_metadata(existing_entry.metadata) if existing_entry else {}
+            refreshed_metadata = metadata_str
+            if checked_on := existing_metadata.get(_PRERELEASE_DATE_CHECKED_ON):
+                refreshed_metadata = json.dumps(metadata_payload | {_PRERELEASE_DATE_CHECKED_ON: checked_on})
             entries[key_hash] = PendingAlbumEntry(
                 timestamp=marked_at,
                 artist=artist.strip(),
                 album=album.strip(),
                 reason=reason_enum,
-                metadata=metadata_str,
+                metadata=refreshed_metadata,
                 attempt_count=attempt_count,
                 deferred_at=deferred_at,
             )
@@ -616,6 +621,52 @@ class PendingVerificationService:
     def get_dry_run_actions(self) -> list[dict[str, object]]:
         """Return queue edits recorded for the dry-run report."""
         return self._dry_run_actions
+
+    def prerelease_date_candidates(self, entries: list[PendingAlbumEntry]) -> list[PendingAlbumEntry]:
+        """Select undated prereleases that have yet to look for a date today.
+
+        Args:
+            entries: The latest pending queue in file order.
+
+        Returns:
+            Undated prerelease entries eligible for a catalogue lookup on this UTC day.
+
+        """
+        today = datetime.now(UTC).date().isoformat()
+        return [
+            entry
+            for entry in entries
+            if entry.reason == VerificationReason.PRERELEASE
+            and entry.planned_release_date is None
+            and self._parse_metadata(entry.metadata).get(_PRERELEASE_DATE_CHECKED_ON) != today
+        ]
+
+    async def record_prerelease_date_check(self, expected_entry: PendingAlbumEntry, release_day: date | None) -> bool:
+        """Save the date lookup in the current queue row while preserving its ordinary verification history.
+
+        Args:
+            expected_entry: The undated prerelease row observed before contacting the catalogs.
+            release_day: A confirmed upcoming date, when the catalogs supplied one.
+
+        Returns:
+            Whether the observed row was still current and the lookup was persisted.
+
+        """
+        key = self._generate_album_key(expected_entry.artist, expected_entry.album)
+        checked_on = datetime.now(UTC).date().isoformat()
+
+        def save_date_check(entries: PendingQueue) -> bool:
+            """Compare the queue row under the same lock that saves the lookup."""
+            if entries.get(key) != expected_entry:
+                return False
+            metadata = self._parse_metadata(expected_entry.metadata)
+            metadata[_PRERELEASE_DATE_CHECKED_ON] = checked_on
+            if release_day is not None:
+                metadata["planned_release_date"] = release_day.isoformat()
+            entries[key] = replace(expected_entry, metadata=json.dumps(metadata))
+            return True
+
+        return await self._apply_pending_change(save_date_check, strict=True, preview_entry_key=key)
 
     async def record_recheck(
         self,
@@ -781,6 +832,9 @@ class PendingVerificationService:
             release_at = datetime.combine(planned_day, datetime.min.time(), tzinfo=UTC)
             if entry.last_check_at < release_at:
                 return release_at
+            if entry.reason == VerificationReason.PRERELEASE and entry.last_check_at.date() == planned_day:
+                # Preview tracks can remain read-only for several hours after the start of release day.
+                return entry.last_check_at + timedelta(hours=1)
         return entry.last_check_at + timedelta(days=interval_days)
 
     async def remove_confirmed_aliases(

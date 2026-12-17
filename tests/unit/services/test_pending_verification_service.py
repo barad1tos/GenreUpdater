@@ -727,6 +727,26 @@ async def test_prerelease_mark_keeps_deferral_until_a_counted_recheck(service: P
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("count_attempt", [False, True])
+async def test_prerelease_deferral_rechecks_later_on_release_day(service: PendingVerificationService, count_attempt: bool) -> None:
+    """Allow a relaunch after a catalog date arrives before Music.app unlocks the tracks."""
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock:
+        clock.now.return_value = datetime(2026, 12, 17, 12, tzinfo=UTC)
+        await service.mark_for_verification("Manntra", "Wild Hunt", VerificationReason.PRERELEASE, metadata={"planned_release_date": "2026-12-25"})
+        clock.now.return_value = datetime(2026, 12, 25, tzinfo=UTC)
+        (entry,), _ = await service.get_verification_batch()
+        await service.record_recheck(entry.artist, entry.album, expected_entry=entry, count_attempt=count_attempt)
+        clock.now.return_value = datetime(2026, 12, 25, minute=59, tzinfo=UTC)
+        assert not (await service.get_verification_batch())[0]
+        clock.now.return_value = datetime(2026, 12, 25, 1, tzinfo=UTC)
+        assert await service.is_verification_needed(entry.artist, entry.album)
+        clock.now.return_value = datetime(2026, 12, 26, minute=5, tzinfo=UTC)
+        await service.record_recheck(entry.artist, entry.album, count_attempt=False)
+        clock.now.return_value = datetime(2026, 12, 26, 2, tzinfo=UTC)
+        assert not await service.is_verification_needed(entry.artist, entry.album)
+
+
+@pytest.mark.asyncio
 async def test_attempt_count_persisted_to_csv(service: PendingVerificationService) -> None:
     """attempt_count should be persisted and loaded from CSV."""
     await service.initialize()

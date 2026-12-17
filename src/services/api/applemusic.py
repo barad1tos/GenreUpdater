@@ -313,7 +313,7 @@ class AppleMusicClient(BaseApiClient):
                 self.error_logger.warning(
                     "[itunes] Storefront %s failed for '%s'; trying the %s artist lookup: %s", storefront, search_term, primary, error
                 )
-                lookup_records = await self._try_lookup_fallback(artist_norm, album_norm, search_term)
+                lookup_records = await self.lookup_artist_releases(artist_norm, album_norm, search_term)
                 confirmed = self._exact_releases(lookup_records, artist_norm, album_norm)
                 if self._has_candidate(confirmed, artist_norm, album_norm):
                     return confirmed
@@ -323,7 +323,7 @@ class AppleMusicClient(BaseApiClient):
                 return exact
             records.extend(record for record in exact if record not in records)
         if not self._has_candidate(records, artist_norm, album_norm):
-            records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
+            records.extend(await self.lookup_artist_releases(artist_norm, album_norm, search_term))
         if not records:
             self.console_logger.info("[itunes] No results found for query: '%s'", search_term)
         return records
@@ -417,13 +417,13 @@ class AppleMusicClient(BaseApiClient):
             scored_releases.append(ScoredRelease(**{**record, "score": score}))
         return scored_releases
 
-    async def _try_lookup_fallback(
+    async def lookup_artist_releases(
         self,
         artist_norm: str,
         album_norm: str,
         search_term: str,
     ) -> list[ReleaseRecord]:
-        """Try artist lookup when the album search yields no usable candidate.
+        """Find releases in the verified artist's catalog.
 
         An incomplete artist search can use a confirmed release from the original search. If no release is
         confirmed, the error propagates so the caller can distinguish an incomplete search from a cache miss.
@@ -441,7 +441,7 @@ class AppleMusicClient(BaseApiClient):
 
         """
         self.console_logger.debug(
-            "[itunes] Search returned no usable candidates for '%s', trying artist lookup fallback",
+            "[itunes] Searching the artist catalog for '%s'",
             search_term,
         )
         artists, alternate_error = await self._find_artist_ids(artist_norm)

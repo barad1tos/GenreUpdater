@@ -304,6 +304,7 @@ class ExternalApiServiceProtocol(Protocol):
         *,
         update_pending: bool = True,
         tracklist: LibraryTracklist = (),
+        planned_release_only: bool = False,
     ) -> YearLookupResult:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
@@ -317,6 +318,7 @@ class ExternalApiServiceProtocol(Protocol):
             current_library_year: Current year in library (optional)
             update_pending: Whether the lookup owns updates to the pending queue
             tracklist: Library tracks or an async reader used for competing years
+            planned_release_only: Confirm a date on or after today without ranking released years or updating the queue.
 
         Returns:
             Tuple of (year_string, is_definitive, confidence_score, year_scores) where:

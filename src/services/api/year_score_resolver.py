@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
+from core.models.normalization import are_names_equal
 from core.models.release_record import PlannedRelease, parse_release_date
 from core.models.validators import is_valid_year
 from services.api.year_scoring import matches_catalog_release, matches_lookup_release
@@ -33,17 +34,18 @@ MIN_CONFIDENT_SCORE_THRESHOLD = 85  # Minimum score to consider result confident
 MIN_VALID_SCORE_FOR_CANDIDATE = 10
 
 
-def select_planned_release(releases: list[ScoredRelease], album: str, today: date) -> tuple[PlannedRelease | None, int]:
-    """Accept one agreed full date within 12 calendar months for the confirmed original release."""
+def select_planned_release(releases: list[ScoredRelease], album: str, today: date, *, date_only: bool = False) -> tuple[PlannedRelease | None, int]:
+    """Accept one agreed date within 12 months. Date discovery requires the complete title and admits today."""
     date_scores: dict[date, int] = {}
     for release in releases:
         day = parse_release_date(release.get("release_date"))
         if (
             day is not None
-            and today < day
+            and (day > today or (date_only and day == today))
             and release["year"] == str(day.year)
             and release.get("catalog_artist_id")
             and (release.get("status") or "").casefold() == "official"
+            and (not date_only or are_names_equal(release["title"], album))
             and matches_lookup_release(release["title"], album, normalize_editions=False)
             and matches_catalog_release(release, album)
             and release["score"] >= MIN_VALID_SCORE_FOR_CANDIDATE

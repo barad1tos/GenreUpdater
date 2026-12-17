@@ -28,6 +28,7 @@ from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
 from core.tracks.prerelease_handler import waits_for_album_release
 from core.tracks.track_delta import TrackDelta, TrackState
+from core.tracks.year_retriever import YearRetriever
 from metrics import pending_reports
 from metrics.pending_reports import PendingWriteJournal, PendingWriteState
 from services.api.request_executor import refreshing_provider_cache
@@ -1884,6 +1885,84 @@ async def test_pending_verification_recovers_after_process_exit(tmp_path: Path, 
     assert await updater.deps.pending_verification_service.get_entry("Artist", "Album") is not None
     cast(AsyncMock, updater.track_processor.update_track_async).assert_not_awaited()
     assert not journal.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["confirmed", "unknown", "unavailable"])
+async def test_manntra_prerelease_date_discovery(tmp_path: Path, outcome: str) -> None:
+    """An undated prerelease gets a read-only lookup before its ordinary verification window."""
+    updater = await pending_recovery_updater(tmp_path)
+    queue = updater.deps.pending_verification_service
+    artist, album = "Manntra", "Wild Hunt"
+    release_day = date(2026, 12, 25)
+    lookup = cast(AsyncMock, updater.deps.external_api_service.get_album_year)
+    lookup.return_value = (PlannedRelease(release_day), True, 90, {"2026": 90}) if outcome == "confirmed" else (None, False, 0, {})
+    if outcome == "unavailable":
+        lookup.side_effect = YearLookupUnavailableError("Catalog unavailable")
+    write = AsyncMock(side_effect=AssertionError("Date discovery must not write Music.app"))
+    with patch("services.pending_verification.datetime", wraps=datetime) as clock, patch.object(YearRetriever, "write_album_year", write):
+        clock.now.return_value = datetime(2026, 12, 14, 11, 15, tzinfo=UTC)
+        await queue.mark_for_verification(artist, album, VerificationReason.PRERELEASE, metadata={"prerelease_count": "8"})
+        initial = await queue.get_entry(artist, album)
+        assert initial is not None
+        clock.now.return_value = datetime(2026, 12, 17, 12, tzinfo=UTC)
+        assert (await queue.get_verification_batch())[0] == []
+
+        assert await updater.run_scheduled_pending("installed-search")
+        await queue.mark_for_verification(artist, album, VerificationReason.PRERELEASE, metadata={"prerelease_count": "8"})
+
+        restarted = await pending_recovery_updater(tmp_path)
+        restarted_queue = restarted.deps.pending_verification_service
+        refreshed = await restarted_queue.get_entry(artist, album)
+        assert refreshed is not None
+        assert refreshed.planned_release_date == (release_day if outcome == "confirmed" else None)
+        assert refreshed.last_check_at == initial.last_check_at
+        assert refreshed.attempt_count == initial.attempt_count
+        assert json.loads(refreshed.metadata)["prerelease_count"] == "8"
+        assert not await restarted.run_scheduled_pending("installed-search")  # Reserved main turn.
+        assert not await restarted.run_scheduled_pending("installed-search")  # No repeated date probe today.
+        if outcome == "confirmed":
+            clock.now.return_value = datetime(2026, 12, 25, tzinfo=UTC)
+            assert (await restarted_queue.get_verification_batch())[0] == [refreshed]
+        else:
+            clock.now.return_value = datetime(2026, 12, 18, 12, tzinfo=UTC)
+            retry_lookup = cast(AsyncMock, restarted.deps.external_api_service.get_album_year)
+            retry_lookup.return_value = (PlannedRelease(release_day), True, 90, {"2026": 90})
+            assert await restarted.run_scheduled_pending("installed-search")
+            recovered = await restarted_queue.get_entry(artist, album)
+            assert recovered is not None
+            assert recovered.planned_release_date == release_day
+
+    write.assert_not_awaited()
+    assert await updater.deps.library_snapshot_service.load_snapshot() is None
+    assert not list((tmp_path / "csv").glob("changes_pending_*.csv"))
+
+
+@pytest.mark.asyncio
+async def test_manntra_rejects_a_year_conflicting_with_its_confirmed_date(tmp_path: Path) -> None:
+    """A stronger score for a past edition cannot fill an available track of the scheduled release."""
+    updater = await pending_recovery_updater(tmp_path)
+    queue = updater.deps.pending_verification_service
+    track = TrackDict(id="0000000000000001", name="Wild Hunt", artist="Manntra", album="Wild Hunt", year="", track_status="purchased")
+    updater.track_processor.fetch_tracks_async = AsyncMock(return_value=[track])
+    lookup = cast(AsyncMock, updater.deps.external_api_service.get_album_year)
+    lookup.return_value = ("2024", True, 95, {"2024": 95})
+    write = AsyncMock(return_value=([track.copy(year="2024")], []))
+    with (
+        patch("services.pending_verification.datetime", wraps=datetime) as clock,
+        patch.object(YearRetriever, "write_album_year", write),
+        patch.object(updater.deps.ap_client, "fetch_all_track_states", return_value={track.id: TrackState("", "purchased")}),
+    ):
+        clock.now.return_value = datetime(2026, 12, 17, 12, tzinfo=UTC)
+        await queue.mark_for_verification(track.artist, track.album, VerificationReason.PRERELEASE, metadata={"planned_release_date": "2026-12-25"})
+        clock.now.return_value = datetime(2026, 12, 25, 8, tzinfo=UTC)
+
+        assert await updater.run_scheduled_pending("installed-search")
+
+    write.assert_not_awaited()
+    entry = await queue.get_entry(track.artist, track.album)
+    assert entry is not None
+    assert entry.planned_release_date == date(2026, 12, 25)
 
 
 @pytest.mark.asyncio
