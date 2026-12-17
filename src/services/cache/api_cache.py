@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,6 +26,7 @@ from core.models.search_strategy import SearchStrategy, detect_search_strategy
 from core.models.track_models import CachedApiResult
 from services.cache.cache_config import CacheContentType, CacheEvent, CacheEventType, EventDrivenCacheManager, SmartCacheConfig
 from services.cache.hash_service import UnifiedHashService
+from services.cache.persistence import save_cache_file
 
 if TYPE_CHECKING:
     from core.models.release_record import ReleaseRecord
@@ -318,19 +318,11 @@ class ApiCacheService:
 
                 cache_data = {key: serialize_model(result) for key, result in self.api_cache.items()}
 
-                # Write a temporary file beside the cache and swap it in, so a write that breaks halfway leaves the
-                # previous file whole: found records are kept for good and live only here
-                with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(self.api_cache_file.parent), suffix=".tmp", delete=False) as tmp_file:
-                    temp_path = Path(tmp_file.name)
-                try:
-                    with temp_path.open("w", encoding="utf-8") as temp_file:
-                        json.dump(cache_data, temp_file, indent=2, ensure_ascii=False)
-                    temp_path.replace(self.api_cache_file)
-                except (OSError, TypeError, ValueError):
-                    temp_path.unlink(missing_ok=True)
-                    raise
-
-                self.logger.info("API cache saved to %s (%d entries)", self.api_cache_file, len(cache_data))
+                contents = json.dumps(cache_data, indent=2, ensure_ascii=False).encode()
+                if save_cache_file(self.api_cache_file, contents):
+                    self.logger.info("API cache saved to %s (%d entries)", self.api_cache_file, len(cache_data))
+                else:
+                    self.logger.debug("API cache unchanged at %s", self.api_cache_file)
 
             except (OSError, TypeError, ValueError) as e:
                 self.logger.exception("Failed to save API cache: %s", e)

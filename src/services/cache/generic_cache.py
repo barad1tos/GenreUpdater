@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import logging
-import tempfile
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -18,6 +17,7 @@ from services.cache.cache_config import CacheContentType, SmartCacheConfig
 from services.cache.hash_service import UnifiedHashService
 from core.logger import LogFormat, ensure_directory, get_full_log_path
 from core.tracks.year_utils import resolve_non_negative_float
+from services.cache.persistence import save_cache_file
 
 if TYPE_CHECKING:
     from core.models.protocols import CacheableKey, CacheableValue
@@ -338,20 +338,20 @@ class GenericCacheService:
                     raise
             return
 
-        def blocking_save() -> None:
-            """Write current cache entries to disk within a worker thread."""
+        def blocking_save() -> bool:
+            """Return whether the worker published changed entries."""
             ensure_directory(str(self.cache_file.parent))
             payload = {
                 key: {"value": self._prepare_value_for_disk(value), "expires_at": expires_at} for key, (value, expires_at) in self.cache.items()
             }
-            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(self.cache_file.parent), delete=False) as tmp_file:
-                json.dump(payload, tmp_file, ensure_ascii=False, indent=2)
-                temp_path = Path(tmp_file.name)
-            temp_path.replace(self.cache_file)
+            contents = json.dumps(payload, ensure_ascii=False, indent=2).encode()
+            return save_cache_file(self.cache_file, contents)
 
         try:
-            await asyncio.to_thread(blocking_save)
-            self.logger.info("Generic cache saved to [cyan]%s[/cyan] (%d entries)", self.cache_file.name, len(self.cache))
+            if await asyncio.to_thread(blocking_save):
+                self.logger.info("Generic cache saved to [cyan]%s[/cyan] (%d entries)", self.cache_file.name, len(self.cache))
+            else:
+                self.logger.debug("Generic cache unchanged at %s", self.cache_file)
         except OSError as e:
             self.logger.exception("Failed to save generic cache to %s: %s", self.cache_file, e)
             raise

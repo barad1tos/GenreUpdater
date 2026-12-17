@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import csv
 import logging
-import os
-import tempfile
 import time
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +15,7 @@ from core.models.cache_types import AlbumCacheEntry
 from core.models.normalization import are_names_equal
 from services.cache.cache_config import CacheContentType, SmartCacheConfig
 from services.cache.hash_service import UnifiedHashService
+from services.cache.persistence import save_cache_file
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -211,9 +210,10 @@ class AlbumCacheService:
                 # Prepare data for CSV
                 items = list(self.album_years_cache.values())
 
-                # Write CSV file
-                self._write_csv_data(str(self.album_years_cache_file), items)
-                self.logger.info("Album cache saved to [cyan]%s[/cyan] (%d entries)", self.album_years_cache_file.name, len(items))
+                if self._write_csv_data(str(self.album_years_cache_file), items):
+                    self.logger.info("Album cache saved to [cyan]%s[/cyan] (%d entries)", self.album_years_cache_file.name, len(items))
+                else:
+                    self.logger.debug("Album cache unchanged at %s", self.album_years_cache_file)
 
             except (OSError, UnicodeError) as e:
                 self.logger.exception("Failed to save album cache: %s", e)
@@ -343,56 +343,24 @@ class AlbumCacheService:
             self.logger.warning("Error processing CSV row %s: %s", row, e)
 
     @staticmethod
-    def _write_csv_data(file_path: str, items: list[AlbumCacheEntry]) -> None:
-        """Write album data to CSV file atomically.
-
-        Uses a temporary file and atomic replace to prevent data loss
-        if the write operation fails mid-way.
+    def _write_csv_data(file_path: str, items: list[AlbumCacheEntry]) -> bool:
+        """Write changed CSV contents atomically.
 
         Args:
             file_path: Path to CSV file
             items: List of AlbumCacheEntry objects
 
-        Raises:
-            BaseException: Re-raised when opening the temp file descriptor fails,
-                after closing the descriptor to avoid leaking it.
+        Returns:
+            Whether the destination was replaced.
 
         """
-        file_path_obj = Path(file_path)
-        dir_name = file_path_obj.parent
-
-        # Write to temp file first, then atomically replace
-        fd, temp_path = tempfile.mkstemp(suffix=".csv", dir=str(dir_name))
-        try:
-            # Guard against fdopen failures so we don't leak the descriptor
-            try:
-                file_obj = os.fdopen(fd, "w", encoding="utf-8", newline="")
-            except BaseException:
-                # fdopen takes ownership only on success; close explicitly on failure
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                raise
-
-            with file_obj:
-                writer = csv.writer(file_obj)
-                writer.writerow(["artist", "album", "year", "timestamp", "confidence"])
-                for item in items:
-                    writer.writerow(
-                        [
-                            item.artist,
-                            item.album,
-                            item.year,
-                            f"{item.timestamp:.6f}",
-                            item.confidence,
-                        ]
-                    )
-            # Atomic replace - if this fails, original file is untouched
-            Path(temp_path).replace(file_path_obj)
-        except BaseException:
-            # Clean up temp file on any error
-            with contextlib.suppress(OSError):
-                Path(temp_path).unlink()
-            raise
+        with StringIO(newline="") as buffer:
+            writer = csv.writer(buffer)
+            writer.writerow(["artist", "album", "year", "timestamp", "confidence"])
+            for item in items:
+                writer.writerow([item.artist, item.album, item.year, f"{item.timestamp:.6f}", item.confidence])
+            contents = buffer.getvalue().encode()
+        return save_cache_file(Path(file_path), contents)
 
     def get_stats(self) -> dict[str, Any]:
         """Get album cache statistics.

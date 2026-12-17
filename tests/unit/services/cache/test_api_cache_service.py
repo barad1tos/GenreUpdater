@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -185,6 +186,24 @@ class TestApiCacheService:
         assert len(reloaded.api_cache) == 2
 
     @pytest.mark.asyncio
+    async def test_save_preserves_unchanged_api_file(self, tmp_path: Path) -> None:
+        """Re-saving results loaded from disk leaves the existing file untouched."""
+        config = create_test_app_config(logs_base_dir=str(tmp_path))
+        service = TestApiCacheService.create_service(config)
+        await service.set_cached_result("Björk", "Debut", source="discogs", records=[release_record(year="1993")])
+        await service.save_to_disk()
+        reloaded = TestApiCacheService.create_service(config)
+        await reloaded.initialize()
+        cache_file = reloaded.api_cache_file
+        os.utime(cache_file, (100, 100))
+        before = cache_file.stat()
+
+        await reloaded.save_to_disk()
+
+        after = cache_file.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+    @pytest.mark.asyncio
     async def test_load_from_disk(self) -> None:
         """Test loading cache from disk."""
         # Create test data
@@ -348,7 +367,7 @@ class TestApiCacheService:
         await service.set_cached_result("Artist", "Album", source="source", records=[release_record(year="2023")])
 
         with (
-            patch("services.cache.api_cache.tempfile.NamedTemporaryFile", side_effect=OSError("Disk full")),
+            patch("services.cache.persistence.NamedTemporaryFile", side_effect=OSError("Disk full")),
             pytest.raises(OSError, match="Disk full"),
         ):
             await service.save_to_disk()
@@ -523,7 +542,7 @@ class TestSaveIsAtomic:
         saved = service.api_cache_file.read_text(encoding="utf-8")
 
         await service.set_cached_result("artist", "other", source="discogs", records=[release_record(title="Other", year="2001")])
-        with patch("services.cache.api_cache.json.dump", side_effect=TypeError("not serializable")), pytest.raises(TypeError):
+        with patch("services.cache.api_cache.json.dumps", side_effect=TypeError("not serializable")), pytest.raises(TypeError):
             await service.save_to_disk()
 
         assert service.api_cache_file.read_text(encoding="utf-8") == saved
