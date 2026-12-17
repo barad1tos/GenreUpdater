@@ -12,11 +12,11 @@ import asyncio
 import logging
 import socket
 from collections.abc import AsyncGenerator
+from typing import cast
 
 import pytest
 import pytest_asyncio
 
-from app.app_config import Config
 from core.models.protocols import YearLookupUnavailableError
 from core.models.track_models import AppConfig
 from metrics.analytics import Analytics, LoggerContainer
@@ -77,15 +77,14 @@ def _check_required_secrets() -> list[str]:
 
 
 @pytest.fixture
-def app_config() -> AppConfig:
-    """Load real application config.
+def app_config(request: pytest.FixtureRequest) -> AppConfig:
+    """Load the isolated live config once provider credentials are available.
 
     Skips test if required secrets are missing (e.g., Dependabot PRs).
     """
     if missing := _check_required_secrets():
         pytest.skip(f"Missing required secrets: {', '.join(missing)}")
-    config = Config()
-    return config.load()
+    return cast("AppConfig", request.getfixturevalue("live_app_config"))
 
 
 @pytest.fixture
