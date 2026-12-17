@@ -1247,6 +1247,25 @@ class TestProviderResultCache:
         assert original.api_response == {"records": previous}
 
     @pytest.mark.asyncio
+    async def test_storefront_search_replaces_cached_primary_only_miss(self, default_config: AppConfig) -> None:
+        """Refresh an old Cyrillic search once and cache the result of the regional search."""
+        artist = "Kate Soul and Олексій Копилов"
+        album = "Поламана любов"
+        cache = MockCacheService()
+        await cache.set_cached_api_result(artist, album, source="itunes-artist-lookup-v4", records=[])
+        itunes = self.create_client([{"title": f"{album} - Single", "year": "2026", "release_date": "2026-02-26"}])
+        coordinator = self.create_coordinator(
+            default_config, cache, musicbrainz=self.create_client([]), discogs=self.create_client([]), itunes=itunes
+        )
+
+        first = await coordinator.fetch_all_api_results(artist, album, ArtistContext(), artist, album)
+        second = await coordinator.fetch_all_api_results(artist, album, ArtistContext(), artist, album)
+
+        assert [release["release_date"] for release in first] == ["2026-02-26"]
+        assert first == second
+        itunes.fetch_release_records.assert_awaited_once_with(artist, album)
+
+    @pytest.mark.asyncio
     async def test_early_retry_refreshes_cached_provider_records(self, default_config: AppConfig) -> None:
         """A search release can retry a cache miss without using legacy iTunes records."""
         cache = MockCacheService()

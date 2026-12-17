@@ -41,6 +41,11 @@ if TYPE_CHECKING:
 ITUNES_BASE_URL: str = "https://itunes.apple.com"
 
 
+def itunes_storefronts(*names: str, primary: str = "US") -> tuple[str, ...]:
+    """Return the primary storefront and, for Cyrillic names, the Ukrainian fallback."""
+    return (primary, "UA") if primary.upper() != "UA" and any(map(has_cyrillic, names)) else (primary,)
+
+
 def _collection_ids(results: list[dict[str, Any]], artist: str, titles: tuple[str, str]) -> set[int]:
     """Collect IDs with the expected credit that could be either title.
 
@@ -197,9 +202,8 @@ class AppleMusicClient(BaseApiClient):
 
         """
         lookup_url = f"{ITUNES_BASE_URL}/lookup"
-        regions = (self.country_code, "UA") if self.country_code.upper() != "UA" and any(map(has_cyrillic, titles)) else (self.country_code,)
         lead_artist = normalize_collaboration_artist(artist)
-        for region in regions:
+        for region in itunes_storefronts(*titles, primary=self.country_code):
             ids: set[int] = set()
             for title in titles:
                 search = await self.make_api_request_func(
@@ -232,8 +236,9 @@ class AppleMusicClient(BaseApiClient):
     async def fetch_release_records(self, artist_norm: str, album_norm: str) -> list[ReleaseRecord]:
         """Fetch iTunes release records, widening the search when it finds no usable candidate.
 
-        A neutral artist context checks whether more records are needed. The caller still scores the raw records with
-        this search's actual context. A failed lookup propagates rather than reading as an empty result.
+        Try the regional storefront when the primary search lacks an exact released match. Preserve upcoming records
+        for planned-date checks. If the regional request fails, the primary artist lookup must confirm a released
+        match before the search can return results.
 
         Args:
             artist_norm: Normalized artist name
@@ -242,19 +247,62 @@ class AppleMusicClient(BaseApiClient):
         Returns:
             Release records, empty when iTunes has nothing for the album
 
+        Raises:
+            ApiRequestError: A provider request failed and no released match could be confirmed.
+
         """
         # iTunes Search works best with "artist album"; aiohttp encodes the parameters
         album_norm = normalize_split_title(album_norm)
         split_release = " / " in album_norm
         query_title = search_names(artist_norm, album_norm)[1] if split_release else album_norm
         search_term = f"{artist_norm} {query_title}".strip()
+        primary, *fallbacks = itunes_storefronts(artist_norm, album_norm, primary=self.country_code)
+        records = await self._search_album_storefront(search_term, primary, artist_norm, album_norm)
+        if fallbacks and self._has_candidate(self._exact_releases(records, artist_norm, album_norm), artist_norm, album_norm):
+            return records
+        for storefront in fallbacks:
+            try:
+                regional_records = await self._search_album_storefront(search_term, storefront, artist_norm, album_norm)
+            except ApiRequestError as error:
+                self.error_logger.warning(
+                    "[itunes] Storefront %s failed for '%s'; trying the %s artist lookup: %s", storefront, search_term, primary, error
+                )
+                lookup_records = await self._try_lookup_fallback(artist_norm, album_norm, search_term)
+                confirmed = self._exact_releases(lookup_records, artist_norm, album_norm)
+                if self._has_candidate(confirmed, artist_norm, album_norm):
+                    return confirmed
+                raise
+            exact = self._exact_releases(regional_records, artist_norm, album_norm)
+            if self._has_candidate(exact, artist_norm, album_norm):
+                return exact
+            records.extend(record for record in exact if record not in records)
+        if not self._has_candidate(records, artist_norm, album_norm):
+            records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
+        if not records:
+            self.console_logger.info("[itunes] No results found for query: '%s'", search_term)
+        return records
+
+    def _exact_releases(self, records: list[ReleaseRecord], artist: str, album: str) -> list[ReleaseRecord]:
+        """Match the full artist credit and release title, preserving edition distinctions."""
+        credit = self._normalize_name(artist)
+        exact: list[ReleaseRecord] = []
+        for record in records:
+            if not matches_lookup_release(record["title"], album, normalize_editions=False):
+                continue
+            credited = record_for_alias_scoring(record, artist, album, edition_markers=self.edition_markers)["artist"]
+            if self._normalize_name(credited or "") == credit:
+                exact.append(record)
+        return exact
+
+    async def _search_album_storefront(self, search_term: str, storefront: str, artist: str, album: str) -> list[ReleaseRecord]:
+        """Search one storefront, leaving split-title and artist alias checks in place."""
         params = {
             "term": search_term,
-            "country": self.country_code,
+            "country": storefront,
             "entity": self.entity,
             "limit": str(self.limit),
         }
-        self.console_logger.debug("[itunes] Searching for: '%s' (country=%s)", search_term, self.country_code)
+        self.console_logger.debug("[itunes] Searching for: '%s' (country=%s)", search_term, storefront)
         response_data = await self.make_api_request_func(
             api_name="itunes",
             url=self.base_url,
@@ -264,17 +312,12 @@ class AppleMusicClient(BaseApiClient):
         )
 
         search_results = _results_of(response_data, self.base_url) if response_data is not None else []
-        records = [
+        return [
             record
             for record in self._build_release_records(search_results, search_term)
-            if (not split_release or matches_lookup_release(record["title"], album_norm, edition_markers=self.edition_markers))
-            and not is_transliterated_artist(record["artist"] or "", artist_norm)
+            if (" / " not in album or matches_lookup_release(record["title"], album, edition_markers=self.edition_markers))
+            and not is_transliterated_artist(record["artist"] or "", artist)
         ]
-        if not self._has_candidate(records, artist_norm, album_norm):
-            records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
-        if not records:
-            self.console_logger.info("[itunes] No results found for query: '%s'", search_term)
-        return records
 
     def _has_candidate(self, records: list[ReleaseRecord], artist: str, album: str) -> bool:
         """Check whether the records could supply a year without any artist context.
@@ -287,13 +330,9 @@ class AppleMusicClient(BaseApiClient):
         Returns:
             Whether a record passes the shared scorer without context
         """
-        context = ArtistContext()
         today = datetime.now(UTC).date()
-        return any(
-            has_released_year(record, today)
-            and self.score_release_func(release=record, artist_norm=artist, album_norm=album, artist_context=context, source="itunes") > 0
-            for record in records
-        )
+        released = [record for record in records if has_released_year(record, today)]
+        return bool(self.score_records(released, artist, album, ArtistContext()))
 
     def score_records(
         self,
