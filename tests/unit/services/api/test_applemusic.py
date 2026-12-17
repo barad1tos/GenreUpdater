@@ -68,11 +68,11 @@ def sample_itunes_result() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("primary_has_original", [False, True])
+@pytest.mark.parametrize("primary_result", ["radio-edit", "released-original", "future-original"])
 async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_match(
-    console_logger: logging.Logger, mock_api_request_func: AsyncMock, primary_has_original: bool
+    console_logger: logging.Logger, mock_api_request_func: AsyncMock, primary_result: str
 ) -> None:
-    """Find the original single when the US storefront only lists its later radio edit."""
+    """Use the regional search when the US result is a different edition or not yet released."""
     artist = "Kate Soul and Олексій Копилов"
     title = "Поламана любов"
     original = {
@@ -89,12 +89,16 @@ async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_ma
         "collectionName": f"{title} (Radio Edit) - Single",
         "releaseDate": "2026-03-06T08:00:00Z",
     }
-    primary = [original] if primary_has_original else [radio_edit]
+    primary = {
+        "radio-edit": radio_edit,
+        "released-original": original,
+        "future-original": {**original, "releaseDate": "2099-02-26T08:00:00Z"},
+    }
 
     async def request(*, params: dict[str, str], **_options: Any) -> dict[str, Any]:
         """Return the releases listed by the requested storefront."""
         if params["entity"] == "album":
-            return {"results": primary if params["country"] == "US" else [original, radio_edit]}
+            return {"results": [primary[primary_result]] if params["country"] == "US" else [original, radio_edit]}
         return {"results": []}
 
     mock_api_request_func.side_effect = request
@@ -104,8 +108,46 @@ async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_ma
 
     assert [(release["title"], release["release_date"]) for release in releases] == [(f"{title} - Single", "2026-02-26")]
     storefronts = [request.kwargs["params"]["country"] for request in mock_api_request_func.await_args_list]
-    assert storefronts == (["US"] if primary_has_original else ["US", "UA"])
+    assert storefronts == (["US"] if primary_result == "released-original" else ["US", "UA"])
     assert all(request.kwargs["params"]["entity"] == "album" for request in mock_api_request_func.await_args_list)
+
+
+@pytest.mark.parametrize(
+    ("regional_failed", "primary_has_release"),
+    [(True, True), (True, False), (False, True)],
+    ids=["regional-error-primary-match", "regional-error-no-match", "regional-future-primary-match"],
+)
+async def test_storefront_fallback_preserves_primary_artist_lookup(
+    console_logger: logging.Logger, mock_api_request_func: AsyncMock, regional_failed: bool, primary_has_release: bool
+) -> None:
+    """Keep a confirmed US year, and propagate an incomplete search when no release can be verified."""
+    artist = "Go_A"
+    album = "Шум"
+    credit = {"artistId": 123, "artistName": artist}
+    release = {**credit, "wrapperType": "collection", "collectionName": f"{album} - EP", "releaseDate": "2020-01-01T08:00:00Z"}
+    outage = ApiRequestError("itunes", "https://itunes.apple.com/search", "HTTP 503", status=503)
+
+    async def request(*, url: str, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+        """Give the alternate storefront a future release or an outage."""
+        if params["country"] == "UA":
+            if regional_failed:
+                raise outage
+            return {"results": [{**release, "releaseDate": "2099-01-01T08:00:00Z"}]}
+        if params["entity"] == "musicArtist":
+            return {"results": [credit]}
+        return {"results": [release] if url.endswith("/lookup") and primary_has_release else []}
+
+    mock_api_request_func.side_effect = request
+    client = AppleMusicClient(console_logger, console_logger, mock_api_request_func, ReleaseScorer().score_original_release, MockAnalytics())
+
+    if primary_has_release:
+        releases = await client.fetch_release_records(artist, album)
+        assert [record["year"] for record in releases if record.get("catalog_artist_id") == 123] == ["2020"]
+    else:
+        with pytest.raises(ApiRequestError) as failure:
+            await client.fetch_release_records(artist, album)
+        assert failure.value is outage
+    assert mock_api_request_func.await_args_list[-1].kwargs["url"].endswith("/lookup")
 
 
 @pytest.mark.parametrize("defect", ["", "different_collection", "missing_track", "wrong_credit"])

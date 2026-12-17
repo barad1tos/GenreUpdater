@@ -236,8 +236,9 @@ class AppleMusicClient(BaseApiClient):
     async def fetch_release_records(self, artist_norm: str, album_norm: str) -> list[ReleaseRecord]:
         """Fetch iTunes release records, widening the search when it finds no usable candidate.
 
-        Try the regional storefront when the primary album search has no exact credit and title. If neither can
-        identify a release, use the existing artist lookup as needed. A failed request propagates as such.
+        Try the regional storefront when the primary search lacks an exact released match. Preserve upcoming records
+        for planned-date checks. If the regional request fails, the primary artist lookup must confirm a released
+        match before the search can return results.
 
         Args:
             artist_norm: Normalized artist name
@@ -245,6 +246,9 @@ class AppleMusicClient(BaseApiClient):
 
         Returns:
             Release records, empty when iTunes has nothing for the album
+
+        Raises:
+            ApiRequestError: A provider request failed and no released match could be confirmed.
 
         """
         # iTunes Search works best with "artist album"; aiohttp encodes the parameters
@@ -254,11 +258,24 @@ class AppleMusicClient(BaseApiClient):
         search_term = f"{artist_norm} {query_title}".strip()
         primary, *fallbacks = itunes_storefronts(artist_norm, album_norm, primary=self.country_code)
         records = await self._search_album_storefront(search_term, primary, artist_norm, album_norm)
-        if fallbacks and not self._exact_releases(records, artist_norm, album_norm):
-            for storefront in fallbacks:
+        if fallbacks and self._has_candidate(self._exact_releases(records, artist_norm, album_norm), artist_norm, album_norm):
+            return records
+        for storefront in fallbacks:
+            try:
                 regional_records = await self._search_album_storefront(search_term, storefront, artist_norm, album_norm)
-                if exact := self._exact_releases(regional_records, artist_norm, album_norm):
-                    return exact
+            except ApiRequestError as error:
+                self.error_logger.warning(
+                    "[itunes] Storefront %s failed for '%s'; trying the %s artist lookup: %s", storefront, search_term, primary, error
+                )
+                lookup_records = await self._try_lookup_fallback(artist_norm, album_norm, search_term)
+                confirmed = self._exact_releases(lookup_records, artist_norm, album_norm)
+                if self._has_candidate(confirmed, artist_norm, album_norm):
+                    return confirmed
+                raise
+            exact = self._exact_releases(regional_records, artist_norm, album_norm)
+            if self._has_candidate(exact, artist_norm, album_norm):
+                return exact
+            records.extend(record for record in exact if record not in records)
         if not self._has_candidate(records, artist_norm, album_norm):
             records.extend(await self._try_lookup_fallback(artist_norm, album_norm, search_term))
         if not records:
@@ -268,11 +285,14 @@ class AppleMusicClient(BaseApiClient):
     def _exact_releases(self, records: list[ReleaseRecord], artist: str, album: str) -> list[ReleaseRecord]:
         """Match the full artist credit and release title, preserving edition distinctions."""
         credit = self._normalize_name(artist)
-        return [
-            record
-            for record in records
-            if self._normalize_name(record["artist"] or "") == credit and matches_lookup_release(record["title"], album, normalize_editions=False)
-        ]
+        exact: list[ReleaseRecord] = []
+        for record in records:
+            if not matches_lookup_release(record["title"], album, normalize_editions=False):
+                continue
+            credited = record_for_alias_scoring(record, artist, album, edition_markers=self.edition_markers)["artist"]
+            if self._normalize_name(credited or "") == credit:
+                exact.append(record)
+        return exact
 
     async def _search_album_storefront(self, search_term: str, storefront: str, artist: str, album: str) -> list[ReleaseRecord]:
         """Search one storefront, leaving split-title and artist alias checks in place."""
@@ -310,13 +330,9 @@ class AppleMusicClient(BaseApiClient):
         Returns:
             Whether a record passes the shared scorer without context
         """
-        context = ArtistContext()
         today = datetime.now(UTC).date()
-        return any(
-            has_released_year(record, today)
-            and self.score_release_func(release=record, artist_norm=artist, album_norm=album, artist_context=context, source="itunes") > 0
-            for record in records
-        )
+        released = [record for record in records if has_released_year(record, today)]
+        return bool(self.score_records(released, artist, album, ArtistContext()))
 
     def score_records(
         self,
