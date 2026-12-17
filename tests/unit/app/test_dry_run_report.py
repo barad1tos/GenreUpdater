@@ -10,7 +10,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import AsyncMock, Mock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, Mock, PropertyMock, patch
 
 import pytest
 
@@ -70,6 +70,7 @@ def _make_orchestrator(
         app_config=config, console_logger=logger, error_logger=logger, analytics=MockAnalytics(), dry_run=dry_run, fresh_preview=fresh_preview
     )
     deps.cache_service.clear = AsyncMock()
+    deps.library_snapshot_service.load_snapshot = AsyncMock(return_value=None)
     deps.retry_handler = DatabaseRetryHandler(logger)
     deps.ap_client = DryRunAppleScriptClient(client, config, logger, logger) if dry_run else client
     deps.pending_verification_service = PendingVerificationService(config, logger, logger, dry_run=dry_run)
@@ -257,7 +258,7 @@ async def test_pending_queue_and_snapshot_after_year_command(tmp_path: Path, com
     assert [entry.album for entry in pending] == ["Seed album"]
     actions = json.loads(report_path.read_text(encoding="utf-8"))
     if args.command == "verify_pending":
-        external_api.get_album_year.assert_awaited_once_with("Seed artist", "Seed album", update_pending=False)
+        external_api.get_album_year.assert_awaited_once_with("Seed artist", "Seed album", update_pending=False, tracklist=ANY)
         if lookup_year is None:
             assert len(actions) == 1
             assert actions[0]["action"] == "record_recheck"
@@ -316,7 +317,7 @@ async def test_pending_verification_refreshes_attempts_report(tmp_path: Path, mo
     ):
         assert await orchestrator.run_command(CLI().parse_args(flags)) == 0
 
-    lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False)
+    lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False, tracklist=ANY)
     if dry_run:
         assert queue_path.read_bytes() == original_queue
         assert report.read_bytes() == b"Previous report\n"
@@ -387,14 +388,14 @@ async def test_pending_report_retries_without_another_lookup(tmp_path: Path, cap
 
         assert await orchestrator.run_command(CLI().parse_args([])) == 0
         assert report.stat().st_mtime_ns == report_mtime
-        lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False)
+        lookup.assert_awaited_once_with("Checked artist", "Checked album", update_pending=False, tracklist=ANY)
 
         with patch("services.pending_verification.datetime", wraps=datetime) as clock:
             clock.now.return_value = datetime.now(UTC) + timedelta(days=2)
             assert await orchestrator.run_command(CLI().parse_args([])) == 0
 
     assert lookup.await_count == 2
-    lookup.assert_awaited_with("Next artist", "Next album", update_pending=False)
+    lookup.assert_awaited_with("Next artist", "Next album", update_pending=False, tracklist=ANY)
 
 
 @pytest.mark.parametrize(

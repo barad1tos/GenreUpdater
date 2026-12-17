@@ -544,6 +544,7 @@ class TrackDict(BaseModel):
     release_year: str | None = None  # Year from Music.app release date field
     original_pos: int | None = None  # Original position in the track list
     album_artist: str | None = None  # Album artist for proper grouping of collaborations
+    duration_ms: int | None = Field(default=None, gt=0)
 
     model_config = ConfigDict(extra="allow")
 

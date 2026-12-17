@@ -386,7 +386,7 @@ class TrackProcessor:
                     track_dict["album_artist"] = album_artist_value
                 validated_dict = self.security_validator.validate_track_data(track_dict)
                 # ONLY TrackDict, not dict
-                validated_track = TrackDict(**validated_dict)
+                validated_track = TrackDict(**validated_dict, duration_ms=track.duration_ms)
                 validated_tracks.append(validated_track)
             except SecurityValidationError as e:
                 self.error_logger.warning(

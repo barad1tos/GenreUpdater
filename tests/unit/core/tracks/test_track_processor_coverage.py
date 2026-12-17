@@ -636,6 +636,27 @@ async def test_full_scan_invalidates_a_moved_file_before_saving_snapshot(
 class TestValidateTracksSecurity:
     """Tests for _validate_tracks_security method."""
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("duration_fields", "expected_duration"),
+        [(["219467"], 219467), ([], None), ([""], None), (["0"], None), (["-1000"], None), (["4:32"], None)],
+    )
+    async def test_fetch_by_ids_retains_duration(
+        self, processor: TrackProcessor, mock_ap_client: AsyncMock, duration_fields: list[str], expected_duration: int | None
+    ) -> None:
+        """Keep valid timing through validation and accept rows from legacy or incomplete exports."""
+        track_id = "00000000000000A1"
+        fields = [track_id, "Song", "Artist", "Artist", "Album", "Rock", "2026-01-23", "", "purchased", "2024", "2023"]
+        mock_ap_client.run_script.return_value = "\x1e".join([*fields, *duration_fields])
+
+        (track,) = await processor.fetch_tracks_by_ids([track_id])
+
+        assert track.id == track_id
+        assert track.year == "2024"
+        assert track.release_year == "2023"
+        assert track.duration_ms == expected_duration
+        assert TrackDict.model_validate_json(track.model_dump_json()).duration_ms == expected_duration
+
     def test_filters_invalid_tracks(self, processor: TrackProcessor) -> None:
         """Test filters out tracks that fail security validation."""
         mock_validator = MagicMock()

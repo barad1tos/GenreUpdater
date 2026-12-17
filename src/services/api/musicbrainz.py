@@ -14,7 +14,7 @@ from typing import Any, TypedDict, cast, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
 from core.models.normalization import normalize_for_matching, search_names
-from core.models.release_record import CatalogRelease, has_released_year, released_catalog_year
+from core.models.release_record import CatalogRelease, CatalogTrack, has_released_year, released_catalog_year
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.track_models import MBArtist
 
@@ -80,11 +80,11 @@ def _release_artist_credit(rows: object) -> str:
     return "".join(parts)
 
 
-def _release_track_names(media: object) -> tuple[str, ...] | None:
+def _release_tracks(media: object) -> tuple[CatalogTrack, ...] | None:
     """Read all MusicBrainz media and reject missing or repeated track rows."""
     if not isinstance(media, list):
         return None
-    names: dict[str, str] = {}
+    by_id: dict[str, CatalogTrack] = {}
     for medium in media:
         if not isinstance(medium, dict) or not isinstance(tracks := medium.get("tracks"), list) or medium.get("track-count") != len(tracks):
             return None
@@ -92,10 +92,11 @@ def _release_track_names(media: object) -> tuple[str, ...] | None:
             if not isinstance(track, dict):
                 return None
             track_id, title = track.get("id"), track.get("title")
-            if not isinstance(track_id, str) or not _MBID.fullmatch(track_id) or track_id in names or not isinstance(title, str) or not title.strip():
+            if not isinstance(track_id, str) or not _MBID.fullmatch(track_id) or track_id in by_id or not isinstance(title, str) or not title.strip():
                 return None
-            names[track_id] = title
-    return tuple(names.values())
+            duration = track.get("length")
+            by_id[track_id] = CatalogTrack(title, duration if type(duration) is int and duration > 0 else None)
+    return tuple(by_id.values())
 
 
 class LifeSpan(TypedDict, total=False):
@@ -293,10 +294,24 @@ class MusicBrainzClient(BaseApiClient):
         if len(matched_ids) != 1:
             return None
         (release_id,) = matched_ids
-        details = await self._make_api_request(
-            "musicbrainz", f"{search_url}/{release_id}", params={"inc": "recordings+artist-credits+release-groups", "fmt": "json"}
-        )
+        details = await self._fetch_catalog_release(release_id)
         return self._read_catalog_release(details, release_id, artist, titles)
+
+    async def get_release_tracklist(self, release: ReleaseRecord) -> tuple[CatalogTrack, ...] | None:
+        """Read the entire tracklist for the concrete MusicBrainz edition in a search result."""
+        release_id = release.get("catalog_release_id")
+        if not isinstance(release_id, str) or not _MBID.fullmatch(release_id):
+            return None
+        details = await self._fetch_catalog_release(release_id)
+        if not details or details.get("id") != release_id:
+            return None
+        return _release_tracks(details.get("media")) or None
+
+    async def _fetch_catalog_release(self, release_id: str) -> MBApiData | None:
+        """Fetch a concrete release with the recordings needed for its tracklist."""
+        return await self._make_api_request(
+            "musicbrainz", f"{MUSICBRAINZ_BASE_URL}/release/{release_id}", params={"inc": "recordings+artist-credits+release-groups", "fmt": "json"}
+        )
 
     @staticmethod
     def _catalog_release_ids(response: MBApiData | None, artist: str, titles: tuple[str, str]) -> set[str]:
@@ -334,10 +349,10 @@ class MusicBrainzClient(BaseApiClient):
         ):
             return None
         year = released_catalog_year(details.get("date"), datetime.now(UTC).date())
-        tracks = _release_track_names(details.get("media"))
+        tracks = _release_tracks(details.get("media"))
         if year is None or not tracks:
             return None
-        return CatalogRelease("musicbrainz", release_id, year, tracks)
+        return CatalogRelease("musicbrainz", release_id, year, tuple(track.name for track in tracks), tracklist=tracks)
 
     @staticmethod
     def _escape_lucene(term: str) -> str:
@@ -829,6 +844,8 @@ class MusicBrainzClient(BaseApiClient):
         if rg_first_date := rg_info.get("first-release-date"):
             record["releasegroup_first_date"] = rg_first_date
             record["release_date"] = rg_first_date
+        if isinstance(release_id := release.get("id"), str) and _MBID.fullmatch(release_id):
+            record["catalog_release_id"] = release_id
         return record
 
     @staticmethod

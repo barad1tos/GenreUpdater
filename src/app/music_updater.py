@@ -24,7 +24,7 @@ from core.models.metadata_utils import is_music_app_running
 from core.models.track_status import can_edit_metadata, is_available_status, is_prerelease_status
 from core.models.validators import is_valid_year
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
-from core.models.release_record import PlannedRelease
+from core.models.release_record import CatalogTrack, PlannedRelease, tracklist_evidence, tracklist_still_current
 from core.run_tracking import IncrementalRunTracker
 from core.tracks.artist_renamer import ArtistRenamer
 from core.tracks.genre_manager import GenreManager
@@ -101,6 +101,15 @@ def _same_track_ids(previous: list[TrackDict], current: list[TrackDict], artist:
     """
     prior_ids = [track.id for track in previous if album_group_artist(track) == artist and track.album == previous_title]
     return len(prior_ids) == len(current) and set(prior_ids) == {track.id for track in current}
+
+
+def _unique_pending_tracks(tracks: list[TrackDict]) -> list[TrackDict]:
+    """Use the first library row for each persistent ID, as the year writer does."""
+    unique: dict[str, TrackDict] = {}
+    for track in tracks:
+        if track.id.strip():
+            unique.setdefault(track.id, track)
+    return list(unique.values())
 
 
 class LibraryFetchError(RuntimeError):
@@ -500,15 +509,38 @@ class MusicUpdater:
             return "prerelease"
         return None
 
+    async def _lookup_pending_year(self, entry: PendingAlbumEntry) -> tuple[str | PlannedRelease | None, tuple[CatalogTrack, ...]]:
+        """Capture the evidence used to rank a pending album from its current tracks."""
+        scored_tracklist: tuple[CatalogTrack, ...] = ()
+
+        async def read_tracklist() -> tuple[CatalogTrack, ...]:
+            """Read Music.app once the catalogs offer competing years."""
+            nonlocal scored_tracklist
+            tracks = await self.track_processor.fetch_tracks_async(artist=entry.artist, force_refresh=True)
+            album_tracks = _unique_pending_tracks(
+                [track for track in tracks if track.album == entry.album and album_group_artist(track) == entry.artist]
+            )
+            scored_tracklist = tracklist_evidence(CatalogTrack(track.name, track.duration_ms) for track in album_tracks).get("tracklist", ())
+            return scored_tracklist
+
+        year, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False, tracklist=read_tracklist)
+        return year, scored_tracklist
+
     async def _verify_single_pending_album(
-        self, entry: PendingAlbumEntry, year: str | PlannedRelease | None, journal: PendingWriteJournal | None
-    ) -> tuple[bool, bool] | Literal["locked", "prerelease", "stale", "unconfirmed"] | None:
+        self,
+        entry: PendingAlbumEntry,
+        year: str | PlannedRelease | None,
+        journal: PendingWriteJournal | None,
+        *,
+        scored_tracklist: tuple[CatalogTrack, ...] = (),
+    ) -> tuple[bool, bool] | Literal["locked", "prerelease", "stale", "tracklist_changed", "unconfirmed"] | None:
         """Apply the providers' year to the editable tracks of a pending album.
 
         Args:
             entry: Pending entry selected for this run
             year: Year found by providers, if available
             journal: Write-ahead journal for a real verification run
+            scored_tracklist: Track evidence provided to the year lookup
 
         Returns:
             Whether any tracks were written and whether all editable tracks have the target year.
@@ -520,19 +552,20 @@ class MusicUpdater:
         fill_only = isinstance(year, PlannedRelease) or recorded_day is not None
         prerelease_mode = "mark_only" if fill_only else self.app_config.year_retrieval.processing.prerelease_handling
         confirm_release = requires_album_release(prerelease_mode)
-        tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=journal is not None or confirm_release) if year else []
+        refresh = journal is not None or confirm_release or bool(scored_tracklist)
+        tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=refresh) if year else []
         if self._skip_locked_pending_album(artist, album):
             return "locked"
         album_rows = [track for track in tracks if track.album == album and album_group_artist(track) == artist]
-        album_tracks_by_id: dict[str, TrackDict] = {}
-        for track in album_rows:
-            if track.id.strip():
-                # The year writer uses the first row it sees for each ID.
-                album_tracks_by_id.setdefault(track.id, track)
-        if not year or not album_tracks_by_id:
+        album_tracks = _unique_pending_tracks(album_rows)
+        if not year or not album_tracks:
             return None
 
-        album_tracks = list(album_tracks_by_id.values())
+        if scored_tracklist and not isinstance(year, PlannedRelease):
+            observed_tracklist = tuple(CatalogTrack(track.name, track.duration_ms) for track in album_tracks)
+            if not tracklist_still_current(scored_tracklist, observed_tracklist):
+                self.console_logger.info("Deferred year update for '%s - %s': its tracklist changed since the lookup", artist, album)
+                return "tracklist_changed"
         queue_guard = self.deps.pending_verification_service.hold_current_entry(entry) if journal is not None else nullcontext(True)
         async with queue_guard as is_current:
             if not is_current:
@@ -790,7 +823,7 @@ class MusicUpdater:
                             self.console_logger.info(
                                 "Retrying pending year search early for '%s - %s' after a search release", entry.artist, entry.album
                             )
-                        year, _, _, _ = await self.deps.external_api_service.get_album_year(entry.artist, entry.album, update_pending=False)
+                        year, scored_tracklist = await self._lookup_pending_year(entry)
                 except YearLookupFailedError:
                     # The lookup failed: a failed check, logged by the orchestrator; the entry waits for its next turn
                     failed_count += 1
@@ -799,9 +832,9 @@ class MusicUpdater:
                     # No provider answered: the entry stays as it was and is checked again on the next run
                     unavailable_count += 1
                     continue
-                if refresh_records and schedule is not None:
+                result = await self._verify_single_pending_album(entry, year, journal, scored_tracklist=scored_tracklist)
+                if refresh_records and schedule is not None and result != "tracklist_changed":
                     schedule.finish_early_retry(entry)
-                result = await self._verify_single_pending_album(entry, year, journal)
                 if result == "prerelease":
                     prerelease_count += 1
                     planned_date = {"planned_release_date": year.release_date} if isinstance(year, PlannedRelease) else {}

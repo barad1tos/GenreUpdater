@@ -32,7 +32,7 @@ on run argv
                 set finalResult to finalResult
             else
                 try
-                    set currentTrack to (first track of library playlist 1 whose persistent ID is trackIdText)
+                    set currentTrack to properties of (first track of library playlist 1 whose persistent ID is trackIdText)
                     set trackLine to my serializeTrack(currentTrack, fieldSeparator)
                     if trackLine is not "" then
                         set end of finalResult to trackLine
@@ -65,15 +65,28 @@ on serializeTrack(trackRef, fieldSeparator)
             set track_status to my normalize_cloud_status(cloud status of trackRef)
             set track_year to my normalizeYear(year of trackRef)
             set release_year to my extractReleaseYear(trackRef)
+            set trackDuration to missing value
+            try
+                set trackDuration to duration of trackRef
+            on error errMsg number errNum
+                if errNum is not -1728 then error errMsg number errNum
+            end try
         end tell
 
-        -- Last field is empty placeholder for field count compatibility
-        set fields to {track_id, track_name, track_artist, album_artist, track_album, track_genre, date_added, modification_date, track_status, track_year, release_year, ""}
+        set fields to {track_id, track_name, track_artist, album_artist, track_album, track_genre, date_added, modification_date, track_status, track_year, release_year, my durationMilliseconds(trackDuration)}
         return my joinFields(fields, fieldSeparator)
     on error
         return ""
     end try
 end serializeTrack
+
+
+on durationMilliseconds(secondsValue)
+    if secondsValue is missing value then return ""
+    set durationMS to (secondsValue * 1000) as integer
+    if durationMS ≤ 0 then return ""
+    return durationMS as text
+end durationMilliseconds
 
 
 on normalize_cloud_status(statusValue)

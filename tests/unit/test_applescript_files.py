@@ -338,7 +338,7 @@ end fixtureRecords
                         "prerelease",
                         str(year),
                         "2019",
-                        "",
+                        "219467",
                     ),
                 )
                 for track_id, suffix, year in (("TWO", "Two", 2025), ("THREE", "Three", 2026))
@@ -367,7 +367,7 @@ on sampleTrack(trackID, suffix, trackYear)
     using terms from application "Music"
         return {{persistent ID:trackID, name:"Track " & suffix, artist:"Artist " & suffix, album artist:"Credit " & suffix, ¬
             album:"Album " & suffix, genre:"Jazz", date added:my sampleDate(2021), modification date:my sampleDate(2023), ¬
-            cloud status:prerelease, year:trackYear, release date:my sampleDate(2019)}}
+            cloud status:prerelease, year:trackYear, release date:my sampleDate(2019), duration:219.4674}}
     end using terms from
 end sampleTrack
 
@@ -384,3 +384,30 @@ end sampleDate
     result = subprocess.run([OSASCRIPT, "-", "", "2", "2"], input=source, check=True, capture_output=True, text=True, timeout=10)
 
     assert result.stdout.rstrip("\r\n") == expected
+
+
+@pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
+def test_id_lookup_emits_optional_duration_in_milliseconds() -> None:
+    """Serialize native records with duration and keep a record whose duration is absent."""
+    source = (SCRIPTS / FETCH_TRACKS_BY_IDS).read_text(encoding="utf-8")
+    native_read = "properties of (first track of library playlist 1 whose persistent ID is trackIdText)"
+    assert native_read in source
+    source = _use_music_terms(source.replace(native_read, "my fixtureTrack(trackIdText)"))
+    source += """
+on fixtureTrack(trackID)
+    using terms from application "Music"
+        set fixture to {persistent ID:trackID, name:"Song", artist:"Artist", album artist:"Artist", album:"Album", ¬
+            genre:"Jazz", date added:missing value, modification date:missing value, cloud status:"prerelease", year:2026}
+        if trackID is "TIMED" then return fixture & {duration:219.4676}
+        return fixture
+    end using terms from
+end fixtureTrack
+"""
+    assert OSASCRIPT is not None
+    result = subprocess.run([OSASCRIPT, "-", "TIMED,UNTIMED"], input=source, check=True, capture_output=True, text=True, timeout=10)
+
+    rows = [row.split(FIELD_SEPARATOR) for row in result.stdout.rstrip("\r\n").split(LINE_SEPARATOR)]
+    assert [(row[0], len(row), row[8], row[11]) for row in rows] == [
+        ("TIMED", 12, "prerelease", "219468"),
+        ("UNTIMED", 12, "prerelease", ""),
+    ]

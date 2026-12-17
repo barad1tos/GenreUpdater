@@ -26,7 +26,7 @@ from typing import Any, TYPE_CHECKING
 from core.models.normalization import normalize_for_matching
 from core.models.track_models import TrackDict
 from core.tracks.track_delta import FIELD_SEPARATOR, LINE_SEPARATOR, split_applescript_rows
-from core.tracks.year_utils import normalize_collaboration_artist
+from core.tracks.year_utils import normalize_collaboration_artist, resolve_positive_int
 
 if TYPE_CHECKING:
     import logging
@@ -52,7 +52,7 @@ class AppleScriptFieldIndex(IntEnum):
 
     AppleScript field order (from fetch_tracks.applescript):
         {track_id, track_name, track_artist, album_artist, track_album,
-         track_genre, date_added, modification_date, track_status, track_year, release_year, ""}
+         track_genre, date_added, modification_date, track_status, track_year, release_year, duration_ms}
     """
 
     ID = 0
@@ -66,7 +66,7 @@ class AppleScriptFieldIndex(IntEnum):
     TRACK_STATUS = auto()
     YEAR = auto()  # Music.app's "year" property (NOT historical!)
     RELEASE_YEAR = auto()  # Extracted from "release date" property
-    # Position 11 is always empty "" from AppleScript - not mapped
+    DURATION_MS = auto()  # Empty in legacy output
 
 
 # Minimum required fields based on AppleScript output (up to DATE_ADDED)
@@ -126,6 +126,7 @@ def _create_track_from_fields(fields: list[str]) -> TrackDict:
     # Extract optional fields if available
     track_status = _extract_optional_field(fields, idx.TRACK_STATUS)
     last_modified = _extract_optional_field(fields, idx.MODIFICATION_DATE)
+    duration_ms = resolve_positive_int(_extract_optional_field(fields, idx.DURATION_MS), 0) or None
 
     # Build base TrackDict
     # Note: year_before_mgu/year_set_by_mgu are set to musicapp_year for NEW tracks only.
@@ -141,6 +142,7 @@ def _create_track_from_fields(fields: list[str]) -> TrackDict:
         track_status=track_status or None,
         year=musicapp_year,  # Current year in Music.app
         release_year=release_year,  # From release date metadata
+        duration_ms=duration_ms,
         year_before_mgu=musicapp_year,  # Initial value for new tracks (will be preserved)
         year_set_by_mgu="",  # Empty until MGU updates this track
     )

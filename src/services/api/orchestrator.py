@@ -21,6 +21,7 @@ import contextlib
 import os
 import random
 import ssl
+from collections import defaultdict
 from datetime import UTC
 from datetime import datetime as dt
 from typing import TYPE_CHECKING, Any, NoReturn
@@ -32,7 +33,7 @@ from core.debug_utils import debug
 from core.logger import PLAIN_TEXT, LogFormat
 from core.models.normalization import search_names
 from core.models.protocols import YearLookupFailedError
-from core.models.release_record import parse_release_date
+from core.models.release_record import CatalogTrack, TRACKLIST_EXACT_BONUS, parse_release_date, tracklist_bonus
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.tracks.year_fallback import MAX_VERIFICATION_ATTEMPTS
 from services.api.api_base import ApiRateLimiter, ScoredRelease
@@ -50,7 +51,7 @@ if TYPE_CHECKING:
     from collections.abc import Coroutine
 
     from core.models.track_models import AppConfig
-    from core.models.release_record import CatalogRelease, YearLookupResult
+    from core.models.release_record import CatalogRelease, LibraryTracklist, YearLookupResult
     from metrics import Analytics
     from services.cache.orchestrator import CacheOrchestrator
     from services.pending_verification import PendingVerificationService
@@ -72,6 +73,30 @@ KEEPALIVE_TIMEOUT_SECONDS: int = 30
 DNS_CACHE_TTL_SECONDS: int = 300
 
 SECURE_RANDOM: random.SystemRandom = random.SystemRandom()
+TRACKLIST_CANDIDATES_PER_PROVIDER = 2
+
+
+def _tracklist_candidates(releases: list[ScoredRelease], years: set[str]) -> list[int]:
+    """Select at most two credible editions with distinct years from each provider."""
+    ranked = sorted(
+        (index for index, release in enumerate(releases) if release["year"] in years),
+        key=lambda index: releases[index]["score"],
+        reverse=True,
+    )
+    if not ranked:
+        return []
+    cutoff = releases[ranked[0]]["score"] - TRACKLIST_EXACT_BONUS
+    selected: dict[str, set[str]] = defaultdict(set)
+    candidates: list[int] = []
+    for index in ranked:
+        release = releases[index]
+        if release["score"] < cutoff:
+            break
+        source, year = release["source"], release["year"]
+        if source and year and year not in selected[source] and len(selected[source]) < TRACKLIST_CANDIDATES_PER_PROVIDER:
+            selected[source].add(year)
+            candidates.append(index)
+    return candidates
 
 
 class ExternalApiOrchestrator:
@@ -788,6 +813,7 @@ class ExternalApiOrchestrator:
         current_library_year: str | None = None,
         *,
         update_pending: bool = True,
+        tracklist: LibraryTracklist = (),
     ) -> YearLookupResult:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
@@ -799,6 +825,7 @@ class ExternalApiOrchestrator:
             album: Album name
             current_library_year: Year currently stored in the library for this album
             update_pending: Whether the lookup owns updates to the pending queue
+            tracklist: Library tracks or an async reader used for competing years
 
         Returns:
             Tuple of (year or confirmed planned release, is_definitive, confidence_score, year_scores)
@@ -839,6 +866,7 @@ class ExternalApiOrchestrator:
                 log_album=log_album,
                 current_library_year=current_library_year,
                 update_pending=update_pending,
+                tracklist=tracklist,
             )
 
         except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, RuntimeError) as error:
@@ -1009,6 +1037,38 @@ class ExternalApiOrchestrator:
             await self._safe_mark_for_verification(artist, album)
         return None, False, 0, {}
 
+    async def _score_tracklists(self, released: list[ScoredRelease], library: tuple[CatalogTrack, ...], years: set[str]) -> list[ScoredRelease]:
+        """Enrich close year candidates by concrete release, without changing cached records."""
+        clients: dict[str, AppleMusicClient | DiscogsClient | MusicBrainzClient] = {
+            "itunes": self.applemusic_client,
+            "musicbrainz": self.musicbrainz_client,
+        }
+        if self.discogs_token:
+            clients["discogs"] = self.discogs_client
+        scored = released.copy()
+        for index in _tracklist_candidates(released, years):
+            release = released[index]
+            provider = release["source"] or ""
+            if (client := clients.get(provider)) is None:
+                continue
+            try:
+                if release.get("catalog_release_id"):
+                    catalog = await client.get_release_tracklist(release)
+                elif artist := release["artist"]:
+                    # A legacy result can corroborate its own year if the catalog still identifies one edition.
+                    title = release["title"]
+                    evidence = await client.get_catalog_release(artist, (title, title))
+                    catalog = evidence.tracklist if evidence is not None and evidence.year == release["year"] else None
+                else:
+                    continue
+            except ApiRequestError as error:
+                self.console_logger.warning("Could not compare %s tracklist for '%s' (%s): %s", provider, release["title"], release["year"], error)
+                continue
+            if catalog and (bonus := tracklist_bonus(library, catalog, whole_seconds=provider == "discogs")):
+                scored[index] = ScoredRelease(**{**release, "score": release["score"] + bonus})
+                self.console_logger.debug("%s tracklist confirmed '%s' (%s), +%d points", provider, release["title"], release["year"], bonus)
+        return scored
+
     async def _process_api_results(
         self,
         all_releases: list[ScoredRelease],
@@ -1019,6 +1079,7 @@ class ExternalApiOrchestrator:
         log_album: str,
         current_library_year: str | None,
         update_pending: bool = True,
+        tracklist: LibraryTracklist = (),
     ) -> YearLookupResult:
         """Process API results and determine the best release year.
 
@@ -1030,6 +1091,7 @@ class ExternalApiOrchestrator:
             log_album: Album name formatted for logging
             current_library_year: Year currently stored in the library for this album
             update_pending: Whether the lookup owns updates to the pending queue
+            tracklist: Library tracks or an async reader used for competing years
 
         Returns:
             Tuple of (year or confirmed planned release, is_definitive, confidence_score, year_scores)
@@ -1038,6 +1100,11 @@ class ExternalApiOrchestrator:
         today = dt.now(UTC).date()
         released = [release for release in all_releases if (parse_release_date(release.get("release_date")) or today) <= today]
         year_scores = self.year_score_resolver.aggregate_year_scores(released)
+        if tracklist and len(year_scores) > 1:
+            library = tracklist if isinstance(tracklist, tuple) else await tracklist()
+            if library:
+                released = await self._score_tracklists(released, library, set(year_scores))
+                year_scores = self.year_score_resolver.aggregate_year_scores(released)
 
         if not year_scores:
             planned, confidence = select_planned_release(all_releases, album, today)
