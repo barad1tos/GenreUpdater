@@ -12,11 +12,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from core.models.protocols import YearLookupUnavailableError
-from core.models.release_record import CatalogRelease, CatalogTrack, tracklist_bonus
+from core.models.release_record import CatalogRelease, CatalogTrack, PlannedRelease, tracklist_bonus
 from services.api.api_base import ScoredRelease
 from services.api.orchestrator import ExternalApiOrchestrator
 from services.api.request_executor import ApiRequestError
-from services.api.year_scoring import ArtistContext
+from services.api.year_scoring import ArtistContext, create_release_scorer
+from services.api.year_search_coordinator import YearSearchCoordinator
 from tests.factories import create_test_app_config, release_record
 
 if TYPE_CHECKING:
@@ -351,6 +352,100 @@ class TestSafeMarkForVerification:
             await orchestrator._safe_mark_for_verification("Artist", "Album")
 
         mock_error_logger.warning.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conflict", [False, True])
+@pytest.mark.parametrize("lookup_day", [17, 25])
+async def test_planned_date_lookup_confirms_the_manntra_release(orchestrator: ExternalApiOrchestrator, conflict: bool, lookup_day: int) -> None:
+    """Find a same-year planned date even when released catalog candidates can provide older years."""
+    await orchestrator.initialize()
+    records: list[ScoredRelease] = [
+        ScoredRelease(
+            **release_record(title="Wild Hunt", artist="Manntra", year="2026", release_date="2026-12-25", catalog_artist_id=611011034), score=90
+        ),
+        ScoredRelease(**release_record(title="Wild Hunt", artist="Manntra", year="2024", release_date="2024-09-20"), score=85),
+    ]
+    if conflict:
+        records.append(
+            ScoredRelease(
+                **release_record(title="Wild Hunt", artist="Manntra", year="2026", release_date="2026-12-26", catalog_artist_id=611011034), score=80
+            )
+        )
+    inputs = ("Manntra", "Wild Hunt", "Manntra", "Wild Hunt", ArtistContext())
+    with (
+        patch.object(orchestrator, "_initialize_year_search", return_value=inputs),
+        patch.object(orchestrator, "_fetch_all_api_results", return_value=records),
+        patch.object(orchestrator.applemusic_client, "lookup_artist_releases", return_value=[]),
+        patch("services.api.orchestrator.dt", wraps=dt) as clock,
+    ):
+        clock.now.return_value = dt(2026, 12, lookup_day, tzinfo=UTC)
+        value, _, _, _ = await orchestrator.get_album_year("Manntra", "Wild Hunt", planned_release_only=True)
+
+    assert value == (None if conflict else PlannedRelease(date(2026, 12, 25)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("single_date", [date(2026, 8, 29), date(2027, 3, 20)])
+async def test_planned_date_lookup_uses_artist_catalog_after_same_title_single(orchestrator: ExternalApiOrchestrator, single_date: date) -> None:
+    """Use the verified artist's album when iTunes title search only discovers its lead single."""
+    await orchestrator.initialize()
+    orchestrator.release_scorer = create_release_scorer(console_logger=orchestrator.console_logger)
+    artist, title, artist_id = "Fear Factory", "Roboticist", 15773169
+    single = ScoredRelease(
+        **release_record(
+            title="Roboticist - Single",
+            artist=artist,
+            source="itunes",
+            year=str(single_date.year),
+            release_date=single_date.isoformat(),
+            catalog_artist_id=artist_id,
+        ),
+        score=85,
+    )
+    full_album = {
+        "artistName": artist,
+        "artistId": artist_id,
+        "collectionId": 6829719135,
+        "collectionName": title,
+        "collectionType": "Album",
+        "releaseDate": "2027-04-09T07:00:00Z",
+        "trackCount": 11,
+    }
+    inputs = (artist, title, artist, title, ArtistContext())
+    with (
+        patch.object(orchestrator, "_initialize_year_search", return_value=inputs),
+        patch.object(orchestrator, "_fetch_all_api_results", return_value=[single]),
+        patch.object(orchestrator.applemusic_client, "_find_artist_ids", return_value=({artist_id: artist}, None)),
+        patch.object(orchestrator.applemusic_client, "_lookup_artist_albums", return_value=[full_album]),
+        patch("services.api.orchestrator.dt", wraps=dt) as clock,
+    ):
+        clock.now.return_value = dt(2026, 12, 17, tzinfo=UTC)
+        value, _, _, _ = await orchestrator.get_album_year(artist, title, planned_release_only=True)
+
+    assert value == PlannedRelease(date(2027, 4, 9))
+
+
+@pytest.mark.asyncio
+async def test_planned_date_lookup_checks_other_providers_for_cyrillic(orchestrator: ExternalApiOrchestrator) -> None:
+    """A past record from the first catalog must leave other enabled date sources reachable."""
+    await orchestrator.initialize()
+    artist, title = "Мандрівники", "Мандрівка"
+    past = ScoredRelease(**release_record(title=title, artist=artist, year="2024", release_date="2024-08-29"), score=85)
+    future = ScoredRelease(
+        **release_record(title=title, artist=artist, year="2027", catalog_artist_id="artist-id", release_date="2027-04-09"), score=85
+    )
+    inputs = (artist, title, artist, title, ArtistContext())
+    with (
+        patch.object(orchestrator, "_initialize_year_search", return_value=inputs),
+        patch.object(YearSearchCoordinator, "_try_script_optimized_search", return_value=[past]),
+        patch.object(YearSearchCoordinator, "_execute_standard_api_search", return_value=[past, future]),
+        patch("services.api.orchestrator.dt", wraps=dt) as clock,
+    ):
+        clock.now.return_value = dt(2026, 12, 17, tzinfo=UTC)
+        value, _, _, _ = await orchestrator.get_album_year(artist, title, planned_release_only=True)
+
+    assert value == PlannedRelease(date(2027, 4, 9))
 
 
 class TestSafeRemoveFromPending:

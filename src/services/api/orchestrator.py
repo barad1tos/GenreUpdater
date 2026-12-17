@@ -826,6 +826,7 @@ class ExternalApiOrchestrator:
         *,
         update_pending: bool = True,
         tracklist: LibraryTracklist = (),
+        planned_release_only: bool = False,
     ) -> YearLookupResult:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
@@ -838,6 +839,7 @@ class ExternalApiOrchestrator:
             current_library_year: Year currently stored in the library for this album
             update_pending: Whether the lookup owns updates to the pending queue
             tracklist: Library tracks or an async reader used for competing years
+            planned_release_only: Confirm a date on or after today without ranking released years or updating the queue.
 
         Returns:
             Tuple of (year or confirmed planned release, is_definitive, confidence_score, year_scores)
@@ -864,9 +866,13 @@ class ExternalApiOrchestrator:
 
         # Main processing
         try:
-            # Fetch and process API results
-            all_releases = await self._fetch_all_api_results(artist_norm, album_norm, artist_context, log_artist, log_album)
+            if planned_release_only:
+                scheduled_candidates = await self._fetch_all_api_results(
+                    artist_norm, album_norm, artist_context, log_artist, log_album, planned_release_only=True
+                )
+                return await self._discover_planned_release(scheduled_candidates, artist_norm, album, artist_context)
 
+            all_releases = await self._fetch_all_api_results(artist_norm, album_norm, artist_context, log_artist, log_album)
             if not all_releases:
                 return await self._handle_no_results(artist, album, log_artist=log_artist, log_album=log_album, update_pending=update_pending)
 
@@ -881,7 +887,7 @@ class ExternalApiOrchestrator:
                 tracklist=tracklist,
             )
 
-        except (aiohttp.ClientError, TimeoutError, ValueError, KeyError, RuntimeError) as error:
+        except (ApiRequestError, aiohttp.ClientError, TimeoutError, ValueError, KeyError, RuntimeError) as error:
             self.console_logger.warning(
                 "Year lookup failed for '%s - %s' (%s); traceback in the error log", log_artist, log_album, type(error).__name__, extra=PLAIN_TEXT
             )
@@ -1025,9 +1031,26 @@ class ExternalApiOrchestrator:
         artist_context: ArtistContext,
         log_artist: str,
         log_album: str,
+        *,
+        planned_release_only: bool = False,
     ) -> list[ScoredRelease]:
         """Fetch scored releases from all API providers with script-aware logic."""
-        return await self.year_search_coordinator.fetch_all_api_results(artist_norm, album_norm, artist_context, log_artist, log_album)
+        return await self.year_search_coordinator.fetch_all_api_results(
+            artist_norm, album_norm, artist_context, log_artist, log_album, planned_release_only=planned_release_only
+        )
+
+    async def _discover_planned_release(self, releases: list[ScoredRelease], artist: str, album: str, context: ArtistContext) -> YearLookupResult:
+        """Confirm a date, looking beyond same-title singles when the title search falls short."""
+        today = dt.now(UTC).date()
+        planned, confidence = select_planned_release(releases, album, today, date_only=True)
+        if planned is None:
+            records = await self.applemusic_client.lookup_artist_releases(artist, album, f"{artist} {album}")
+            artist_releases = self.applemusic_client.score_records(records, artist, album, context)
+            planned, confidence = select_planned_release([*releases, *artist_releases], album, today, date_only=True)
+        if planned is None:
+            self.console_logger.info("No confirmed planned date for '%s - %s'", artist, album)
+            return None, False, 0, {}
+        return planned, True, confidence, {planned.year: confidence}
 
     async def _handle_no_results(
         self, artist: str, album: str, *, log_artist: str, log_album: str, update_pending: bool = True

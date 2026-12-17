@@ -140,6 +140,8 @@ class YearSearchCoordinator:
         artist_context: ArtistContext,
         log_artist: str,
         log_album: str,
+        *,
+        planned_release_only: bool = False,
     ) -> list[ScoredRelease]:
         """Fetch scored releases from all API providers with script-aware logic.
 
@@ -149,6 +151,7 @@ class YearSearchCoordinator:
             artist_context: Artist region and activity period for scoring
             log_artist: Artist name as shown in logs
             log_album: Album name as shown in logs
+            planned_release_only: Check every enabled provider for upcoming dates before choosing a candidate.
 
         Returns:
             Scored releases, or an empty list when every queried provider answered without a match
@@ -165,7 +168,7 @@ class YearSearchCoordinator:
         primary_script = artist_script if artist_script != ScriptType.UNKNOWN else album_script
 
         script_results = None
-        if primary_script not in (ScriptType.LATIN, ScriptType.UNKNOWN):
+        if not planned_release_only and primary_script not in (ScriptType.LATIN, ScriptType.UNKNOWN):
             script_results = await self._try_script_optimized_search(
                 primary_script, artist_norm, album_norm, artist_context, tally=tally, album_title=log_album
             )

@@ -443,6 +443,7 @@ class MockExternalApiService:
         *,
         update_pending: bool = True,
         tracklist: LibraryTracklist = (),
+        planned_release_only: bool = False,
     ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Get album year from external sources.
 
@@ -452,6 +453,7 @@ class MockExternalApiService:
             current_library_year: Current year in library
             update_pending: Whether the lookup owns updates to the pending queue
             tracklist: Library tracks or an async reader for available evidence
+            planned_release_only: Request only a planned release, which this stub does not supply.
 
         Returns:
             Tuple of (year, is_definitive, confidence_score, year_scores)
@@ -459,7 +461,7 @@ class MockExternalApiService:
         self.get_album_year_calls.append((artist, album, current_library_year))
         self.album_tracklists.append(tracklist)
         self.pending_update_flags.append(update_pending)
-        return self.get_album_year_response
+        return (None, False, 0, {}) if planned_release_only else self.get_album_year_response
 
     async def get_artist_activity_period(
         self,
