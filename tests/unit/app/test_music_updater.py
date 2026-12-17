@@ -1165,8 +1165,9 @@ class TestPendingVerificationWrites:
             lookup.assert_awaited_once_with("A", "B", update_pending=False, tracklist=ANY)
         else:
             lookup.assert_not_awaited()
-        if not provider_year:
             fetch.assert_not_awaited()
+        if not provider_year:
+            fetch.assert_awaited_once_with(artist="A", force_refresh=True)
         write.assert_not_awaited()
         persist.assert_not_awaited()
         pending.remove_from_pending.assert_not_awaited()
@@ -1207,7 +1208,8 @@ class TestPendingVerificationWrites:
         second_written = second.copy(year="2004", year_set_by_mgu="2004")
         updater, persist, remove = self._updater(first, [first_written])
         updater.app_config.logs_base_dir = str(tmp_path)
-        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[first, second], [first_written, second]])
+        fetch = AsyncMock(return_value=[first, second])
+        updater.track_processor.fetch_tracks_async = fetch
         index = {track.id: TrackState("2004", "purchased") for track in (first, second)}
         monkeypatch.setattr(updater.deps.ap_client, "fetch_all_track_states", AsyncMock(return_value=index))
         updater.year_retriever.write_album_year = AsyncMock(
@@ -1226,6 +1228,7 @@ class TestPendingVerificationWrites:
         recheck.assert_awaited_once_with("A", "B", expected_entry=ANY)
 
         persist.reset_mock()
+        fetch.return_value = [first_written, second]
         await updater.run_verify_pending()
 
         persist.assert_awaited_once_with([self._year_change(second, "2004")])
@@ -1352,7 +1355,8 @@ class TestPendingVerificationWrites:
         deps.ap_client.fetch_all_track_states = AsyncMock(
             return_value={first.id: TrackState("2004", "purchased"), second.id: TrackState("1999", "purchased")}
         )
-        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[first], [second]])
+        library = {first.artist: [first], second.artist: [second]}
+        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=lambda *, artist, **_options: library[artist])
         updater.year_retriever.write_album_year = AsyncMock(
             side_effect=[([first.copy(year="2004")], [first_change]), ([second.copy(year="1999")], [second_change])]
         )
@@ -1592,7 +1596,8 @@ class TestPendingVerificationWrites:
             initial_rows = [editable, prerelease.copy(id="")]
         elif source == "stale":
             initial_rows = [editable, released]
-        updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[initial_rows, [editable, released]])
+        fetch = AsyncMock(return_value=initial_rows)
+        updater.track_processor.fetch_tracks_async = fetch
         updater.track_processor.fetch_tracks_by_ids = AsyncMock(return_value=[prerelease])
         verify_timestamp = AsyncMock()
         read_index = AsyncMock(return_value={"1": TrackState("1999", "purchased"), "2": TrackState("1999", "prerelease")})
@@ -1612,6 +1617,7 @@ class TestPendingVerificationWrites:
             assert verify_timestamp.await_count == (0 if dry_run else 1)
 
             read_index.return_value = {"1": TrackState("1999", "purchased"), "2": TrackState("1999", "purchased")}
+            fetch.return_value = [editable, released]
             await updater.run_verify_pending(_force=True)
 
         write.assert_awaited_once()
@@ -1666,7 +1672,8 @@ class TestPendingVerificationWrites:
         if next_album_interrupted:
             second = TrackDict(id="2", name="U", artist="C", album="D", year="1999")
             monkeypatch.setattr(updater.deps, "pending_verification_service", self._due(("A", "B"), ("C", "D")))
-            updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=[[track], [second]])
+            library = {track.artist: [track], second.artist: [second]}
+            updater.track_processor.fetch_tracks_async = AsyncMock(side_effect=lambda *, artist, **_options: library[artist])
             write.side_effect = [write_result, error]
         elif failure == "pending-queue":
             remove.side_effect = error
@@ -1919,7 +1926,7 @@ async def test_pending_year_search_checks_live_tracklist(tmp_path: Path, library
     tracks = await updater.track_processor.fetch_tracks_async(artist="Artist")
     current = [tracks[0].copy(duration_ms=141136), *tracks[1:]]
     observed = {"": current, "duration": [current[0].copy(duration_ms=183400), *current[1:]], "removed": []}
-    fetch = AsyncMock(side_effect=[current, observed[library_edit]])
+    fetch = AsyncMock(side_effect=[current, current, observed[library_edit]])
 
     async def score_year(
         *_inputs: object, tracklist: Callable[[], Awaitable[tuple[CatalogTrack, ...]]], **_options: object
@@ -2024,6 +2031,76 @@ async def test_pending_ep_aliases_close_after_catalog_confirmation(
     if not concurrent_edit:
         logger = cast("MockLogger", updater.console_logger)
         assert any(f"{provider} release 6838291582" in message for message in logger.info_messages)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    ["catalog", "reverse_alias", "persistent_ids", "wrong_year", "partial", "changed_live", "changed_queue", "queued_alias", "wrong_history"],
+)
+async def test_single_pending_halfwayhouse_alias(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str) -> None:
+    """A settled four-track album can acknowledge its lone pending alias without a Music.app write."""
+    updater = await pending_recovery_updater(tmp_path)
+    queue = updater.deps.pending_verification_service
+    artist, album, queued_title = "Ren, Lily Fangz & Chris Webby", "HALFWAYHOUSE", "HALFWAYHOUSE - EP"
+    if evidence == "reverse_alias":
+        album, queued_title = queued_title, album
+    await queue.mark_for_verification(artist, queued_title)
+    tracklist = (
+        CatalogTrack("HALFWAYHOUSE", 224674),
+        CatalogTrack("Falling Down Again", 160000),
+        CatalogTrack("The Revolution Will Be Televised", 141951),
+        CatalogTrack("State Of The Arts", 170870),
+    )
+    tracks = [
+        TrackDict(
+            id=f"{index:016X}",
+            name=track.name,
+            duration_ms=track.duration_ms,
+            artist=artist,
+            album_artist=artist,
+            album=album,
+            year="2026",
+            release_year="2026",
+            track_status="subscription",
+        )
+        for index, track in enumerate(tracklist, start=1)
+    ]
+    if evidence == "persistent_ids":
+        await updater.deps.library_snapshot_service.save_snapshot([track.copy(album=queued_title) for track in tracks])
+    elif evidence == "wrong_history":
+        await updater.deps.library_snapshot_service.save_snapshot([tracks[0].copy(id="0000000000000010", name="Different song", album=queued_title)])
+    fetch = AsyncMock(return_value=tracks)
+    updater.track_processor.fetch_tracks_async = fetch
+    lookup = AsyncMock(side_effect=YearLookupUnavailableError("no provider"))
+    monkeypatch.setattr(updater.deps.external_api_service, "get_album_year", lookup)
+    updater.year_retriever.write_album_year = AsyncMock()
+
+    async def read_catalog(*_inputs: object, **_options: object) -> CatalogRelease:
+        """Return the verified catalog evidence and optionally change the live state during the lookup."""
+        if evidence == "changed_live":
+            fetch.return_value = tracks[:-1]
+        elif evidence == "changed_queue":
+            await queue.record_recheck(artist, queued_title)
+        elif evidence == "queued_alias":
+            await queue.mark_for_verification(artist, album, reason=VerificationReason.PRERELEASE)
+        catalog = tracklist[:-1] if evidence == "partial" else tracklist
+        year = "2025" if evidence == "wrong_year" else "2026"
+        return CatalogRelease("itunes", "6846843091", year, tuple(track.name for track in catalog), catalog)
+
+    catalog_lookup = AsyncMock(side_effect=read_catalog)
+    monkeypatch.setattr(updater.deps.external_api_service, "get_catalog_release", catalog_lookup, raising=False)
+
+    assert await updater.run_scheduled_pending("changed-search")
+
+    verified = evidence in {"catalog", "reverse_alias", "persistent_ids"}
+    assert (await queue.get_entry(artist, queued_title) is None) is verified
+    assert (await queue.get_entry(artist, album) is not None) is (evidence == "queued_alias")
+    assert catalog_lookup.await_count == int(evidence not in {"persistent_ids", "wrong_history"})
+    assert lookup.await_count == int(evidence in {"wrong_year", "partial", "changed_live", "wrong_history"})
+    schedule = json.loads(updater.pending_reports.schedule_path.read_text(encoding="utf-8"))
+    assert schedule["early_retries"] == ([] if verified else [[artist, queued_title]])
+    updater.year_retriever.write_album_year.assert_not_awaited()
+    assert not list((tmp_path / "csv").glob("changes_pending_*.csv"))
 
 
 @pytest.mark.parametrize("different_id", [False, True])

@@ -781,7 +781,9 @@ class ExternalApiOrchestrator:
             self.future_year_threshold,
         )
 
-    async def get_catalog_release(self, artist: str, titles: tuple[str, str], *, year: str, track_names: tuple[str, ...]) -> CatalogRelease | None:
+    async def get_catalog_release(
+        self, artist: str, titles: tuple[str, str], *, year: str, track_names: tuple[str, ...], library_tracks: tuple[CatalogTrack, ...] = ()
+    ) -> CatalogRelease | None:
         """Return the first catalog's identity evidence that confirms the settled library group.
 
         Args:
@@ -789,6 +791,7 @@ class ExternalApiOrchestrator:
             titles: The two pending titles to confirm.
             year: Already confirmed library year.
             track_names: All tracks in the settled library group.
+            library_tracks: Optional full tracklist for checking alternate editions and durations.
 
         Returns:
             A confirmed release with the same year and track names, if any enabled catalog has one.
@@ -799,11 +802,20 @@ class ExternalApiOrchestrator:
                 continue
             try:
                 evidence = await client.get_catalog_release(artist, titles)
+                if (
+                    evidence is not None
+                    and evidence.matches_library(year, track_names)
+                    and (not library_tracks or tracklist_bonus(library_tracks, evidence.tracklist, whole_seconds=provider == "discogs"))
+                ):
+                    return evidence
+                if (
+                    provider == "itunes"
+                    and library_tracks
+                    and (fallback := await self.applemusic_client.confirm_catalog_tracklist(artist, titles, year=year, tracks=library_tracks))
+                ):
+                    return fallback
             except ApiRequestError as error:
                 self.console_logger.warning("Could not confirm %s identity for '%s' with titles %s: %s", provider, artist, titles, error)
-                continue
-            if evidence is not None and evidence.matches_library(year, track_names):
-                return evidence
         return None
 
     async def get_album_year(

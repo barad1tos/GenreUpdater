@@ -216,6 +216,38 @@ async def test_catalog_release_uses_first_provider_with_matching_library_evidenc
     assert musicbrainz_lookup.await_count == int(source not in {"itunes", "discogs"})
 
 
+@pytest.mark.parametrize("apple_match", [False, True])
+async def test_catalog_release_checks_durations_when_confirming_a_single_alias(orchestrator: ExternalApiOrchestrator, apple_match: bool) -> None:
+    """A conflicting edition cannot supersede a matching discography or other catalog entry."""
+    await orchestrator.initialize()
+    orchestrator.discogs_token = str(orchestrator.config.year_retrieval.api_auth.discogs_token or "")
+    titles = "Together - EP", "Together"
+    track_names = ("Together", "Again")
+    library = (CatalogTrack("Together", 95000), CatalogTrack("Again", 114000))
+    different = (CatalogTrack("Together", 81000), library[1])
+    itunes_proof = CatalogRelease("itunes", "1123", "2020", track_names, library)
+    musicbrainz_proof = CatalogRelease("musicbrainz", "89aa455a-fedd-4542-9c3a-56c2b9284101", "2020", track_names, library)
+    confirm = AsyncMock(return_value=itunes_proof if apple_match else None)
+    with (
+        patch.object(
+            orchestrator.applemusic_client,
+            "get_catalog_release",
+            AsyncMock(return_value=CatalogRelease("itunes", "1122", "2020", track_names, different)),
+        ),
+        patch.object(orchestrator.applemusic_client, "confirm_catalog_tracklist", confirm),
+        patch.object(
+            orchestrator.discogs_client,
+            "get_catalog_release",
+            AsyncMock(return_value=CatalogRelease("discogs", "3344", "2020", track_names, different)),
+        ),
+        patch.object(orchestrator.musicbrainz_client, "get_catalog_release", AsyncMock(return_value=musicbrainz_proof)),
+    ):
+        proof = await orchestrator.get_catalog_release("Artist", titles, year="2020", track_names=track_names, library_tracks=library)
+
+    assert proof == (itunes_proof if apple_match else musicbrainz_proof)
+    confirm.assert_awaited_once_with("Artist", titles, year="2020", tracks=library)
+
+
 class TestApplyPreferredOrder:
     """Tests for _apply_preferred_order method."""
 
