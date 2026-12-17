@@ -68,6 +68,46 @@ def sample_itunes_result() -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize("primary_has_original", [False, True])
+async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_match(
+    console_logger: logging.Logger, mock_api_request_func: AsyncMock, primary_has_original: bool
+) -> None:
+    """Find the original single when the US storefront only lists its later radio edit."""
+    artist = "Kate Soul and Олексій Копилов"
+    title = "Поламана любов"
+    original = {
+        "wrapperType": "collection",
+        "artistId": 1469660799,
+        "artistName": "Kate Soul & Олексій Копилов",
+        "collectionName": f"{title} - Single",
+        "releaseDate": "2026-02-26T08:00:00Z",
+    }
+    radio_edit = {
+        **original,
+        "artistId": 1155477244,
+        "artistName": "Pivovarov Prod, Kate Soul & Олексій Копилов",
+        "collectionName": f"{title} (Radio Edit) - Single",
+        "releaseDate": "2026-03-06T08:00:00Z",
+    }
+    primary = [original] if primary_has_original else [radio_edit]
+
+    async def request(*, params: dict[str, str], **_options: Any) -> dict[str, Any]:
+        """Return the releases listed by the requested storefront."""
+        if params["entity"] == "album":
+            return {"results": primary if params["country"] == "US" else [original, radio_edit]}
+        return {"results": []}
+
+    mock_api_request_func.side_effect = request
+    client = AppleMusicClient(console_logger, console_logger, mock_api_request_func, ReleaseScorer().score_original_release, MockAnalytics())
+
+    releases = await fetch_and_score(client, artist, title, ArtistContext())
+
+    assert [(release["title"], release["release_date"]) for release in releases] == [(f"{title} - Single", "2026-02-26")]
+    storefronts = [request.kwargs["params"]["country"] for request in mock_api_request_func.await_args_list]
+    assert storefronts == (["US"] if primary_has_original else ["US", "UA"])
+    assert all(request.kwargs["params"]["entity"] == "album" for request in mock_api_request_func.await_args_list)
+
+
 @pytest.mark.parametrize("defect", ["", "different_collection", "missing_track", "wrong_credit"])
 async def test_catalog_release_requires_unambiguous_identity(client: AppleMusicClient, mock_api_request_func: AsyncMock, defect: str) -> None:
     """Use the regional collection by ID only when both searches agree and its songs are complete."""
@@ -518,6 +558,7 @@ class TestFetchAndScore:
         edition = {**catalog_artist, "wrapperType": "collection", "collectionName": f"Home ({suffix}) - EP", "releaseDate": "2020"}
         mock_api_request_func.side_effect = [
             {"results": [edition]},
+            {"results": []},  # Regional album search also lacks the exact credit.
             {"results": [catalog_artist]},
             {"results": [catalog_artist]},
             {
@@ -570,6 +611,7 @@ class TestFetchAndScore:
         first_artists = [{"artistId": namesake_id, "artistName": artist}] if namesake_id else []
         mock_api_request_func.side_effect = [
             {"results": []},
+            {"results": []},
             {"results": first_artists},
             {"results": [catalog_artist]},
             {"results": [release, {**release, "artistName": artist, "collectionName": "A different release"}]},
@@ -579,6 +621,7 @@ class TestFetchAndScore:
         records = await fetch_and_score(client, artist, album, ArtistContext())
 
         assert [call.kwargs["params"].get("term") for call in mock_api_request_func.await_args_list] == [
+            f"{artist} {album}",
             f"{artist} {album}",
             artist,
             "Pianoboy",
@@ -607,7 +650,12 @@ class TestFetchAndScore:
         name = "Piano\u0431\u043e\u0439"
         artist = {"artistId": 337476584, "artistName": name}
         error = ApiRequestError("itunes", client.base_url, "HTTP 503", status=503)
-        answers: list[dict[str, Any] | ApiRequestError] = [{"results": []}, {"results": [artist] if catalog_title else []}, error]
+        answers: list[dict[str, Any] | ApiRequestError] = [
+            {"results": []},
+            {"results": []},
+            {"results": [artist] if catalog_title else []},
+            error,
+        ]
         if catalog_title:
             collection = {**artist, "wrapperType": "collection", "collectionName": catalog_title, "releaseDate": "2020"}
             answers.append({"results": [{**collection, "artistName": "Pianoboy"} if catalog_alias else collection]})

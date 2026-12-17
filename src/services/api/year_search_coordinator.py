@@ -16,6 +16,7 @@ from core.models.protocols import YearLookupUnavailableError
 from core.models.release_record import has_released_year
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.search_strategy import SearchStrategy, detect_search_strategy
+from services.api.applemusic import itunes_storefronts
 from services.api.request_executor import ApiRequestError, refreshing_provider_cache
 from core.models.normalization import normalize_split_title
 
@@ -58,6 +59,7 @@ _REJECTED_TOKEN = frozenset({401, 403})
 
 # Earlier results from the trusted identity lookups can answer only historical lookups.
 _ITUNES_LOOKUP_CACHE = "itunes-artist-lookup-v4"
+_ITUNES_STOREFRONT_CACHE = "itunes-storefront-v1"
 _CACHE_SOURCES = {
     "applemusic": _ITUNES_LOOKUP_CACHE,
     "itunes": _ITUNES_LOOKUP_CACHE,
@@ -398,6 +400,8 @@ class YearSearchCoordinator:
         # The two sides of a split can share a search term, but must not share release results.
         split_title = normalize_split_title(album_title)
         provider_album = split_title if " / " in split_title else album_norm
+        if source == _ITUNES_LOOKUP_CACHE and len(itunes_storefronts(artist_norm, provider_album)) > 1:
+            source = _ITUNES_STOREFRONT_CACHE
         is_discogs = api_client is self.discogs_client
         async with self._api_semaphore:
             if is_discogs and self._discogs_rejected:
