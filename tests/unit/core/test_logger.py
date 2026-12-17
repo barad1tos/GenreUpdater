@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from logging.handlers import QueueListener
 from pathlib import Path as PathLib
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
@@ -29,6 +30,7 @@ from core.logger import (
     get_log_levels_from_config,
     get_loggers,
     get_path_from_config,
+    get_shared_console,
     setup_queue_logging,
     shorten_path,
     spinner,
@@ -500,6 +502,33 @@ class TestGetHtmlReportPath:
 class TestSafeQueueListener:
     """Tests for SafeQueueListener class."""
 
+    def test_stop_drains_queue_and_rotates_main_log(self, tmp_path: Path) -> None:
+        """Finish the current run and keep only the configured number of runs."""
+        from queue import Queue
+
+        log_file = tmp_path / "main.log"
+        run_handler = RunHandler(max_runs=2)
+        log_file.write_text(
+            run_handler.format_run_header("oldest") + "oldest message\n" + run_handler.format_run_header("previous") + "previous message\n",
+            encoding="utf-8",
+        )
+        file_handler = RunTrackingHandler(str(log_file), run_handler=run_handler)
+        log_queue: Queue[logging.LogRecord] = Queue()
+        listener = SafeQueueListener(log_queue, file_handler)
+        listener.start()
+        try:
+            log_queue.put(logging.LogRecord("main_logger", logging.WARNING, __file__, 0, "current message", None, None))
+        finally:
+            listener.stop()
+        listener.stop()
+
+        contents = log_file.read_text(encoding="utf-8")
+        assert contents.count("NEW RUN:") == 2
+        assert contents.count("END RUN:") == 1
+        assert "oldest message" not in contents
+        assert "previous message" in contents
+        assert "current message" in contents
+
     def test_stop_when_thread_exists(self) -> None:
         """Should stop normally when thread exists."""
         import queue
@@ -545,11 +574,10 @@ class TestSafeQueueListener:
         listener = SafeQueueListener(q, handler)
         listener.start()
 
-        with patch.object(
-            SafeQueueListener.__bases__[0],
-            "stop",
-            side_effect=RuntimeError("Thread error"),
-        ):
+        try:
+            with patch.object(QueueListener, "stop", side_effect=RuntimeError("Thread error")):
+                listener.stop()
+        finally:
             listener.stop()
 
 
@@ -631,13 +659,13 @@ class TestSpinner:
         console = Console(force_terminal=True)
 
         async with spinner("Loading...", console=console) as status:
-            assert status is not None
+            assert status.console is console
 
     @pytest.mark.asyncio
     async def test_creates_console_if_not_provided(self) -> None:
-        """Should create console if not provided."""
+        """Should use the shared console if none is provided."""
         async with spinner("Loading...") as status:
-            assert status is not None
+            assert status.console is get_shared_console()
 
     @pytest.mark.asyncio
     async def test_message_is_displayed(self) -> None:
@@ -796,7 +824,7 @@ class TestRunTrackingHandler:
         """Should handle OSError when writing header."""
         log_file = tmp_path / "test.log"
         run_handler = RunHandler()
-        handler = RunTrackingHandler(str(log_file), run_handler=run_handler)
+        handler = RunTrackingHandler(str(log_file), run_handler=run_handler, delay=True)
         handler.setFormatter(logging.Formatter("%(message)s"))
         record = logging.LogRecord(
             name="test",
@@ -807,8 +835,10 @@ class TestRunTrackingHandler:
             args=(),
             exc_info=None,
         )
-        with patch.object(handler.stream, "write", side_effect=OSError("Write failed")):
-            handler.emit(record)
+        log_stream = MagicMock()
+        log_stream.write.side_effect = OSError("Write failed")
+        handler.stream = log_stream
+        handler.emit(record)
         assert handler._header_failed is True
         captured = capsys.readouterr()
         assert "Failed to write log header" in captured.err
@@ -817,19 +847,32 @@ class TestRunTrackingHandler:
     def test_close_handles_close_error(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """Should handle error when closing stream."""
         log_file = tmp_path / "test.log"
-        handler = RunTrackingHandler(str(log_file))
+        handler = RunTrackingHandler(str(log_file), delay=True)
 
-        with patch.object(logging.FileHandler, "close", side_effect=OSError("Close failed")):
-            handler.close()
+        log_stream = MagicMock()
+        log_stream.close.side_effect = OSError("Close failed")
+        handler.stream = log_stream
+        handler.close()
 
         captured = capsys.readouterr()
         assert "Error closing file stream" in captured.err
+
+    def test_close_keeps_inactive_log_unchanged(self, tmp_path: Path) -> None:
+        """Closing an inactive handler must not append an orphaned footer."""
+        log_file = tmp_path / "analytics.log"
+        previous_contents = RunHandler.format_run_header("analytics_logger") + "previous message\n"
+        log_file.write_text(previous_contents, encoding="utf-8")
+
+        handler = RunTrackingHandler(str(log_file), run_handler=RunHandler())
+        handler.close()
+
+        assert log_file.read_text(encoding="utf-8") == previous_contents
 
     def test_close_handles_footer_write_error(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """Should handle error when writing footer."""
         log_file = tmp_path / "test.log"
         run_handler = RunHandler()
-        handler = RunTrackingHandler(str(log_file), run_handler=run_handler)
+        handler = RunTrackingHandler(str(log_file), run_handler=run_handler, delay=True)
         handler.setFormatter(logging.Formatter("%(message)s"))
         record = logging.LogRecord(
             name="test",
@@ -840,9 +883,11 @@ class TestRunTrackingHandler:
             args=(),
             exc_info=None,
         )
+        log_stream = MagicMock()
+        handler.stream = log_stream
         handler.emit(record)
-        with patch.object(handler.stream, "write", side_effect=OSError("Write failed")):
-            handler.close()
+        log_stream.write.side_effect = OSError("Write failed")
+        handler.close()
         captured = capsys.readouterr()
         assert "Failed to write log footer" in captured.err
 
@@ -974,10 +1019,12 @@ class TestSetupQueueLogging:
         result = setup_queue_logging(config, levels, log_files)
         main_logger, error_logger, analytics_logger, db_verify_logger, listener = result
 
-        assert main_logger is not None
-        assert error_logger is not None
-        assert analytics_logger is not None
-        assert db_verify_logger is not None
+        assert (main_logger.name, error_logger.name, analytics_logger.name, db_verify_logger.name) == (
+            "main_logger",
+            "error_logger",
+            "analytics_logger",
+            "db_verify",
+        )
         assert isinstance(listener, SafeQueueListener)
 
         listener.stop()
@@ -1012,10 +1059,12 @@ class TestGetLoggers:
         result = get_loggers(config)
         console, error, analytics, db_verify, listener = result
 
-        assert console is not None
-        assert error is not None
-        assert analytics is not None
-        assert db_verify is not None
+        assert (console.name, error.name, analytics.name, db_verify.name) == (
+            "console_logger",
+            "error_logger",
+            "analytics_logger",
+            "db_verify",
+        )
 
         if listener:
             listener.stop()

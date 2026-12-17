@@ -89,17 +89,21 @@ def get_shared_console() -> Console:
 
 
 class SafeQueueListener(QueueListener):
-    """A QueueListener wrapper that safely handles stop() calls."""
+    """Own and finalize the handlers attached to a logging queue."""
 
     def stop(self) -> None:
-        """Stop the listener thread safely, handling cases where _thread is None."""
+        """Drain the queue before closing its handlers and finalizing their logs."""
+        if not hasattr(self, "_thread") or self._thread is None:
+            return
+
         try:
-            if hasattr(self, "_thread") and self._thread is not None:
-                super().stop()
-            # If _thread is None or doesn't exist, the listener is already stopped
+            super().stop()
         except (AttributeError, RuntimeError, TypeError) as e:
-            # Log the error if possible, but don't crash
             print(f"Warning: Error stopping QueueListener: {e}", file=sys.stderr)
+            return
+
+        for handler in self.handlers:
+            handler.close()
 
 
 # ANSI escape codes for colors - used by CompactFormatter (primarily for files now)
@@ -803,7 +807,7 @@ class RunTrackingHandler(logging.FileHandler):
         self._closed = True
 
         try:
-            if self.run_handler and self.stream and hasattr(self.stream, "write"):
+            if self.run_handler and self._header_written and self.stream and hasattr(self.stream, "write"):
                 footer = self.run_handler.format_run_footer("Logger")
                 # Use self.stream.write for direct writing to the file
                 self.stream.write(footer)
