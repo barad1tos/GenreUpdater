@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from app.app_config import Config
 from core.apple_script_names import FETCH_TRACK_LOCATIONS, FETCH_TRACKS, FETCH_TRACKS_BY_IDS, NO_TRACKS_FOUND
 from core.models.metadata_utils import parse_tracks
 from core.tracks.track_delta import LINE_SEPARATOR
@@ -86,7 +85,7 @@ def error_logger() -> logging.Logger:
 
 @pytest.fixture
 def analytics(
-    app_config: AppConfig,
+    live_app_config: AppConfig,
     console_logger: logging.Logger,
     error_logger: logging.Logger,
 ) -> Analytics:
@@ -97,26 +96,19 @@ def analytics(
         error_logger=error_logger,
         analytics_logger=analytics_logger,
     )
-    return Analytics(config=app_config, loggers=loggers)
-
-
-@pytest.fixture
-def app_config() -> AppConfig:
-    """Load real application config."""
-    config = Config()
-    return config.load()
+    return Analytics(config=live_app_config, loggers=loggers)
 
 
 @pytest.fixture
 def applescript_client(
-    app_config: AppConfig,
+    live_app_config: AppConfig,
     analytics: Analytics,
     console_logger: logging.Logger,
     error_logger: logging.Logger,
 ) -> AppleScriptClient:
     """Create a real AppleScriptClient instance."""
     return AppleScriptClient(
-        config=app_config,
+        config=live_app_config,
         analytics=analytics,
         console_logger=console_logger,
         error_logger=error_logger,
