@@ -25,7 +25,7 @@ from core.models.metadata_utils import is_music_app_running
 from core.models.track_status import can_edit_metadata, is_available_status, is_prerelease_status
 from core.models.validators import is_valid_year
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
-from core.models.release_record import CatalogTrack, PlannedRelease, tracklist_evidence
+from core.models.release_record import CatalogTrack, PlannedRelease, tracklist_bonus, tracklist_evidence
 from core.run_tracking import IncrementalRunTracker
 from core.tracks.artist_renamer import ArtistRenamer
 from core.tracks.genre_manager import GenreManager
@@ -102,6 +102,37 @@ def _same_track_ids(previous: list[TrackDict], current: list[TrackDict], artist:
     """
     prior_ids = [track.id for track in previous if album_group_artist(track) == artist and track.album == previous_title]
     return len(prior_ids) == len(current) and set(prior_ids) == {track.id for track in current}
+
+
+def _settled_alias(tracks: list[TrackDict], previous: list[TrackDict], entry: PendingAlbumEntry, queued_titles: set[str]) -> list[TrackDict]:
+    """Find one settled library group with a compatible title or the original persistent IDs."""
+    artist, title = entry.artist, entry.album
+    groups: dict[str, list[TrackDict]] = {}
+    for track in tracks:
+        if album_group_artist(track) == artist:
+            groups.setdefault(track.album, []).append(track)
+    if title in groups:
+        return []
+    original = [track for track in previous if track.album == title and album_group_artist(track) == artist]
+    overlapping = [rows for rows in groups.values() if _same_track_ids(original, rows, artist, title)]
+    compatible = overlapping or [rows for alias, rows in groups.items() if matches_lookup_release(title, alias, normalize_editions=False)]
+    if len(compatible) != 1:
+        return []
+    (candidate,) = compatible
+    if original and not overlapping and not tracklist_bonus(_catalog_tracks(original), _catalog_tracks(candidate), whole_seconds=False):
+        return []
+    alias = candidate[0].album
+    return [] if alias in queued_titles else _settled_album(candidate, artist, (alias, alias))
+
+
+def _catalog_tracks(tracks: list[TrackDict]) -> tuple[CatalogTrack, ...]:
+    """Project library rows to the names and timings understood by catalogs."""
+    return tuple(CatalogTrack(track.name, track.duration_ms) for track in tracks)
+
+
+def _alias_evidence(tracks: list[TrackDict]) -> set[tuple[str, str, str, str, int | None]]:
+    """Capture the library fields that must agree across two reads of a settled alias."""
+    return {(track.id, track.album, year_text(track.year), track.name, track.duration_ms) for track in tracks}
 
 
 def _unique_pending_tracks(tracks: list[TrackDict]) -> list[TrackDict]:
@@ -428,21 +459,22 @@ class MusicUpdater:
         self,
         entry: PendingAlbumEntry,
         siblings: list[PendingAlbumEntry],
-    ) -> tuple[tuple[PendingAlbumEntry, PendingAlbumEntry], bool] | None:
+        previous: list[TrackDict],
+        queued_titles: set[str],
+    ) -> tuple[tuple[PendingAlbumEntry, ...], bool] | None:
         """Close records for a release whose identity and year are already established.
 
         Args:
             entry: The currently selected queue entry.
             siblings: Other current entries for the same artist eligible for alias matching.
+            previous: Snapshot loaded before checking the batch.
+            queued_titles: The same artist's queued names, including other reasons.
 
         Returns:
-            The confirmed pair and whether it was removed, or None when the identity is unconfirmed.
+            The confirmed entries and whether they were removed, or None when the identity is unconfirmed.
 
         """
-        if not siblings:
-            return None
         artist = entry.artist
-        previous = await self.deps.library_snapshot_service.load_snapshot() or []
         tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=True)
         for sibling in siblings:
             titles = entry.album, sibling.album
@@ -478,7 +510,48 @@ class MusicUpdater:
                     "Deferred verified titles '%s' and '%s' for '%s' because the queue update could not be applied", *titles, artist
                 )
             return aliases, removed
-        return None
+        return await self._close_single_pending_alias(entry, queued_titles, previous, tracks)
+
+    async def _close_single_pending_alias(
+        self, entry: PendingAlbumEntry, queued_titles: set[str], previous: list[TrackDict], tracks: list[TrackDict]
+    ) -> tuple[tuple[PendingAlbumEntry], bool] | None:
+        """Acknowledge one queued name after its live library alias is independently confirmed."""
+        artist = entry.artist
+        if not (current := _settled_alias(tracks, previous, entry, queued_titles)):
+            return None
+        alias = current[0].album
+        titles = (entry.album, alias)
+        if self._skip_locked_pending_album(artist, alias):
+            return None
+
+        if _same_track_ids(previous, current, artist, entry.album):
+            identity = "matching Music.app persistent IDs"
+        else:
+            year = year_text(current[0].year)
+            observed = _alias_evidence(current)
+            library_tracks = _catalog_tracks(current)
+            track_names = tuple(track.name for track in library_tracks)
+            evidence = await self.deps.external_api_service.get_catalog_release(
+                artist, titles, year=year, track_names=track_names, library_tracks=library_tracks
+            )
+            if evidence is None or not evidence.matches_library(year, track_names):
+                return None
+            live = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=True)
+            if _alias_evidence(_settled_alias(live, previous, entry, queued_titles)) != observed:
+                return None
+            identity = f"{evidence.provider} release {evidence.release_id} and its complete track list"
+
+        if any(self._skip_locked_pending_album(artist, title) for title in titles):
+            return None
+        aliases = (entry,)
+        removed = await self.deps.pending_verification_service.remove_confirmed_aliases(aliases, absent_title=alias)
+        if removed:
+            self.console_logger.info("Verified pending title '%s' as '%s' for '%s' using %s", *titles, artist, identity)
+        else:
+            self.console_logger.warning(
+                "Deferred verified title '%s' as '%s' for '%s' because the queue update could not be applied", *titles, artist
+            )
+        return aliases, removed
 
     async def _pending_release_state(
         self, entry: PendingAlbumEntry, album_rows: list[TrackDict], mode: str
@@ -771,11 +844,9 @@ class MusicUpdater:
         verified: list[PendingAlbumEntry] = []
         aliases_closed: set[PendingAlbumEntry] = set()
         aliases_deferred: set[PendingAlbumEntry] = set()
-        possible_aliases = (
-            await pending_verification.get_all_pending_albums()
-            if pending_count > 1 and any(e.reason == VerificationReason.NO_YEAR_FOUND for e in albums_to_verify)
-            else []
-        )
+        check_aliases = any(entry.reason == VerificationReason.NO_YEAR_FOUND for entry in albums_to_verify)
+        possible_aliases = await pending_verification.get_all_pending_albums() if pending_count > 1 and check_aliases else []
+        previous = (await self.deps.library_snapshot_service.load_snapshot() or []) if check_aliases else []
         failed_count = 0
         unavailable_count = 0
         deferred_count = 0
@@ -789,6 +860,7 @@ class MusicUpdater:
                     deferred_count += 1
                     continue
                 if entry.reason == VerificationReason.NO_YEAR_FOUND:
+                    queued_titles = {pending.album for pending in possible_aliases if pending.artist == entry.artist}
                     siblings = [
                         sibling
                         for sibling in possible_aliases
@@ -802,7 +874,7 @@ class MusicUpdater:
                     ]
                     early_pair = schedule is not None and any(schedule.is_early_retry(item) for item in (entry, *siblings))
                     with refresh_provider_cache() if early_pair else nullcontext():
-                        result = await self._close_pending_aliases(entry, siblings)
+                        result = await self._close_pending_aliases(entry, siblings, previous, queued_titles)
                     if result is not None:
                         matched, removed = result
                         if removed:

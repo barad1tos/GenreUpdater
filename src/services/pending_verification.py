@@ -783,21 +783,25 @@ class PendingVerificationService:
                 return release_at
         return entry.last_check_at + timedelta(days=interval_days)
 
-    async def remove_confirmed_aliases(self, aliases: tuple[PendingAlbumEntry, PendingAlbumEntry]) -> bool:
-        """Remove both confirmed names in one update if the queue entries still match.
+    async def remove_confirmed_aliases(
+        self, aliases: tuple[PendingAlbumEntry] | tuple[PendingAlbumEntry, PendingAlbumEntry], *, absent_title: str | None = None
+    ) -> bool:
+        """Remove confirmed names in one update if the queue entries still match.
 
         Args:
-            aliases: The two entries observed before checking the release.
+            aliases: The entries observed before checking the release.
+            absent_title: Another title of the first entry's release that must still be outside the queue.
 
         Returns:
-            Whether both pending entries were removed.
+            Whether all the selected pending entries were removed.
 
         """
         expected = {self._generate_album_key(alias.artist, alias.album): alias for alias in aliases}
+        absent_key = self._generate_album_key(aliases[0].artist, absent_title) if absent_title is not None else None
 
         def remove_aliases(entries: PendingQueue) -> bool:
-            """Keep the whole pair when either record changed during verification."""
-            if any(entries.get(key) != alias for key, alias in expected.items()):
+            """Keep the selection when a record changed during verification."""
+            if (absent_key is not None and absent_key in entries) or any(entries.get(key) != alias for key, alias in expected.items()):
                 return False
             for key in expected:
                 del entries[key]

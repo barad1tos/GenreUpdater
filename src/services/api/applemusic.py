@@ -22,7 +22,7 @@ from typing import Any, TYPE_CHECKING
 from core.analytics_decorator import track_instance_method
 
 from core.models.normalization import normalize_for_matching, normalize_split_title, search_names
-from core.models.release_record import CatalogRelease, CatalogTrack, has_released_year, parse_release_date
+from core.models.release_record import CatalogRelease, CatalogTrack, has_released_year, parse_release_date, tracklist_bonus
 from core.models.script_detection import has_cyrillic
 from core.tracks.year_utils import normalize_collaboration_artist
 from services.api.api_base import BaseApiClient, ScoredRelease
@@ -232,6 +232,27 @@ class AppleMusicClient(BaseApiClient):
                     return evidence
             if len(ids) > 1:
                 return None
+        return None
+
+    async def confirm_catalog_tracklist(
+        self, artist: str, titles: tuple[str, str], *, year: str, tracks: tuple[CatalogTrack, ...]
+    ) -> CatalogRelease | None:
+        """Confirm the complete settled tracklist against releases in the lead artist's catalog."""
+        lead = normalize_collaboration_artist(artist)
+        for name in dict.fromkeys((lead, lead.partition(", ")[0])):
+            artists, alternate_error = await self._find_artist_ids(name)
+            if not artists:
+                continue
+            albums = await self._lookup_artist_albums(list(artists))
+            candidates = [
+                album for album in albums if str(album.get("releaseDate", "")).startswith(f"{year}-") and album.get("trackCount") == len(tracks)
+            ]
+            for collection_id in sorted(_collection_ids(candidates, artist, titles)):
+                release = await self._lookup_catalog_release(str(collection_id), artist, titles, self.country_code)
+                if release and release.year == year and tracklist_bonus(tracks, release.tracklist, whole_seconds=False):
+                    return release
+            if alternate_error is not None:
+                raise alternate_error
         return None
 
     async def get_release_tracklist(self, release: ReleaseRecord) -> tuple[CatalogTrack, ...] | None:

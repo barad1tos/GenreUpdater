@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from core.models.release_record import CatalogTrack
 from metrics.analytics import Analytics
 from services.api.applemusic import AppleMusicClient
 from services.api.request_executor import ApiRequestError
@@ -238,6 +239,64 @@ async def test_tracklist_ignores_invalid_cached_fields(
     record: ReleaseRecord = json.loads(json.dumps({**release_record(catalog_release_id="1878102263"), **bad_fields}))
     assert await client.get_release_tracklist(record) is None
     mock_api_request_func.assert_not_awaited()
+
+
+@pytest.mark.parametrize("matching", [True, False])
+async def test_confirm_halfwayhouse_from_artist_catalog(client: AppleMusicClient, mock_api_request_func: AsyncMock, matching: bool) -> None:
+    """Confirm a full tracklist from the lead artist's catalog even if album search misses it."""
+    artist = "Ren, Lily Fangz & Chris Webby"
+    titles = ("HALFWAYHOUSE - EP", "HALFWAYHOUSE")
+    tracks = (
+        CatalogTrack("HALFWAYHOUSE", 224674),
+        CatalogTrack("Falling Down Again", 160000),
+        CatalogTrack("The Revolution Will Be Televised", 141951),
+        CatalogTrack("State Of The Arts", 170870),
+    )
+    albums = [
+        {
+            "wrapperType": "collection",
+            "collectionId": release_id,
+            "collectionName": titles[0],
+            "artistId": 1410768470,
+            "artistName": artist,
+            "releaseDate": "2026-12-11",
+            "trackCount": len(tracks),
+        }
+        for release_id in (6845791361, 6846843091)
+    ]
+
+    def release_details(album: dict[str, Any], *, wrong_recording: bool) -> dict[str, Any]:
+        """Return the edition and all its song rows, optionally with a contradictory duration."""
+        songs = [
+            {
+                "wrapperType": "track",
+                "collectionId": album["collectionId"],
+                "trackId": position,
+                "trackName": track.name,
+                "trackTimeMillis": 180000 if wrong_recording and position == 2 else track.duration_ms,
+            }
+            for position, track in enumerate(tracks, start=1)
+        ]
+        return {"results": [album, *songs]}
+
+    mock_api_request_func.side_effect = [
+        {"results": []},
+        {"results": [{"wrapperType": "artist", "artistId": 1410768470, "artistName": "Ren"}]},
+        {"results": albums},
+        release_details(albums[0], wrong_recording=True),
+        release_details(albums[1], wrong_recording=not matching),
+    ]
+
+    result = await client.confirm_catalog_tracklist(artist, titles, year="2026", tracks=tracks)
+
+    assert (result.release_id if result else None) == ("6846843091" if matching else None)
+    assert [call.kwargs["params"].get("id") for call in mock_api_request_func.await_args_list] == [
+        None,
+        None,
+        "1410768470",
+        "6845791361",
+        "6846843091",
+    ]
 
 
 @pytest.mark.parametrize("catalog_title", ["Home / Else (Deluxe Edition)", "Home / Other (Live)"])

@@ -313,6 +313,7 @@ async def test_pending_verification_refreshes_attempts_report(tmp_path: Path, mo
         patch.object(orchestrator.deps.external_api_service, "get_album_year", lookup),
         patch.object(DatabaseVerifier, "should_auto_verify", return_value=False),
         patch.object(MusicUpdater, "run_main_pipeline"),
+        patch.object(TrackProcessor, "fetch_tracks_async", return_value=[]),
         caplog.at_level(logging.INFO),
     ):
         assert await orchestrator.run_command(CLI().parse_args(flags)) == 0
@@ -366,6 +367,7 @@ async def test_pending_report_retries_without_another_lookup(tmp_path: Path, cap
         patch.object(orchestrator.deps.external_api_service, "get_album_year", lookup),
         patch.object(DatabaseVerifier, "should_auto_verify", return_value=False),
         patch.object(MusicUpdater, "run_main_pipeline"),
+        patch.object(TrackProcessor, "fetch_tracks_async", return_value=[]),
         caplog.at_level(logging.INFO),
     ):
         with patch.object(Path, "replace", fail_report_replace):
