@@ -69,9 +69,9 @@ def _split_release_kind(title: str) -> tuple[str, _ReleaseKind | None]:
     return title, None
 
 
-def release_lookup_query(title: str) -> str:
+def release_lookup_query(title: str, *, normalize_editions: bool = True) -> str:
     """Use the base title for discovery while keeping release kind evidence for confirmation."""
-    return _lookup_title(title, normalize_editions=True, markers=_LOOKUP_EDITION_MARKERS)[0]
+    return _lookup_title(title, normalize_editions=normalize_editions, markers=_LOOKUP_EDITION_MARKERS)[0]
 
 
 def matches_catalog_release(record: ReleaseRecord, album: str, *, edition_markers: list[str] | None = None) -> bool:
@@ -85,6 +85,16 @@ def matches_catalog_release(record: ReleaseRecord, album: str, *, edition_marker
         catalog_kind = None
     return not _ReleaseMatch(requested_kind, catalog_kind, False).has_kind_conflict() and matches_lookup_release(
         record["title"], album, edition_markers=edition_markers
+    )
+
+
+def matches_catalog_titles(title: str, titles: tuple[str, str], *, album_type: str = "", discogs_format: str = "") -> bool:
+    """Check both pending titles against a concrete release, retaining its edition and known kind."""
+    catalog_kind = _discogs_release_kind(discogs_format) if discogs_format else _RELEASE_KINDS.get(album_type.lower())
+    return all(
+        matches_lookup_release(title, requested, normalize_editions=False)
+        and not _ReleaseMatch(_split_release_kind(requested)[1], catalog_kind, False).has_kind_conflict()
+        for requested in titles
     )
 
 

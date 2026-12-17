@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from core.analytics_decorator import track_instance_method
 from core.models.normalization import normalize_for_matching, search_names
-from core.models.release_record import has_released_year
+from core.models.release_record import CatalogRelease, has_released_year, released_catalog_year
 from core.models.script_detection import ScriptType, detect_primary_script
 
 from .api_base import BaseApiClient, ScoredRelease
@@ -22,6 +22,7 @@ from .year_scoring import (
     artist_search_terms,
     confirm_catalog_releases,
     is_transliterated_artist,
+    matches_catalog_titles,
     matches_lookup_release,
     record_for_alias_scoring,
     release_lookup_query,
@@ -116,6 +117,47 @@ def _get_format_details(formats: list[DiscogsFormat]) -> str:
     return ", ".join(format_parts)
 
 
+def _release_artist_credit(rows: object) -> str:
+    """Read the complete Discogs credit, including variations and joining text."""
+    if not isinstance(rows, list):
+        return ""
+    parts: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return ""
+        name, join = row.get("anv") or row.get("name"), row.get("join")
+        if join is None:
+            join = ""
+        if not isinstance(name, str) or not name.strip() or not isinstance(join, str):
+            return ""
+        parts.extend((name.strip(), join.strip()))
+    return " ".join(filter(None, parts))
+
+
+def _release_track_names(rows: object) -> tuple[str, ...] | None:
+    """Read every playable track, descending into side or work indexes."""
+    if not isinstance(rows, list):
+        return None
+    names: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        match row.get("type_"):
+            case "heading":
+                continue
+            case "index":
+                if not (indexed_names := _release_track_names(row.get("sub_tracks"))):
+                    return None
+                names.extend(indexed_names)
+            case "track":
+                if not isinstance(title := row.get("title"), str) or not title.strip() or row.get("sub_tracks"):
+                    return None
+                names.append(title)
+            case _:
+                return None
+    return tuple(names)
+
+
 class DiscogsClient(BaseApiClient):
     """Discogs API client for fetching music metadata.
 
@@ -144,6 +186,63 @@ class DiscogsClient(BaseApiClient):
         self.token = token
         self._make_api_request = make_api_request_func
         self._score_original_release = score_release_func
+
+    async def get_catalog_release(self, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
+        """Find both titles under one concrete Discogs release and read its track list."""
+        matched_ids: set[int] = set()
+        queries = dict.fromkeys(release_lookup_query(title, normalize_editions=False) for title in titles)
+        for query in queries:
+            search = await self._perform_primary_search(artist, query)
+            if not (release_ids := self._catalog_release_ids(search, artist, titles)):
+                return None
+            matched_ids.update(release_ids)
+        if len(matched_ids) != 1:
+            return None
+        (release_id,) = matched_ids
+        details = await self._fetch_discogs_release_details(release_id)
+        return self._read_catalog_release(details, release_id, artist, titles)
+
+    @staticmethod
+    def _catalog_release_ids(response: dict[str, Any] | None, artist: str, titles: tuple[str, str]) -> set[int]:
+        """Collect release IDs from a complete search, excluding master records."""
+        if not response or not isinstance(pagination := response.get("pagination"), dict) or pagination.get("pages") != 1:
+            return set()
+        if not isinstance(results := response.get("results"), list):
+            return set()
+        target_artist = DiscogsClient._normalize_artist_for_matching(artist)
+        ids: set[int] = set()
+        for item in results:
+            if not isinstance(item, dict) or item.get("type") != "release" or not isinstance(title := item.get("title"), str):
+                continue
+            credit, album = DiscogsClient._extract_artist_from_title(title)
+            if not credit or not album or DiscogsClient._normalize_artist_for_matching(credit) != target_artist:
+                continue
+            if any(matches_lookup_release(album, requested, normalize_editions=False) for requested in titles):
+                if type(release_id := item.get("id")) is not int or release_id <= 0:
+                    return set()
+                ids.add(release_id)
+        return ids
+
+    def _read_catalog_release(self, details: dict[str, Any] | None, release_id: int, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
+        """Validate the exact Discogs credit, released year and full edition track list."""
+        if (
+            not details
+            or details.get("id") != release_id
+            or self._normalize_artist_for_matching(_release_artist_credit(details.get("artists"))) != self._normalize_artist_for_matching(artist)
+        ):
+            return None
+        formats = details.get("formats", [])
+        if not isinstance(formats, list) or any(not isinstance(fmt, dict) for fmt in formats):
+            return None
+        if not isinstance(title := details.get("title"), str) or not matches_catalog_titles(
+            title, titles, discogs_format=_get_format_details(formats)
+        ):
+            return None
+        year = released_catalog_year(details.get("released"), datetime.now(UTC).date(), stated_year=self._extract_year_from_detail_data(details))
+        tracks = _release_track_names(details.get("tracklist"))
+        if year is None or not tracks:
+            return None
+        return CatalogRelease("discogs", str(release_id), year, tracks)
 
     @track_instance_method("discogs_release_details")
     async def _fetch_discogs_release_details(self, release_id: int) -> dict[str, Any] | None:

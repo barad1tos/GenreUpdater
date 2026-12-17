@@ -13,8 +13,8 @@ from datetime import UTC, datetime
 from typing import Any, TypedDict, cast, TYPE_CHECKING
 
 from core.analytics_decorator import track_instance_method
-from core.models.normalization import search_names
-from core.models.release_record import has_released_year
+from core.models.normalization import normalize_for_matching, search_names
+from core.models.release_record import CatalogRelease, has_released_year, released_catalog_year
 from core.models.script_detection import ScriptType, detect_primary_script
 from core.models.track_models import MBArtist
 
@@ -24,6 +24,7 @@ from .year_scoring import (
     artist_search_terms,
     confirm_catalog_releases,
     is_transliterated_artist,
+    matches_catalog_titles,
     matches_lookup_release,
     record_for_alias_scoring,
     release_lookup_query,
@@ -62,6 +63,39 @@ def _require_list(response: dict[str, Any] | None, field: str, url: str) -> None
     if response is not None and not isinstance(response.get(field), list):
         api_name, reason = "musicbrainz", f'answer without a "{field}" list'
         raise ApiRequestError(api_name, url, reason)
+
+
+def _release_artist_credit(rows: object) -> str:
+    """Read MusicBrainz's full artist credit with its original join phrases."""
+    if not isinstance(rows, list):
+        return ""
+    parts: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            return ""
+        name, joinphrase = row.get("name"), row.get("joinphrase", "")
+        if not isinstance(name, str) or not name.strip() or not isinstance(joinphrase, str):
+            return ""
+        parts.extend((name, joinphrase))
+    return "".join(parts)
+
+
+def _release_track_names(media: object) -> tuple[str, ...] | None:
+    """Read all MusicBrainz media and reject missing or repeated track rows."""
+    if not isinstance(media, list):
+        return None
+    names: dict[str, str] = {}
+    for medium in media:
+        if not isinstance(medium, dict) or not isinstance(tracks := medium.get("tracks"), list) or medium.get("track-count") != len(tracks):
+            return None
+        for track in tracks:
+            if not isinstance(track, dict):
+                return None
+            track_id, title = track.get("id"), track.get("title")
+            if not isinstance(track_id, str) or not _MBID.fullmatch(track_id) or track_id in names or not isinstance(title, str) or not title.strip():
+                return None
+            names[track_id] = title
+    return tuple(names.values())
 
 
 class LifeSpan(TypedDict, total=False):
@@ -242,6 +276,68 @@ class MusicBrainzClient(BaseApiClient):
         self._make_api_request = make_api_request_func
         self._score_original_release = score_release_func
         self.analytics = analytics
+
+    async def get_catalog_release(self, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
+        """Find both titles under one concrete MusicBrainz release and read all media."""
+        search_url = f"{MUSICBRAINZ_BASE_URL}/release"
+        escaped_artist = self._escape_lucene(artist)
+        matched_ids: set[str] = set()
+        release_titles = dict.fromkeys(release_lookup_query(title, normalize_editions=False) for title in titles)
+        for release_title in release_titles:
+            query = f'artist:"{escaped_artist}" AND release:"{self._escape_lucene(release_title)}"'
+            search = await self._make_api_request("musicbrainz", search_url, params={"query": query, "fmt": "json", "limit": "25"})
+            _require_list(search, "releases", search_url)
+            if not (release_ids := self._catalog_release_ids(search, artist, titles)):
+                return None
+            matched_ids.update(release_ids)
+        if len(matched_ids) != 1:
+            return None
+        (release_id,) = matched_ids
+        details = await self._make_api_request(
+            "musicbrainz", f"{search_url}/{release_id}", params={"inc": "recordings+artist-credits+release-groups", "fmt": "json"}
+        )
+        return self._read_catalog_release(details, release_id, artist, titles)
+
+    @staticmethod
+    def _catalog_release_ids(response: MBApiData | None, artist: str, titles: tuple[str, str]) -> set[str]:
+        """Read IDs only from the complete set of matching concrete release rows."""
+        if not response:
+            return set()
+        results = response["releases"]
+        if response.get("count") != len(results):
+            return set()
+        ids: set[str] = set()
+        for item in results:
+            if not isinstance(item, dict) or not isinstance(title := item.get("title"), str):
+                continue
+            if normalize_for_matching(_release_artist_credit(item.get("artist-credit"))) != normalize_for_matching(artist):
+                continue
+            if any(matches_lookup_release(title, requested, normalize_editions=False) for requested in titles):
+                if not isinstance(release_id := item.get("id"), str) or not _MBID.fullmatch(release_id):
+                    return set()
+                ids.add(release_id)
+        return ids
+
+    @staticmethod
+    def _read_catalog_release(details: MBApiData | None, release_id: str, artist: str, titles: tuple[str, str]) -> CatalogRelease | None:
+        """Validate the requested edition and read its own date and complete track list."""
+        if (
+            not details
+            or details.get("id") != release_id
+            or normalize_for_matching(_release_artist_credit(details.get("artist-credit"))) != normalize_for_matching(artist)
+        ):
+            return None
+        group = details.get("release-group")
+        album_type = group.get("primary-type") if isinstance(group, dict) else None
+        if not isinstance(title := details.get("title"), str) or not matches_catalog_titles(
+            title, titles, album_type=album_type if isinstance(album_type, str) else ""
+        ):
+            return None
+        year = released_catalog_year(details.get("date"), datetime.now(UTC).date())
+        tracks = _release_track_names(details.get("media"))
+        if year is None or not tracks:
+            return None
+        return CatalogRelease("musicbrainz", release_id, year, tracks)
 
     @staticmethod
     def _escape_lucene(term: str) -> str:

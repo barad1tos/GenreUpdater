@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import subprocess
 import time
-from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -22,7 +21,6 @@ from core.apple_script_names import NOTIFY_YEAR_CHANGES
 from core.logger import LogFormat, get_full_log_path
 from core.models.cache_types import SNAPSHOT_VERSION, VerificationReason
 from core.models.metadata_utils import is_music_app_running
-from core.models.normalization import normalize_for_matching
 from core.models.track_status import can_edit_metadata, is_available_status, is_prerelease_status
 from core.models.validators import is_valid_year
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
@@ -447,19 +445,16 @@ class MusicUpdater:
             if _same_track_ids(previous, current, artist, former_title):
                 identity = "matching Music.app persistent IDs"
             elif matches_lookup_release(*titles, normalize_editions=False):
-                evidence = await self.deps.external_api_service.get_catalog_release(artist, titles)
+                evidence = await self.deps.external_api_service.get_catalog_release(
+                    artist, titles, year=year_text(current[0].year), track_names=tuple(track.name for track in current)
+                )
                 if evidence is None:
                     continue
                 tracks = await self.track_processor.fetch_tracks_async(artist=artist, force_refresh=True)
                 current = _settled_album(tracks, artist, titles)
-                collection_id, catalog_year, names = evidence
-                if (
-                    not current
-                    or year_text(current[0].year) != catalog_year
-                    or Counter(map(normalize_for_matching, names)) != Counter(normalize_for_matching(track.name) for track in current)
-                ):
+                if not current or not evidence.matches_library(year_text(current[0].year), (track.name for track in current)):
                     continue
-                identity = f"iTunes collection {collection_id} and its complete track list"
+                identity = f"{evidence.provider} release {evidence.release_id} and its complete track list"
             else:
                 continue
             if any(self._skip_locked_pending_album(artist, title) for title in titles):

@@ -98,7 +98,11 @@ async def test_catalog_release_requires_unambiguous_identity(client: AppleMusicC
 
     result = await client.get_catalog_release(artist, titles)
 
-    assert result == (None if defect else (6838291582, "2020", ("Хто ти", "Друг")))
+    if defect:
+        assert result is None
+    else:
+        assert result is not None
+        assert (result.provider, result.release_id, result.year, result.track_names) == ("itunes", "6838291582", "2020", ("Хто ти", "Друг"))
     calls = [request.kwargs["params"] for request in mock_api_request_func.await_args_list]
     assert [params["country"] for params in calls] == (["US", "UA", "UA"] if defect == "different_collection" else ["US", "UA", "UA", "UA"])
     if not defect:

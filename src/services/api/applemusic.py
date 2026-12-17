@@ -22,7 +22,7 @@ from typing import Any, TYPE_CHECKING
 from core.analytics_decorator import track_instance_method
 
 from core.models.normalization import normalize_for_matching, normalize_split_title, search_names
-from core.models.release_record import has_released_year, parse_release_date
+from core.models.release_record import CatalogRelease, has_released_year, parse_release_date
 from core.models.script_detection import has_cyrillic
 from core.tracks.year_utils import normalize_collaboration_artist
 from services.api.api_base import BaseApiClient, ScoredRelease
@@ -39,7 +39,6 @@ if TYPE_CHECKING:
 
 # iTunes Search API base URL
 ITUNES_BASE_URL: str = "https://itunes.apple.com"
-type CatalogRelease = tuple[int, str, tuple[str, ...]]  # Collection ID, confirmed year, and complete track list.
 
 
 def _collection_ids(results: list[dict[str, Any]], artist: str, titles: tuple[str, str]) -> set[int]:
@@ -108,7 +107,7 @@ def _read_catalog_release(
         songs[track_id] = name
     if len(songs) != track_count:
         return None
-    return collection_id, str(released.year), tuple(songs.values())
+    return CatalogRelease("itunes", str(collection_id), str(released.year), tuple(songs.values()))
 
 
 def _results_of(response: dict[str, Any], url: str) -> list[dict[str, Any]]:

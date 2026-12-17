@@ -12,8 +12,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from core.models.protocols import YearLookupUnavailableError
+from core.models.release_record import CatalogRelease
 from services.api.api_base import ScoredRelease
 from services.api.orchestrator import ExternalApiOrchestrator
+from services.api.request_executor import ApiRequestError
 from tests.factories import create_test_app_config
 
 if TYPE_CHECKING:
@@ -132,6 +134,36 @@ async def orchestrator(
 
     if orch.session is not None and not orch.session.closed:
         await orch.close()
+
+
+@pytest.mark.parametrize("source", ["itunes", "discogs", "musicbrainz", "musicbrainz_without_discogs", "no_proof"])
+async def test_catalog_release_uses_first_provider_with_matching_library_evidence(orchestrator: ExternalApiOrchestrator, source: str) -> None:
+    """A partial, conflicting or unavailable result lets the next enabled provider confirm identity."""
+    await orchestrator.initialize()
+    titles = "Together", "Together - Single"
+    track_names = ("Again", "Again")
+    itunes_proof = CatalogRelease("itunes", "1122", "2020", ("Again", "Again"))
+    discogs_proof = CatalogRelease("discogs", "3344", "2020", ("Again", "Again"))
+    musicbrainz_proof = CatalogRelease("musicbrainz", "89aa455a-fedd-4542-9c3a-56c2b9284101", "2020", (" again ", "Again"))
+    itunes_lookup = AsyncMock(return_value=itunes_proof if source == "itunes" else CatalogRelease("itunes", "1122", "2020", ("Again", "Another")))
+    discogs_lookup = AsyncMock(return_value=discogs_proof if source == "discogs" else CatalogRelease("discogs", "3344", "2019", track_names))
+    musicbrainz_lookup = AsyncMock(return_value=None if source == "no_proof" else musicbrainz_proof)
+    if source == "musicbrainz":
+        discogs_lookup.side_effect = ApiRequestError("discogs", "https://api.discogs.com", "unavailable", status=503)
+    orchestrator.discogs_token = "" if source == "musicbrainz_without_discogs" else "configured"
+
+    with (
+        patch.object(orchestrator.applemusic_client, "get_catalog_release", itunes_lookup),
+        patch.object(orchestrator.discogs_client, "get_catalog_release", discogs_lookup),
+        patch.object(orchestrator.musicbrainz_client, "get_catalog_release", musicbrainz_lookup),
+    ):
+        evidence = await orchestrator.get_catalog_release("Artist", titles, year="2020", track_names=track_names)
+
+    expected = {"itunes": itunes_proof, "discogs": discogs_proof, "musicbrainz": musicbrainz_proof, "musicbrainz_without_discogs": musicbrainz_proof}
+    assert evidence == expected.get(source)
+    itunes_lookup.assert_awaited_once_with("Artist", titles)
+    assert discogs_lookup.await_count == int(source not in {"itunes", "musicbrainz_without_discogs"})
+    assert musicbrainz_lookup.await_count == int(source not in {"itunes", "discogs"})
 
 
 class TestApplyPreferredOrder:

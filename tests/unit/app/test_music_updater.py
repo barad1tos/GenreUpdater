@@ -9,7 +9,7 @@ import sys
 import threading
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -22,7 +22,7 @@ from core.apple_script_names import NOTIFY_YEAR_CHANGES, UPDATE_PROPERTY
 from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
 from core.models.protocols import PendingVerificationServiceProtocol, YearLookupFailedError, YearLookupUnavailableError
-from core.models.release_record import PlannedRelease
+from core.models.release_record import CatalogRelease, PlannedRelease
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
 from core.tracks.prerelease_handler import waits_for_album_release
@@ -1910,9 +1910,19 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
     cast(AsyncMock, restarted.deps.external_api_service.get_album_year).assert_not_awaited()
 
 
-@pytest.mark.parametrize(("scheduled", "concurrent_edit"), [(True, False), (False, False), (False, True)])
+@pytest.mark.parametrize(
+    ("provider", "scheduled", "concurrent_edit"),
+    [
+        ("itunes", True, ""),
+        ("itunes", False, ""),
+        ("itunes", False, "queue"),
+        ("discogs", False, ""),
+        ("musicbrainz", True, ""),
+        ("musicbrainz", False, "tracklist"),
+    ],
+)
 async def test_pending_ep_aliases_close_after_catalog_confirmation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scheduled: bool, concurrent_edit: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Literal["itunes", "discogs", "musicbrainz"], scheduled: bool, concurrent_edit: str
 ) -> None:
     """Close both spellings of a verified EP without recording a Music.app write."""
     updater = await pending_recovery_updater(tmp_path)
@@ -1935,18 +1945,21 @@ async def test_pending_ep_aliases_close_after_catalog_confirmation(
         )
         for index, name in enumerate(track_names, start=1)
     ]
-    updater.track_processor.fetch_tracks_async = AsyncMock(return_value=tracks)
+    fetch_tracks = AsyncMock(return_value=tracks)
+    updater.track_processor.fetch_tracks_async = fetch_tracks
     year_lookup = AsyncMock(return_value=(None, False, 0, {}))
     monkeypatch.setattr(updater.deps.external_api_service, "get_album_year", year_lookup)
 
-    async def confirm_catalog(*_inputs: object) -> tuple[int, str, tuple[str, ...]]:
-        """Simulate another process changing the sibling while the catalog is in flight."""
+    async def confirm_catalog(*_inputs: object, **_options: object) -> CatalogRelease:
+        """Simulate a queue or library change while the catalog is in flight."""
         assert refreshing_provider_cache() is scheduled
-        if concurrent_edit:
+        if concurrent_edit == "queue":
             other = PendingVerificationService(updater.app_config, updater.console_logger, updater.error_logger)
             await other.initialize()
             await other.record_recheck(artist, catalog_title)
-        return 6838291582, "2026", track_names
+        elif concurrent_edit == "tracklist":
+            fetch_tracks.return_value = [tracks[0].copy(name="Other Track"), *tracks[1:]]
+        return CatalogRelease(provider, "6838291582", "2026", track_names)
 
     catalog_lookup = AsyncMock(side_effect=confirm_catalog)
     monkeypatch.setattr(updater.deps.external_api_service, "get_catalog_release", catalog_lookup, raising=False)
@@ -1962,16 +1975,25 @@ async def test_pending_ep_aliases_close_after_catalog_confirmation(
     else:
         await updater.run_verify_pending(_force=True)
 
-    if concurrent_edit:
+    if concurrent_edit == "queue":
         assert await queue.get_attempt_count(artist, album) == 1
         assert await queue.get_attempt_count(artist, catalog_title) == 2
+    elif concurrent_edit == "tracklist":
+        assert await queue.get_entry(artist, album) is not None
+        assert await queue.get_entry(artist, catalog_title) is not None
     else:
         assert await queue.get_entry(artist, album) is None
         assert await queue.get_entry(artist, catalog_title) is None
-    catalog_lookup.assert_awaited_once_with(artist, (album, catalog_title))
-    year_lookup.assert_not_awaited()
+    if concurrent_edit == "tracklist":
+        assert catalog_lookup.await_args_list[0].kwargs == {"year": "2026", "track_names": track_names}
+    else:
+        catalog_lookup.assert_awaited_once_with(artist, (album, catalog_title), year="2026", track_names=track_names)
+        year_lookup.assert_not_awaited()
     updater.year_retriever.write_album_year.assert_not_awaited()
     assert not list((tmp_path / "csv").glob("changes_pending_*.csv"))
+    if not concurrent_edit:
+        logger = cast("MockLogger", updater.console_logger)
+        assert any(f"{provider} release 6838291582" in message for message in logger.info_messages)
 
 
 @pytest.mark.parametrize("different_id", [False, True])
