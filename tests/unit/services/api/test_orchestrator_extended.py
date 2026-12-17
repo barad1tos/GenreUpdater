@@ -173,6 +173,7 @@ async def test_year_search_uses_matching_tracklist_to_rank_editions(orchestrator
         ((CatalogTrack("Again", 142000), CatalogTrack("again", 234000)), False, 18),
         ((CatalogTrack("Again", 141000), CatalogTrack("again", 234000)), True, 14),
         ((CatalogTrack("Again", 141136), CatalogTrack("Again")), False, 8),
+        ((CatalogTrack("Again", 154000), CatalogTrack("Again")), False, 0),
         ((CatalogTrack("Again", 154000), CatalogTrack("again", 234000)), False, 0),
         ((CatalogTrack("Again", 141136), CatalogTrack("Other", 234000)), False, 0),
         ((CatalogTrack("Again", 141136),), False, 0),

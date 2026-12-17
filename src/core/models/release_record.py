@@ -1,6 +1,7 @@
 """The release record every provider client hands to the scorer and the provider result cache stores."""
 
 # Keep annotations evaluated so TypedDict exposes the correct runtime key metadata.
+from bisect import bisect_left
 from calendar import monthrange
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -70,11 +71,6 @@ def tracklist_evidence(tracks: Iterable[CatalogTrack]) -> TracklistEvidence:
     return {}
 
 
-def tracklist_still_current(expected: Sequence[CatalogTrack], observed: Sequence[CatalogTrack]) -> bool:
-    """Require the fresh library read to agree with the evidence used for scoring."""
-    return Counter(expected) == Counter(observed)
-
-
 TRACKLIST_EXACT_BONUS = 28
 
 
@@ -97,17 +93,19 @@ def tracklist_bonus(library: Sequence[CatalogTrack], catalog: Sequence[CatalogTr
     ):
         return 0
 
-    # Sort lengths only within a repeated title. Library playlist order need not be album order.
+    tolerance_ms = 1000 if whole_seconds else 1500
     differences: list[int] = []
     for name, library_values in library_groups.items():
         library_times = sorted(value for value in library_values if value > 0)
         catalog_times = sorted(value for value in catalog_groups[name] if value > 0)
-        if len(library_times) == len(catalog_times) == len(library_values):
-            differences.extend(abs(left - right) for left, right in zip(library_times, catalog_times, strict=True))
+        for library_time in library_times:
+            index = bisect_left(catalog_times, library_time - tolerance_ms)
+            if index < len(catalog_times) and catalog_times[index] <= library_time + tolerance_ms:
+                differences.append(abs(library_time - catalog_times.pop(index)))
+        # Remaining known times need distinct untimed counterparts for this title.
+        if len(library_times) + len(catalog_times) > len(library_values):
+            return 0
 
-    tolerance_ms = 1000 if whole_seconds else 1500
-    if any(difference > tolerance_ms for difference in differences):
-        return 0
     if len(differences) != len(library):
         return 8
     if whole_seconds:

@@ -1910,16 +1910,16 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed_during_lookup", [False, True])
-async def test_pending_year_search_checks_live_tracklist(tmp_path: Path, changed_during_lookup: bool) -> None:
+@pytest.mark.parametrize("library_edit", ["", "duration", "removed"])
+async def test_pending_year_search_checks_live_tracklist(tmp_path: Path, library_edit: str) -> None:
     """Use fresh durations and leave an album queued when its evidence changes during the lookup."""
     updater = await pending_recovery_updater(tmp_path, "initialize")
     queue = updater.deps.pending_verification_service
     before = await queue.get_entry("Artist", "Album")
     tracks = await updater.track_processor.fetch_tracks_async(artist="Artist")
     current = [tracks[0].copy(duration_ms=141136), *tracks[1:]]
-    changed = [current[0].copy(duration_ms=183400), *current[1:]]
-    fetch = AsyncMock(side_effect=[current, changed if changed_during_lookup else current])
+    observed = {"": current, "duration": [current[0].copy(duration_ms=183400), *current[1:]], "removed": []}
+    fetch = AsyncMock(side_effect=[current, observed[library_edit]])
 
     async def score_year(
         *_inputs: object, tracklist: Callable[[], Awaitable[tuple[CatalogTrack, ...]]], **_options: object
@@ -1933,9 +1933,9 @@ async def test_pending_year_search_checks_live_tracklist(tmp_path: Path, changed
         assert await updater.run_scheduled_pending("changed-search")
 
     schedule = json.loads(updater.pending_reports.schedule_path.read_text(encoding="utf-8"))
-    assert schedule["early_retries"] == ([["Artist", "Album"]] if changed_during_lookup else [])
-    assert (tmp_path / "library").read_text(encoding="utf-8") == ("1999" if changed_during_lookup else "2004")
-    if changed_during_lookup:
+    assert schedule["early_retries"] == ([["Artist", "Album"]] if library_edit else [])
+    assert (tmp_path / "library").read_text(encoding="utf-8") == ("1999" if library_edit else "2004")
+    if library_edit:
         assert await queue.get_entry("Artist", "Album") == before
         cast(AsyncMock, updater.track_processor.update_track_async).assert_not_awaited()
 

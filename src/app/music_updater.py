@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -24,7 +25,7 @@ from core.models.metadata_utils import is_music_app_running
 from core.models.track_status import can_edit_metadata, is_available_status, is_prerelease_status
 from core.models.validators import is_valid_year
 from core.models.protocols import YearLookupFailedError, YearLookupUnavailableError
-from core.models.release_record import CatalogTrack, PlannedRelease, tracklist_evidence, tracklist_still_current
+from core.models.release_record import CatalogTrack, PlannedRelease, tracklist_evidence
 from core.run_tracking import IncrementalRunTracker
 from core.tracks.artist_renamer import ArtistRenamer
 from core.tracks.genre_manager import GenreManager
@@ -558,14 +559,13 @@ class MusicUpdater:
             return "locked"
         album_rows = [track for track in tracks if track.album == album and album_group_artist(track) == artist]
         album_tracks = _unique_pending_tracks(album_rows)
-        if not year or not album_tracks:
-            return None
-
-        if scored_tracklist and not isinstance(year, PlannedRelease):
-            observed_tracklist = tuple(CatalogTrack(track.name, track.duration_ms) for track in album_tracks)
-            if not tracklist_still_current(scored_tracklist, observed_tracklist):
+        if year and scored_tracklist and not isinstance(year, PlannedRelease):
+            observed = Counter(CatalogTrack(track.name, track.duration_ms) for track in album_tracks)
+            if observed != Counter(scored_tracklist):
                 self.console_logger.info("Deferred year update for '%s - %s': its tracklist changed since the lookup", artist, album)
                 return "tracklist_changed"
+        if not year or not album_tracks:
+            return None
         queue_guard = self.deps.pending_verification_service.hold_current_entry(entry) if journal is not None else nullcontext(True)
         async with queue_guard as is_current:
             if not is_current:
