@@ -38,7 +38,7 @@ if TYPE_CHECKING:
         LibraryDeltaCache,
         PendingAlbumEntry,
     )
-    from core.models.release_record import ReleaseRecord, YearLookupResult
+    from core.models.release_record import LibraryTracklist, ReleaseRecord, YearLookupResult
     from core.models.track_models import CachedApiResult
     from core.tracks.track_delta import TrackState
 
@@ -303,6 +303,7 @@ class ExternalApiServiceProtocol(Protocol):
         current_library_year: str | None = None,
         *,
         update_pending: bool = True,
+        tracklist: LibraryTracklist = (),
     ) -> YearLookupResult:
         """Determine the original release year for an album using optimized API calls and revised scoring.
 
@@ -315,6 +316,7 @@ class ExternalApiServiceProtocol(Protocol):
             album: Album name
             current_library_year: Current year in library (optional)
             update_pending: Whether the lookup owns updates to the pending queue
+            tracklist: Library tracks or an async reader used for competing years
 
         Returns:
             Tuple of (year_string, is_definitive, confidence_score, year_scores) where:

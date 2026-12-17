@@ -96,6 +96,12 @@ on run argv
 		on error
 			set releaseDateList to {}
 		end try
+		try
+			set durationList to duration of trackRef
+		on error errMsg number errNum
+			if errNum is not -1728 then error errMsg number errNum
+			set durationList to {}
+		end try
 
 		-- Loop through each track index and filter by status
 		repeat with idx from 1 to trackCount
@@ -126,8 +132,8 @@ on run argv
 					set release_date_raw to my item_or_missing(releaseDateList, idx)
 					set release_year to my extractYearFromDate(release_date_raw)
 
-					-- Output: track_id, track_name, track_artist, album_artist, track_album, track_genre, date_added, modification_date, track_status, track_year, release_year, "" (empty placeholder)
-					set trackFields to {track_id, track_name, track_artist, album_artist, track_album, track_genre, date_added, modification_date, track_status, track_year, release_year, ""}
+					set durationMS to my durationMilliseconds(my item_or_missing(durationList, idx))
+					set trackFields to {track_id, track_name, track_artist, album_artist, track_album, track_genre, date_added, modification_date, track_status, track_year, release_year, durationMS}
 
 					set oldDelimiters to AppleScript's text item delimiters
 					set AppleScript's text item delimiters to fieldSeparator
@@ -279,14 +285,28 @@ on serializePageRecord(trackRecord, fieldSeparator)
 			-- Some record classes omit this optional property.
 			if errNum is not -1728 then error errMsg number errNum
 		end try
+		set trackDuration to missing value
+		try
+			set trackDuration to duration of trackRecord
+		on error errMsg number errNum
+			if errNum is not -1728 then error errMsg number errNum
+		end try
 		set trackFields to {my text_or_empty(persistent ID of trackRecord), my text_or_empty(name of trackRecord), ¬
 			my text_or_empty(artist of trackRecord), my text_or_empty(album artist of trackRecord), ¬
 			my text_or_empty(album of trackRecord), my text_or_empty(genre of trackRecord), ¬
 			my formatDate(date added of trackRecord), my formatDate(modification date of trackRecord), ¬
-			statusText, my normalize_year(year of trackRecord), my extractYearFromDate(releaseDate), ""}
+			statusText, my normalize_year(year of trackRecord), my extractYearFromDate(releaseDate), my durationMilliseconds(trackDuration)}
 	end tell
 	return my joinValues(trackFields, fieldSeparator)
 end serializePageRecord
+
+
+on durationMilliseconds(secondsValue)
+	if secondsValue is missing value then return ""
+	set durationMS to (secondsValue * 1000) as integer
+	if durationMS ≤ 0 then return ""
+	return durationMS as text
+end durationMilliseconds
 
 
 on joinValues(valuesList, separator)

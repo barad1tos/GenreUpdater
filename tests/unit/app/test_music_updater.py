@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import os
 import sys
 import threading
@@ -22,7 +23,7 @@ from core.apple_script_names import NOTIFY_YEAR_CHANGES, UPDATE_PROPERTY
 from core.logger import LogFormat
 from core.models.cache_types import SNAPSHOT_VERSION, LibraryCacheMetadata, PendingAlbumEntry, VerificationReason
 from core.models.protocols import PendingVerificationServiceProtocol, YearLookupFailedError, YearLookupUnavailableError
-from core.models.release_record import CatalogRelease, PlannedRelease
+from core.models.release_record import CatalogRelease, CatalogTrack, PlannedRelease
 from core.models.track_models import ChangeLogEntry, TrackDict
 from core.models.year_repair import build_revert_targets
 from core.tracks.prerelease_handler import waits_for_album_release
@@ -423,7 +424,7 @@ class TestMusicUpdaterAllure:
         await pending.mark_for_verification("Artist", "Refreshed album")
         await other.initialize()
 
-        async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+        async def lookup(artist: str, album: str, *, update_pending: bool, **_options: object) -> tuple[str, bool, int, dict[str, int]]:
             """Commit concurrent queue changes while looking up the first album."""
             assert not update_pending
             if album == "First album":
@@ -456,7 +457,7 @@ class TestMusicUpdaterAllure:
         await pending.mark_for_verification("Artist", "Album")
         await other.initialize()
 
-        async def lookup(artist: str, album: str, *, update_pending: bool) -> tuple[str, bool, int, dict[str, int]]:
+        async def lookup(artist: str, album: str, *, update_pending: bool, **_options: object) -> tuple[str, bool, int, dict[str, int]]:
             """Refresh the selected album during lookup when requested."""
             assert not update_pending
             if refresh_at == "lookup":
@@ -693,7 +694,7 @@ class TestVerifyPendingUnavailable:
         with patch.object(updater, "_verify_single_pending_album", verify_album):
             await updater.run_verify_pending()
 
-        verify_album.assert_awaited_once_with(entries[1], "2001", ANY)
+        verify_album.assert_awaited_once_with(entries[1], "2001", ANY, scored_tracklist=())
         pending.remove_from_pending.assert_awaited_once_with("Up", "Here", expected_entry=entries[1])
         pending.update_verification_timestamp.assert_not_awaited()
         assert any(f"unavailable: {LogFormat.dim('1')}" in message for message in deps.console_logger.info_messages)
@@ -1161,7 +1162,7 @@ class TestPendingVerificationWrites:
         await updater.run_verify_pending(_force=force)
 
         if lock_during_lookup:
-            lookup.assert_awaited_once_with("A", "B", update_pending=False)
+            lookup.assert_awaited_once_with("A", "B", update_pending=False, tracklist=ANY)
         else:
             lookup.assert_not_awaited()
         if not provider_year:
@@ -1888,8 +1889,6 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
     original_attempts = await queue.get_attempt_count("Artist", "Album")
 
     assert await updater.run_scheduled_pending("changed-search")
-    lookup = cast(AsyncMock, updater.deps.external_api_service.get_album_year)
-    lookup.assert_awaited_once_with("Artist", "Album", update_pending=False)
     logger = cast("MockLogger", updater.console_logger)
     assert "Retrying pending year search early for 'Artist - Album' after a search release" in logger.info_messages
     assert await queue.get_attempt_count("Artist", "Album") == original_attempts + 1
@@ -1908,6 +1907,37 @@ async def test_scheduled_retry_preserves_pending_csv_and_snapshot_contract(tmp_p
     assert not await restarted.run_scheduled_pending("changed-search")
     assert list((tmp_path / "csv").glob("changes_pending_*.csv")) == [report]
     cast(AsyncMock, restarted.deps.external_api_service.get_album_year).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("library_edit", ["", "duration", "removed"])
+async def test_pending_year_search_checks_live_tracklist(tmp_path: Path, library_edit: str) -> None:
+    """Use fresh durations and leave an album queued when its evidence changes during the lookup."""
+    updater = await pending_recovery_updater(tmp_path, "initialize")
+    queue = updater.deps.pending_verification_service
+    before = await queue.get_entry("Artist", "Album")
+    tracks = await updater.track_processor.fetch_tracks_async(artist="Artist")
+    current = [tracks[0].copy(duration_ms=141136), *tracks[1:]]
+    observed = {"": current, "duration": [current[0].copy(duration_ms=183400), *current[1:]], "removed": []}
+    fetch = AsyncMock(side_effect=[current, observed[library_edit]])
+
+    async def score_year(
+        *_inputs: object, tracklist: Callable[[], Awaitable[tuple[CatalogTrack, ...]]], **_options: object
+    ) -> tuple[str, bool, int, dict[str, int]]:
+        """Request the live evidence when ranking years."""
+        assert await tracklist() == tuple(CatalogTrack(track.name, track.duration_ms) for track in current)
+        return "2004", True, 90, {"2004": 90}
+
+    cast(AsyncMock, updater.deps.external_api_service.get_album_year).side_effect = score_year
+    with patch.object(updater.track_processor, "fetch_tracks_async", fetch):
+        assert await updater.run_scheduled_pending("changed-search")
+
+    schedule = json.loads(updater.pending_reports.schedule_path.read_text(encoding="utf-8"))
+    assert schedule["early_retries"] == ([["Artist", "Album"]] if library_edit else [])
+    assert (tmp_path / "library").read_text(encoding="utf-8") == ("1999" if library_edit else "2004")
+    if library_edit:
+        assert await queue.get_entry("Artist", "Album") == before
+        cast(AsyncMock, updater.track_processor.update_track_async).assert_not_awaited()
 
 
 @pytest.mark.parametrize(

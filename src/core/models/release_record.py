@@ -1,9 +1,10 @@
 """The release record every provider client hands to the scorer and the provider result cache stores."""
 
 # Keep annotations evaluated so TypedDict exposes the correct runtime key metadata.
+from bisect import bisect_left
 from calendar import monthrange
-from collections import Counter
-from collections.abc import Iterable
+from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal, NotRequired, TypedDict, get_type_hints
@@ -38,9 +39,78 @@ class ReleaseRecord(_RequiredReleaseFields):
     itunes_artist_id: NotRequired[int]
     catalog_artist_id: NotRequired[int | str]
     artist_alias: NotRequired[str]  # Search name verified by catalog artist ID and release
+    catalog_release_id: NotRequired[str]  # Concrete edition used to retrieve the tracklist
+    catalog_storefront: NotRequired[str]  # iTunes storefront where the edition was found
 
 
 RELEASE_RECORD_REQUIRED_KEYS = frozenset(get_type_hints(_RequiredReleaseFields))
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogTrack:
+    """Track identity and optional playing time in milliseconds."""
+
+    name: str
+    duration_ms: int | None = None
+
+
+type LibraryTracklist = tuple[CatalogTrack, ...] | Callable[[], Awaitable[tuple[CatalogTrack, ...]]]
+
+
+class TracklistEvidence(TypedDict, total=False):
+    """Optional keyword argument for a year lookup with library track evidence."""
+
+    tracklist: tuple[CatalogTrack, ...]
+
+
+def tracklist_evidence(tracks: Iterable[CatalogTrack]) -> TracklistEvidence:
+    """Skip track lookup when an untimed single adds only its title."""
+    tracklist = tuple(tracks)
+    if len(tracklist) > 1 or any(track.duration_ms for track in tracklist):
+        return {"tracklist": tracklist}
+    return {}
+
+
+TRACKLIST_EXACT_BONUS = 28
+
+
+def _duration_groups(tracks: Sequence[CatalogTrack]) -> dict[str, list[int]]:
+    """Keep repeated track titles and their available durations together."""
+    groups: dict[str, list[int]] = defaultdict(list)
+    for track in tracks:
+        groups[normalize_for_matching(track.name)].append(track.duration_ms or 0)
+    return groups
+
+
+def tracklist_bonus(library: Sequence[CatalogTrack], catalog: Sequence[CatalogTrack], *, whole_seconds: bool) -> int:
+    """Reward a complete title match, with extra weight for reliable duration evidence."""
+    library_groups = _duration_groups(library)
+    catalog_groups = _duration_groups(catalog)
+    if (
+        not library_groups
+        or "" in library_groups
+        or {name: len(values) for name, values in library_groups.items()} != {name: len(values) for name, values in catalog_groups.items()}
+    ):
+        return 0
+
+    tolerance_ms = 1000 if whole_seconds else 1500
+    differences: list[int] = []
+    for name, library_values in library_groups.items():
+        library_times = sorted(value for value in library_values if value > 0)
+        catalog_times = sorted(value for value in catalog_groups[name] if value > 0)
+        for library_time in library_times:
+            index = bisect_left(catalog_times, library_time - tolerance_ms)
+            if index < len(catalog_times) and catalog_times[index] <= library_time + tolerance_ms:
+                differences.append(abs(library_time - catalog_times.pop(index)))
+        # Remaining known times need distinct untimed counterparts for this title.
+        if len(library_times) + len(catalog_times) > len(library_values):
+            return 0
+
+    if len(differences) != len(library):
+        return 8
+    if whole_seconds:
+        return 14
+    return 18 if any(differences) else TRACKLIST_EXACT_BONUS
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +121,7 @@ class CatalogRelease:
     release_id: str
     year: str
     track_names: tuple[str, ...]
+    tracklist: tuple[CatalogTrack, ...] = ()
 
     def matches_library(self, year: str, track_names: Iterable[str]) -> bool:
         """Check the settled library year and track names, preserving repeated titles."""

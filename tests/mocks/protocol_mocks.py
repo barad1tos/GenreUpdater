@@ -25,7 +25,7 @@ if TYPE_CHECKING:
         ExternalApiServiceProtocol,
         PendingVerificationServiceProtocol,
     )
-    from core.models.release_record import ReleaseRecord
+    from core.models.release_record import LibraryTracklist, ReleaseRecord
 
 
 class MockAppleScriptError(RuntimeError):
@@ -421,6 +421,7 @@ class MockExternalApiService:
         self.get_album_year_response: tuple[str | None, bool, int, dict[str, int]] = ("2020", True, 85, {"2020": 85})
         self.artist_activity_response: tuple[int | None, int | None] = (1990, None)
         self.get_album_year_calls: list[tuple[str, str, str | None]] = []
+        self.album_tracklists: list[LibraryTracklist] = []
         self.pending_update_flags: list[bool] = []
         self.artist_activity_requests: list[str] = []
         self.initialize_calls: list[bool] = []
@@ -441,6 +442,7 @@ class MockExternalApiService:
         current_library_year: str | None = None,
         *,
         update_pending: bool = True,
+        tracklist: LibraryTracklist = (),
     ) -> tuple[str | None, bool, int, dict[str, int]]:
         """Get album year from external sources.
 
@@ -449,11 +451,13 @@ class MockExternalApiService:
             album: Album name
             current_library_year: Current year in library
             update_pending: Whether the lookup owns updates to the pending queue
+            tracklist: Library tracks or an async reader for available evidence
 
         Returns:
             Tuple of (year, is_definitive, confidence_score, year_scores)
         """
         self.get_album_year_calls.append((artist, album, current_library_year))
+        self.album_tracklists.append(tracklist)
         self.pending_update_flags.append(update_pending)
         return self.get_album_year_response
 

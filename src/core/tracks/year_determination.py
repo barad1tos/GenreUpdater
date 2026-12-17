@@ -14,7 +14,7 @@ from core.debug_utils import debug
 from core.logger import PLAIN_TEXT
 from core.models.cache_types import VerificationReason
 from core.models.protocols import YearLookupFailedError
-from core.models.release_record import PlannedRelease
+from core.models.release_record import CatalogTrack, PlannedRelease, tracklist_evidence
 from core.models.track_status import is_prerelease_status
 from core.models.validators import is_empty_year, is_valid_year
 
@@ -23,6 +23,7 @@ from .year_utils import resolve_non_negative_float
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Sequence
 
     from core.models.protocols import (
         CacheServiceProtocol,
@@ -128,19 +129,22 @@ class YearDeterminator:
         """
         # No library hint: for a drifted album the most common year is the change itself, and the score resolver sides with
         # a hint that scores within 90% of the best candidate, which would confirm the change
-        answer = await self._query_providers(artist, album, None)
+        answer = await self._query_providers(artist, album, None, album_tracks)
         return await self._validate_provider_year(artist, album, album_tracks, answer) if isinstance(answer, ProviderAnswer) else None
 
-    async def _query_providers(self, artist: str, album: str, library_year: str | None) -> ProviderAnswer | PlannedRelease | None:
+    async def _query_providers(
+        self, artist: str, album: str, library_year: str | None, album_tracks: Sequence[TrackDict] = ()
+    ) -> ProviderAnswer | PlannedRelease | None:
         """Ask the providers for the album's year.
 
         Returns None when no provider knows the album. A lookup that no provider answered raises
         YearLookupUnavailableError and one that failed with an error YearLookupFailedError, so the caller leaves the
         album for the next run.
         """
+        evidence = tracklist_evidence(CatalogTrack(track.name, track.duration_ms) for track in album_tracks)
         try:
             year, is_definitive, confidence_score, year_scores = await self.external_api.get_album_year(
-                artist, album, current_library_year=library_year
+                artist, album, current_library_year=library_year, **evidence
             )
         except (OSError, ValueError, RuntimeError) as error:
             self.error_logger.exception("Year lookup failed for '%s - %s' (library year %s)", artist, album, library_year)
@@ -218,7 +222,7 @@ class YearDeterminator:
         if not force and (cached_year := await self._try_cached_year(artist, album)):
             return cached_year
         library_year = self.consistency_checker.get_most_common_year(album_tracks)
-        answer = await self._query_providers(artist, album, library_year)
+        answer = await self._query_providers(artist, album, library_year, album_tracks)
         if isinstance(answer, PlannedRelease):
             return answer
         if answer is None:

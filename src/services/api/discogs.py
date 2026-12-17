@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from core.analytics_decorator import track_instance_method
 from core.models.normalization import normalize_for_matching, search_names
-from core.models.release_record import CatalogRelease, has_released_year, released_catalog_year
+from core.models.release_record import CatalogRelease, CatalogTrack, has_released_year, released_catalog_year
 from core.models.script_detection import ScriptType, detect_primary_script
 
 from .api_base import BaseApiClient, ScoredRelease
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 
 # Discogs API v2 base URL
 DISCOGS_BASE_URL: str = "https://api.discogs.com"
+_RELEASE_ID = re.compile(r"[1-9][0-9]{0,19}")
+_TRACK_DURATION = re.compile(r"([0-9]{1,2}):([0-5][0-9])")
 
 
 # Discogs Type Definitions
@@ -134,11 +136,20 @@ def _release_artist_credit(rows: object) -> str:
     return " ".join(filter(None, parts))
 
 
-def _release_track_names(rows: object) -> tuple[str, ...] | None:
+def _duration_ms(value: object) -> int | None:
+    """Read a positive M:SS or MM:SS duration without assuming missing timings."""
+    match = _TRACK_DURATION.fullmatch(value.strip()) if isinstance(value, str) else None
+    if not match:
+        return None
+    minutes, seconds = map(int, match.groups())
+    return (minutes * 60 + seconds) * 1000 or None
+
+
+def _release_tracks(rows: object) -> tuple[CatalogTrack, ...] | None:
     """Read every playable track, descending into side or work indexes."""
     if not isinstance(rows, list):
         return None
-    names: list[str] = []
+    tracks: list[CatalogTrack] = []
     for row in rows:
         if not isinstance(row, dict):
             return None
@@ -146,16 +157,16 @@ def _release_track_names(rows: object) -> tuple[str, ...] | None:
             case "heading":
                 continue
             case "index":
-                if not (indexed_names := _release_track_names(row.get("sub_tracks"))):
+                if not (indexed_tracks := _release_tracks(row.get("sub_tracks"))):
                     return None
-                names.extend(indexed_names)
+                tracks.extend(indexed_tracks)
             case "track":
                 if not isinstance(title := row.get("title"), str) or not title.strip() or row.get("sub_tracks"):
                     return None
-                names.append(title)
+                tracks.append(CatalogTrack(title, _duration_ms(row.get("duration"))))
             case _:
                 return None
-    return tuple(names)
+    return tuple(tracks)
 
 
 class DiscogsClient(BaseApiClient):
@@ -202,6 +213,17 @@ class DiscogsClient(BaseApiClient):
         details = await self._fetch_discogs_release_details(release_id)
         return self._read_catalog_release(details, release_id, artist, titles)
 
+    async def get_release_tracklist(self, release: ReleaseRecord) -> tuple[CatalogTrack, ...] | None:
+        """Read the playable tracklist for the concrete Discogs edition in a search result."""
+        catalog_id = release.get("catalog_release_id")
+        if not isinstance(catalog_id, str) or not _RELEASE_ID.fullmatch(catalog_id):
+            return None
+        release_id = int(catalog_id)
+        details = await self._fetch_discogs_release_details(release_id)
+        if not details or type(details.get("id")) is not int or details["id"] != release_id:
+            return None
+        return _release_tracks(details.get("tracklist")) or None
+
     @staticmethod
     def _catalog_release_ids(response: dict[str, Any] | None, artist: str, titles: tuple[str, str]) -> set[int]:
         """Collect release IDs from a complete search, excluding master records."""
@@ -239,10 +261,10 @@ class DiscogsClient(BaseApiClient):
         ):
             return None
         year = released_catalog_year(details.get("released"), datetime.now(UTC).date(), stated_year=self._extract_year_from_detail_data(details))
-        tracks = _release_track_names(details.get("tracklist"))
+        tracks = _release_tracks(details.get("tracklist"))
         if year is None or not tracks:
             return None
-        return CatalogRelease("discogs", str(release_id), year, tracks)
+        return CatalogRelease("discogs", str(release_id), year, tuple(track.name for track in tracks), tracklist=tracks)
 
     @track_instance_method("discogs_release_details")
     async def _fetch_discogs_release_details(self, release_id: int) -> dict[str, Any] | None:
@@ -654,6 +676,9 @@ class DiscogsClient(BaseApiClient):
         # The master year as the release-group date, so the year-difference penalty applies as for MusicBrainz
         if master_year is not None:
             record["releasegroup_first_date"] = str(master_year)
+        release_id = str(item.get("id", ""))
+        if item.get("type") == "release" and _RELEASE_ID.fullmatch(release_id):
+            record["catalog_release_id"] = release_id
         return record
 
     def score_records(

@@ -12,11 +12,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from core.models.protocols import YearLookupUnavailableError
-from core.models.release_record import CatalogRelease
+from core.models.release_record import CatalogRelease, CatalogTrack, tracklist_bonus
 from services.api.api_base import ScoredRelease
 from services.api.orchestrator import ExternalApiOrchestrator
 from services.api.request_executor import ApiRequestError
-from tests.factories import create_test_app_config
+from services.api.year_scoring import ArtistContext
+from tests.factories import create_test_app_config, release_record
 
 if TYPE_CHECKING:
     from core.models.track_models import AppConfig
@@ -134,6 +135,55 @@ async def orchestrator(
 
     if orch.session is not None and not orch.session.closed:
         await orch.close()
+
+
+@pytest.mark.parametrize("source", ["itunes", "musicbrainz", "discogs"])
+async def test_year_search_uses_matching_tracklist_to_rank_editions(orchestrator: ExternalApiOrchestrator, source: str) -> None:
+    """A complete match can beat a close edition with the same title and a different track duration."""
+    await orchestrator.initialize()
+    orchestrator.discogs_token = str(orchestrator.config.year_retrieval.api_auth.discogs_token or "")
+    clients = {"itunes": orchestrator.applemusic_client, "musicbrainz": orchestrator.musicbrainz_client, "discogs": orchestrator.discogs_client}
+    library = (CatalogTrack("Поламана любов", 141136),)
+    matching_time = 141000 if source == "discogs" else 141136
+    records = [
+        ScoredRelease(**release_record(title="Поламана любов", artist="Artist", year=year, source=source, catalog_release_id=identity), score=score)
+        for year, score, identity in (("2019", 82, "1"), ("2020", 77, "2"))
+    ]
+    lookup = AsyncMock(side_effect=[(CatalogTrack("Поламана любов", 147000),), (CatalogTrack("Поламана любов", matching_time),)])
+    read_library = AsyncMock(return_value=library)
+    inputs = ("Artist", "Поламана любов", "Artist", "Поламана любов", ArtistContext())
+    with (
+        patch.object(orchestrator, "_initialize_year_search", AsyncMock(return_value=inputs)),
+        patch.object(orchestrator, "_fetch_all_api_results", AsyncMock(return_value=records)),
+        patch.object(clients[source], "get_release_tracklist", lookup, create=True),
+    ):
+        year, _, _, scores = await orchestrator.get_album_year("Artist", "Поламана любов", tracklist=read_library, update_pending=False)
+
+    assert year == "2020"
+    assert scores["2020"] > scores["2019"] == 82
+    assert [record["score"] for record in records] == [82, 77]
+    assert lookup.await_count == 2
+    read_library.assert_awaited_once_with()
+
+
+@pytest.mark.parametrize(
+    ("catalog", "whole_seconds", "bonus"),
+    [
+        ((CatalogTrack("Again", 141136), CatalogTrack("again", 234000)), False, 28),
+        ((CatalogTrack("Again", 142000), CatalogTrack("again", 234000)), False, 18),
+        ((CatalogTrack("Again", 141000), CatalogTrack("again", 234000)), True, 14),
+        ((CatalogTrack("Again", 141136), CatalogTrack("Again")), False, 8),
+        ((CatalogTrack("Again", 154000), CatalogTrack("Again")), False, 0),
+        ((CatalogTrack("Again", 154000), CatalogTrack("again", 234000)), False, 0),
+        ((CatalogTrack("Again", 141136), CatalogTrack("Other", 234000)), False, 0),
+        ((CatalogTrack("Again", 141136),), False, 0),
+    ],
+)
+def test_tracklist_bonus_respects_duplicates_and_duration_precision(catalog: tuple[CatalogTrack, ...], whole_seconds: bool, bonus: int) -> None:
+    """A matching length at one position is insufficient for a partial or conflicting tracklist."""
+    library = (CatalogTrack("Again", 234000), CatalogTrack("Again", 141136))
+
+    assert tracklist_bonus(library, catalog, whole_seconds=whole_seconds) == bonus
 
 
 @pytest.mark.parametrize("source", ["itunes", "discogs", "musicbrainz", "musicbrainz_without_discogs", "no_proof"])

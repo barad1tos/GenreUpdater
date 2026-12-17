@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tests.factories import fetch_and_score
+from tests.factories import fetch_and_score, release_record
 
 import time
 import inspect
@@ -62,8 +62,8 @@ async def test_pending_catalog_release_uses_concrete_discogs_id_and_tracklist(de
         artist_credits = [{"name": catalog_artist, "join": None}]
     tracklist = [
         {"type_": "heading", "title": "Side A"},
-        {"type_": "track", "position": "A1", "title": "Хто ти"},
-        {"type_": "track", "position": "A2", "title": "Друг"},
+        {"type_": "track", "position": "A1", "title": "Хто ти", "duration": "3:04"},
+        {"type_": "track", "position": "A2", "title": "Друг", "duration": "3:64"},
     ]
     detail = {
         "id": hit["id"],
@@ -113,12 +113,32 @@ async def test_pending_catalog_release_uses_concrete_discogs_id_and_tracklist(de
     else:
         assert evidence is not None
         assert (evidence.provider, evidence.release_id, evidence.year, evidence.track_names) == ("discogs", "123456", "2020", ("Хто ти", "Друг"))
+        assert [(track.name, track.duration_ms) for track in evidence.tracklist] == [("Хто ти", 184_000), ("Друг", None)]
         assert request.await_args_list[-1].args[1].endswith("/releases/123456")
         assert [call.kwargs["params"].get("release_title") for call in request.await_args_list] == ["Друже", None]
     if defect == "numbered_namesakes":
         assert request.await_count == 1
     if defect in {"different_release", "ambiguous", "paginated", "master", "unrelated_search_title", "wrong_search_artist", "invalid_release_id"}:
         assert request.await_count == 2
+
+
+@pytest.mark.parametrize("detail_id", [123456, 654321])
+async def test_read_scored_discogs_release_tracklist(detail_id: int) -> None:
+    """Use the exact Discogs release ID, never the master ID."""
+    request = AsyncMock(return_value={"id": detail_id, "tracklist": [{"type_": "track", "title": "Original", "duration": "02:14"}]})
+    client = TestDiscogsClientAllure.create_discogs_client(mock_api_request=request)
+    release = release_record(source="discogs", catalog_release_id="123456")
+
+    tracks = await client.get_release_tracklist(release)
+
+    request.assert_awaited_once_with("discogs", "https://api.discogs.com/releases/123456", params={})
+    if detail_id == 123456:
+        assert tracks is not None
+        assert [(track.name, track.duration_ms) for track in tracks] == [("Original", 134_000)]
+    else:
+        assert tracks is None
+    assert await client.get_release_tracklist(release_record(source="discogs", catalog_release_id="../masters/123456")) is None
+    assert request.await_count == 1
 
 
 class TestDiscogsClientAllure:
@@ -223,6 +243,7 @@ class TestDiscogsClientAllure:
         assert release["title"] == "Abbey Road"  # Extracted album part only
         assert release["year"] == "2020"
         assert release["source"] == "discogs"
+        assert release["catalog_release_id"] == "123456"
         assert "score" in release
 
         # Verify API was called
@@ -595,6 +616,7 @@ class TestRecordsAndScoring:
 
         expected = [(5163802, "2020")] if outcome in {"verified", "reverse", "linked-alias"} else []
         assert [(result["catalog_artist_id"], result["year"]) for result in results] == expected
+        assert [result["catalog_release_id"] for result in results] == (["101"] if expected else [])
 
     @staticmethod
     def create_region_aware_client(request: AsyncMock) -> DiscogsClient:

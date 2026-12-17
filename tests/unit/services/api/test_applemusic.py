@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from tests.factories import create_test_app_config, fetch_and_score
+from tests.factories import create_test_app_config, fetch_and_score, release_record
 
+import json
 import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -77,6 +78,7 @@ async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_ma
     title = "Поламана любов"
     original = {
         "wrapperType": "collection",
+        "collectionId": 1878102263,
         "artistId": 1469660799,
         "artistName": "Kate Soul & Олексій Копилов",
         "collectionName": f"{title} - Single",
@@ -84,6 +86,7 @@ async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_ma
     }
     radio_edit = {
         **original,
+        "collectionId": 1882005731,
         "artistId": 1155477244,
         "artistName": "Pivovarov Prod, Kate Soul & Олексій Копилов",
         "collectionName": f"{title} (Radio Edit) - Single",
@@ -107,6 +110,8 @@ async def test_cyrillic_album_search_tries_ukrainian_storefront_without_exact_ma
     releases = await fetch_and_score(client, artist, title, ArtistContext())
 
     assert [(release["title"], release["release_date"]) for release in releases] == [(f"{title} - Single", "2026-02-26")]
+    assert releases[0].get("catalog_release_id") == "1878102263"
+    assert releases[0].get("catalog_storefront", "US") == ("US" if primary_result == "released-original" else "UA")
     storefronts = [request.kwargs["params"]["country"] for request in mock_api_request_func.await_args_list]
     assert storefronts == (["US"] if primary_result == "released-original" else ["US", "UA"])
     assert all(request.kwargs["params"]["entity"] == "album" for request in mock_api_request_func.await_args_list)
@@ -150,7 +155,7 @@ async def test_storefront_fallback_preserves_primary_artist_lookup(
     assert mock_api_request_func.await_args_list[-1].kwargs["url"].endswith("/lookup")
 
 
-@pytest.mark.parametrize("defect", ["", "different_collection", "missing_track", "wrong_credit"])
+@pytest.mark.parametrize("defect", ["", "different_collection", "missing_track", "wrong_credit", "duplicate_song", "foreign_song"])
 async def test_catalog_release_requires_unambiguous_identity(client: AppleMusicClient, mock_api_request_func: AsyncMock, defect: str) -> None:
     """Use the regional collection by ID only when both searches agree and its songs are complete."""
     artist = "Small Depo & DK Energetyk"
@@ -165,12 +170,16 @@ async def test_catalog_release_requires_unambiguous_identity(client: AppleMusicC
     }
     other = collection | {"collectionId": 111} if defect == "different_collection" else collection
     lookup_collection = collection | {"artistName": "Another Artist"} if defect == "wrong_credit" else collection
-    songs = [
-        {"wrapperType": "track", "collectionId": collection["collectionId"], "trackId": track_id, "trackName": name}
-        for track_id, name in enumerate(("Хто ти", "Друг"), start=1)
+    songs: list[dict[str, Any]] = [
+        {"wrapperType": "track", "collectionId": collection["collectionId"], "trackId": 1, "trackName": "Хто ти", "trackTimeMillis": 141136},
+        {"wrapperType": "track", "collectionId": collection["collectionId"], "trackId": 2, "trackName": "Друг", "trackTimeMillis": True},
     ]
     if defect == "missing_track":
         songs.pop()
+    if defect == "duplicate_song":
+        songs[1]["trackId"] = 1
+    if defect == "foreign_song":
+        songs[1]["collectionId"] = 111
     mock_api_request_func.side_effect = [
         {"results": []},
         {"results": [collection]},
@@ -185,10 +194,50 @@ async def test_catalog_release_requires_unambiguous_identity(client: AppleMusicC
     else:
         assert result is not None
         assert (result.provider, result.release_id, result.year, result.track_names) == ("itunes", "6838291582", "2020", ("Хто ти", "Друг"))
+        assert [(track.name, track.duration_ms) for track in result.tracklist] == [("Хто ти", 141136), ("Друг", None)]
     calls = [request.kwargs["params"] for request in mock_api_request_func.await_args_list]
     assert [params["country"] for params in calls] == (["US", "UA", "UA"] if defect == "different_collection" else ["US", "UA", "UA", "UA"])
     if not defect:
         assert calls[-1]["id"] == "6838291582"
+
+
+@pytest.mark.parametrize("year", ["2026", "2025"])
+async def test_load_release_tracklist_by_collection_id(client: AppleMusicClient, mock_api_request_func: AsyncMock, year: str) -> None:
+    """Read comparison evidence without a title search and from the original storefront."""
+    record = release_record(
+        title="Поламана любов - Single", artist="Kate Soul & Олексій Копилов", year=year, catalog_release_id="1878102263", catalog_storefront="UA"
+    )
+    collection = {
+        "wrapperType": "collection",
+        "collectionId": 1878102263,
+        "collectionName": record["title"],
+        "artistName": record["artist"],
+        "releaseDate": "2026-02-26T08:00:00Z",
+        "trackCount": 1,
+    }
+    song = {"wrapperType": "track", "collectionId": 1878102263, "trackId": 1878102264, "trackName": "Поламана любов", "trackTimeMillis": 141136}
+    mock_api_request_func.return_value = {"results": [collection, song]}
+
+    tracks = await client.get_release_tracklist(record)
+
+    if year == "2026":
+        assert tracks is not None
+        assert [(track.name, track.duration_ms) for track in tracks] == [("Поламана любов", 141136)]
+    else:
+        assert tracks is None
+    mock_api_request_func.assert_awaited_once_with(
+        api_name="itunes", url="https://itunes.apple.com/lookup", params={"id": "1878102263", "country": "UA", "entity": "song", "limit": "200"}
+    )
+
+
+@pytest.mark.parametrize("bad_fields", [{"catalog_release_id": 1878102263}, {"catalog_storefront": ["UA"]}, {"catalog_storefront": "U A"}])
+async def test_tracklist_ignores_invalid_cached_fields(
+    client: AppleMusicClient, mock_api_request_func: AsyncMock, bad_fields: dict[str, object]
+) -> None:
+    """Malformed optional provider fields in a cached record cannot interrupt a year lookup."""
+    record: ReleaseRecord = json.loads(json.dumps({**release_record(catalog_release_id="1878102263"), **bad_fields}))
+    assert await client.get_release_tracklist(record) is None
+    mock_api_request_func.assert_not_awaited()
 
 
 @pytest.mark.parametrize("catalog_title", ["Home / Else (Deluxe Edition)", "Home / Other (Live)"])
@@ -1535,7 +1584,8 @@ class TestSharedRecordShape:
     async def test_records_have_the_shared_release_fields(
         self, sample_itunes_result: dict[str, Any], cached_genre: str | None, tmp_path: Path
     ) -> None:
-        """Preserve provider records with a populated, empty, or absent genre in the cache."""
+        """Preserve collection identity and a populated, empty, or absent genre in the cache."""
+        sample_itunes_result["collectionId"] = 1065973699
         if not cached_genre:
             sample_itunes_result.pop("primaryGenreName")
         client = AppleMusicClient(
@@ -1549,6 +1599,7 @@ class TestSharedRecordShape:
         [record] = await client.fetch_release_records("pink floyd", "the dark side of the moon")
 
         assert (record["label"], record["source"], record["genre"]) == ("℗ 1973 Pink Floyd Records", "itunes", cached_genre or "")
+        assert record.get("catalog_release_id") == "1065973699"
         if cached_genre is None:
             record.pop("genre")
 

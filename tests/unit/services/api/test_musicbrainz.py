@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tests.factories import fetch_and_score
+from tests.factories import fetch_and_score, release_record
 
 import asyncio
 from datetime import UTC, datetime
@@ -70,7 +70,7 @@ async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_medi
         "id": different_id if defect == "wrong_id" else release_id,
         "date": release_dates.get(defect, "2020-03"),
         "media": [
-            {"track-count": 1, "tracks": [{"id": first_track_id, "title": "First"}]},
+            {"track-count": 1, "tracks": [{"id": first_track_id, "title": "First", "length": 184731, "recording": {"length": 185000}}]},
             {
                 "track-count": 2 if defect == "incomplete" else 1,
                 "tracks": [{"id": first_track_id if defect == "repeated_track" else "89aa455a-fedd-4542-9c3a-56c2b9284105", "title": "Again"}],
@@ -110,6 +110,7 @@ async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_medi
             expected_year,
             ("First", "Again"),
         )
+        assert [(track.name, track.duration_ms) for track in evidence.tracklist] == [("First", 184_731), ("Again", None)]
         assert request.await_args_list[-1].args[1].endswith(f"/release/{release_id}")
         assert "recordings" in request.await_args_list[-1].kwargs["params"]["inc"]
     if defect in {"different_release", "paginated", "unrelated_search_title", "missing_search_credit", "invalid_release_id"}:
@@ -117,6 +118,29 @@ async def test_pending_catalog_release_uses_concrete_musicbrainz_id_and_all_medi
     if not defect:
         assert request.await_count == 2
         assert request.await_args_list[0].kwargs["params"]["query"].endswith('AND release:"Together"')
+
+
+@pytest.mark.parametrize("count", [1, 2])
+async def test_read_scored_musicbrainz_release_tracklist(count: int) -> None:
+    """Require a complete release tracklist, preserving names and edition track lengths."""
+    release_id = "89aa455a-fedd-4542-9c3a-56c2b9284101"
+    track = {"id": "89aa455a-fedd-4542-9c3a-56c2b9284102", "title": "Original", "length": 134927, "recording": {"length": 133000}}
+    request = AsyncMock(return_value={"id": release_id, "media": [{"track-count": count, "tracks": [track]}]})
+    client = TestMusicBrainzClientAllure.create_musicbrainz_client(mock_api_request=request)
+    release = release_record(source="musicbrainz", catalog_release_id=release_id)
+
+    tracks = await client.get_release_tracklist(release)
+
+    request.assert_awaited_once_with(
+        "musicbrainz", f"{MUSICBRAINZ_BASE_URL}/release/{release_id}", params={"inc": "recordings+artist-credits+release-groups", "fmt": "json"}
+    )
+    if count == 1:
+        assert tracks is not None
+        assert [(track.name, track.duration_ms) for track in tracks] == [("Original", 134_927)]
+    else:
+        assert tracks is None
+    assert await client.get_release_tracklist(release_record(source="musicbrainz", catalog_release_id="../release-group/abc")) is None
+    assert request.await_count == 1
 
 
 class TestMusicBrainzClientAllure:
@@ -323,8 +347,22 @@ class TestMusicBrainzClientAllure:
         credit = [{"name": "The Beatles", "artist": {"name": "The Beatles"}}]
         releases = {
             "releases": [
-                {"id": "r-1", "title": "Abbey Road", "status": "Official", "date": "1969-09-26", "country": "GB", "artist-credit": credit},
-                {"id": "r-2", "title": "Abbey Road", "status": "Official", "date": "2019-09-27", "country": "US", "artist-credit": credit},
+                {
+                    "id": "89aa455a-fedd-4542-9c3a-56c2b9284101",
+                    "title": "Abbey Road",
+                    "status": "Official",
+                    "date": "1969-09-26",
+                    "country": "GB",
+                    "artist-credit": credit,
+                },
+                {
+                    "id": "89aa455a-fedd-4542-9c3a-56c2b9284102",
+                    "title": "Abbey Road",
+                    "status": "Official",
+                    "date": "2019-09-27",
+                    "country": "US",
+                    "artist-credit": credit,
+                },
             ]
         }
         return releases, release_group
@@ -337,6 +375,10 @@ class TestMusicBrainzClientAllure:
         scored = client.score_records(records, "the beatles", "abbey road", ArtistContext())
 
         assert [release["year"] for release in scored] == ["1969", "1969"]
+        assert {release["catalog_release_id"] for release in scored} == {
+            "89aa455a-fedd-4542-9c3a-56c2b9284101",
+            "89aa455a-fedd-4542-9c3a-56c2b9284102",
+        }
         assert all(release["score"] > 0 for release in scored)
 
     def test_another_release_by_the_artist_is_dropped(self) -> None:
@@ -720,6 +762,8 @@ class TestRecordsAndScoring:
         artist, catalog = ("Pianoboy", mixed) if "reverse" in outcome else (mixed, "Pianoboy")
         wanted = "6135b935-ef41-4c08-a95d-0b61628e47cb"
         namesake = "90402332-1095-43c8-81c0-b7f5abec5902"
+        wanted_release = "89aa455a-fedd-4542-9c3a-56c2b9284101"
+        namesake_release = "89aa455a-fedd-4542-9c3a-56c2b9284102"
 
         def credit(artist_id: str) -> list[dict[str, Any]]:
             """Return a MusicBrainz artist credit with a stable ID."""
@@ -761,7 +805,7 @@ class TestRecordsAndScoring:
                 "release-count": 2 if outcome == "release-page" else 1,
                 "releases": [
                     {
-                        "id": f"release-{group_id}",
+                        "id": wanted_release if owner == wanted else namesake_release,
                         "title": "Other" if outcome == "wrong-title" else "Home",
                         "artist-credit": credit(owner),
                         "date": "2020-01-01",
@@ -775,6 +819,7 @@ class TestRecordsAndScoring:
 
         expected = [(wanted, "2020")] if outcome in {"verified", "reverse"} else []
         assert [(result["catalog_artist_id"], result["year"]) for result in results] == expected
+        assert [result["catalog_release_id"] for result in results] == ([wanted_release] if expected else [])
 
     @pytest.mark.parametrize(
         ("media", "expected_format"),
