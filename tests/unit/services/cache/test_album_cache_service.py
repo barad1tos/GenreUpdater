@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import csv
+import os
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -164,6 +165,21 @@ class TestAlbumCacheService:
         mock_write.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_save_preserves_unchanged_album_file(self, tmp_path: Path) -> None:
+        """An unchanged album cache keeps its file identity and modification time."""
+        service = TestAlbumCacheService.create_service(create_test_app_config(logs_base_dir=str(tmp_path)))
+        await service.store_album_year("Artist", "Album", "2023")
+        await service.save_to_disk()
+        cache_file = service.album_years_cache_file
+        os.utime(cache_file, (100, 100))
+        before = cache_file.stat()
+
+        await service.save_to_disk()
+
+        after = cache_file.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+    @pytest.mark.asyncio
     async def test_skip_save_when_empty(self) -> None:
         """Test skipping save when cache is empty."""
         service = TestAlbumCacheService.create_service()
@@ -293,7 +309,7 @@ class TestAlbumCacheService:
         await service.store_album_year("Artist", "Album", "2023")
 
         with (
-            patch("tempfile.mkstemp", side_effect=OSError("Disk full")),
+            patch("services.cache.persistence.NamedTemporaryFile", side_effect=OSError("Disk full")),
             patch("core.logger.ensure_directory"),
             pytest.raises(OSError, match="Disk full"),
         ):
@@ -303,32 +319,23 @@ class TestAlbumCacheService:
 
     @pytest.mark.asyncio
     async def test_temp_file_cleanup_on_replace_failure(self, tmp_path: Path) -> None:
-        """Test temp file is cleaned up when replace operation fails."""
+        """A failed replacement keeps the previous CSV and removes the temporary file."""
         cache_path = tmp_path / "album_years.csv"
         service = TestAlbumCacheService.create_service()
         service.album_years_cache_file = cache_path
         await service.initialize()
         await service.store_album_year("Artist", "Album", "2023")
-        # Track temp file path
-        created_temp_path: str | None = None
-        original_mkstemp = tempfile.mkstemp
-
-        def tracking_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
-            """Track temp file path."""
-            nonlocal created_temp_path
-            fd, path = original_mkstemp(*args, **kwargs)
-            created_temp_path = path
-            return fd, path
+        await service.save_to_disk()
+        saved = cache_path.read_bytes()
+        await service.store_album_year("Artist", "Another album", "2024")
 
         with (
-            patch("tempfile.mkstemp", side_effect=tracking_mkstemp),
             patch.object(Path, "replace", side_effect=OSError("Replace failed")),
-            patch("core.logger.ensure_directory"),
             pytest.raises(OSError, match="Replace failed"),
         ):
             await service.save_to_disk()
-        assert created_temp_path is not None
-        assert not Path(created_temp_path).exists()
+        assert cache_path.read_bytes() == saved
+        assert list(tmp_path.iterdir()) == [cache_path]
 
     @pytest.mark.asyncio
     async def test_load_error_handling(self) -> None:

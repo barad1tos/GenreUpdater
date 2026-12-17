@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -260,6 +261,29 @@ class TestGenericCacheService:
 
             assert payload
             assert any(entry["value"] for entry in payload.values())
+
+    @pytest.mark.asyncio
+    async def test_save_preserves_unchanged_generic_file(self, tmp_path: Path) -> None:
+        """An unchanged payload stays in place, including its original TTL."""
+        service = TestGenericCacheService.create_service(create_test_app_config(logs_base_dir=str(tmp_path)))
+        service.set("persist_key", {"value": "data"}, ttl=60)
+        await service.save_to_disk()
+        cache_file = service.cache_file
+        os.utime(cache_file, (100, 100))
+        before = cache_file.stat()
+
+        await service.save_to_disk()
+
+        after = cache_file.stat()
+        assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+        saved = cache_file.read_bytes()
+        cache_file.write_bytes(saved.replace(b'"data"', b'"test"'))
+        assert cache_file.read_bytes() != saved
+
+        await service.save_to_disk()
+
+        assert cache_file.read_bytes() == saved
 
     @pytest.mark.asyncio
     async def test_save_to_disk_raises_when_write_fails(self, tmp_path: Path) -> None:
