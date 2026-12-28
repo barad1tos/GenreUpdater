@@ -3,7 +3,9 @@ repos:
     rev: v5.0.0
     hooks:
       - id: trailing-whitespace
+        stage_fixed: true
       - id: end-of-file-fixer
+        stage_fixed: true
       - id: check-yaml
       - id: check-added-large-files
         args: [ '--maxkb=500' ]
@@ -25,16 +27,18 @@ repos:
   # Use local tools from pyproject.toml (single source of truth)
   - repo: local
     hooks:
-      - id: ruff-format
-        name: ruff format
-        entry: uv run ruff format
+      - id: ruff-check
+        stage_fixed: true
+        name: ruff check
+        entry: uv run ruff check --fix
         language: system
         types: [python]
         pass_filenames: true
 
-      - id: ruff-check
-        name: ruff check
-        entry: uv run ruff check --fix
+      - id: ruff-format
+        stage_fixed: true
+        name: ruff format
+        entry: uv run ruff format
         language: system
         types: [python]
         pass_filenames: true
