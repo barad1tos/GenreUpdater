@@ -6,7 +6,7 @@ set -euo pipefail
 
 TITLE="${1:-Genre Updater}"
 MESSAGE="${2:-No message provided}"
-SOUND="${3:-Basso}"  # Basso for errors, Glass for success
+SOUND="${3:-Basso}" # Basso for errors, Glass for success
 
 # Values go in as run arguments, never spliced into the script, so quotes or backslashes
 # in an error snippet cannot break the AppleScript and swallow the notification

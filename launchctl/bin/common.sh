@@ -59,9 +59,9 @@ gu_current_release_tag() {
 # so a crashed run never leaves a stale lock. The PID is written for diagnostics only.
 gu_acquire_lock() {
     mkdir -p "$GU_STATE_DIR"
-    exec 9>> "$GU_LOCK_FILE"
+    exec 9>>"$GU_LOCK_FILE"
     lockf -s -t 0 9 || return 1
-    echo $$ > "$GU_LOCK_FILE"
+    echo $$ >"$GU_LOCK_FILE"
 }
 
 # Succeed if another process holds the daemon lock

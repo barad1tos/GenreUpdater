@@ -3,25 +3,25 @@ name: CI
 on:
   push:
     branches: [main, dev]
-    tags: ['v*']
+    tags: ["v*"]
     paths-ignore:
-      - '.github/**'
-      - 'docs/**'
-      - '**/*.md'
-      - 'LICENSE'
-      - '.gitignore'
+      - ".github/**"
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
   # No paths-ignore: Gate is a required check, so it must report on every PR; a path-filtered PR would wait for it forever
   pull_request:
     branches: [main]
   workflow_dispatch:
     inputs:
       release_mode:
-        description: 'Preview stable tags or publish the initial stable release from main'
+        description: "Preview stable tags or publish the initial stable release from main"
         type: choice
         default: plan
         options: [plan, bootstrap]
       release_bump:
-        description: 'Version increment for the bootstrap release'
+        description: "Version increment for the bootstrap release"
         type: choice
         default: patch
         options: [patch, minor, major]
@@ -54,7 +54,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --locked
@@ -91,12 +91,12 @@ jobs:
       - name: Trivy secret scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: 'v0.76.1'
-          scan-type: 'fs'
-          scan-ref: '.'
-          scanners: 'secret'
-          severity: 'HIGH,CRITICAL'
-          exit-code: '1'
+          version: "v0.76.1"
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "secret"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -107,7 +107,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --locked
@@ -152,7 +152,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --locked
@@ -205,7 +205,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --locked

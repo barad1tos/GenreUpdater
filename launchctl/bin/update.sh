@@ -24,7 +24,9 @@ fi
 gu_fetch_tags
 current_tag="$(gu_current_release_tag)"
 target_tag="$(gu_latest_release_tag)"
-[[ -n "$target_tag" ]] || { echo "No release tag (vX.Y.Z) found on origin." >&2; exit 1; }
+[[ -n "$target_tag" ]] || {
+    echo "No release tag (vX.Y.Z) found on origin." >&2; exit 1
+}
 
 echo "Deployed: ${current_tag:-<untagged>}"
 echo "Latest:   $target_tag"

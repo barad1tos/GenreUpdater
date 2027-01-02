@@ -10,7 +10,7 @@ on:
     branches: [main]
   schedule:
     # Daily, so a newly published CVE or a bot merge is scanned within a day
-    - cron: '17 4 * * *'
+    - cron: "17 4 * * *"
   workflow_dispatch:
 
 permissions:
@@ -33,18 +33,18 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           # Trivy skips the dev dependency group of uv.lock unless told otherwise
-          TRIVY_INCLUDE_DEV_DEPS: 'true'
+          TRIVY_INCLUDE_DEV_DEPS: "true"
         with:
-          version: 'v0.76.1'
-          scan-type: 'fs'
-          scan-ref: '.'
-          severity: 'HIGH,CRITICAL'
+          version: "v0.76.1"
+          scan-type: "fs"
+          scan-ref: "."
+          severity: "HIGH,CRITICAL"
           ignore-unfixed: true
-          format: 'sarif'
-          output: 'trivy-results.sarif'
+          format: "sarif"
+          output: "trivy-results.sarif"
           # Without it, the action drops the severity filter for SARIF, so LOW findings would fail the run
           limit-severities-for-sarif: true
-          exit-code: '1'
+          exit-code: "1"
 
       - name: Upload results to code scanning
         if: always()

@@ -4,15 +4,15 @@ on:
   push:
     branches: [main, dev]
     paths:
-      - 'src/**'
-      - 'main.py'
+      - "src/**"
+      - "main.py"
   pull_request:
     branches: [main]
     paths:
-      - 'src/**'
-      - 'main.py'
+      - "src/**"
+      - "main.py"
   schedule:
-    - cron: '0 3 * * 1'  # Weekly on Monday at 03:00 UTC
+    - cron: "0 3 * * 1" # Weekly on Monday at 03:00 UTC
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

@@ -20,8 +20,8 @@ coverage:
         if_ci_failed: error
 
 ignore:
-  - "src/core/models/protocols.py"  # Abstract protocols don't need coverage
-  - "src/stubs/**/*"                # Type stubs
+  - "src/core/models/protocols.py" # Abstract protocols don't need coverage
+  - "src/stubs/**/*" # Type stubs
 
 comment:
   layout: "header, diff, flags, files"

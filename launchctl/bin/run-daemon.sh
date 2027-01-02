@@ -22,9 +22,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/common.sh"
 
 DAEMON_LOG="$GU_LOGS_DIR/daemon.log"
-TIMEOUT_SECONDS=14400  # 4 hours
-FETCH_ATTEMPTS=13      # 12 waits of 5 s: about a minute when each attempt fails at once
-FETCH_TIMEOUT=30       # seconds per attempt, so a stalled transfer cannot hold the lock indefinitely
+TIMEOUT_SECONDS=14400 # 4 hours
+FETCH_ATTEMPTS=13     # 12 waits of 5 s: about a minute when each attempt fails at once
+FETCH_TIMEOUT=30      # seconds per attempt, so a stalled transfer cannot hold the lock indefinitely
 
 # === Logging and notifications ===
 log() {
@@ -57,9 +57,9 @@ rotate_log() {
     if [[ -f "$log_file" ]]; then
         local size
         size=$(stat -f%z "$log_file" 2>/dev/null || echo 0)
-        if (( size > max_bytes )); then
+        if ((size > max_bytes)); then
             mv -f "$log_file" "${log_file}.prev"
-            : > "$log_file"
+            : >"$log_file"
             log "Rotated $(basename "$log_file") (was ${size} bytes)"
         fi
     fi
@@ -78,8 +78,8 @@ fi
 
 # AppleScripts must come from the pinned clone, never from a development checkout
 scripts_dir="$(awk -F': *' '/^apple_scripts_dir:/ { print $2; exit }' "$GU_CONFIG_FILE")"
-scripts_dir="${scripts_dir%%[[:space:]]#*}"  # inline comment
-scripts_dir="${scripts_dir%"${scripts_dir##*[![:space:]]}"}"  # trailing whitespace
+scripts_dir="${scripts_dir%%[[:space:]]#*}"                  # inline comment
+scripts_dir="${scripts_dir%"${scripts_dir##*[![:space:]]}"}" # trailing whitespace
 scripts_dir="${scripts_dir#[\"\']}"
 scripts_dir="${scripts_dir%[\"\']}"
 scripts_dir="${scripts_dir/#\~/$HOME}"
@@ -116,7 +116,7 @@ first_git_error() {
                 ;;
         esac
         [[ -n "$line" ]] && last="$line"
-    done <<< "$1"
+    done <<<"$1"
     printf '%s\n' "${last:-no output}"
 }
 
@@ -127,19 +127,19 @@ fetch_release_tags() {
     while :; do
         fetch_status=0
         fetch_output="$(timeout "$FETCH_TIMEOUT" git -C "$GU_APP_DIR" "${GU_FETCH_TAGS_ARGS[@]}" 2>&1)" || fetch_status=$?
-        (( fetch_status == 0 )) && break
-        if (( fetch_status == 124 )); then
+        ((fetch_status == 0)) && break
+        if ((fetch_status == 124)); then
             # timeout(1) kills the fetch without a word and exits 124
             fetch_error="timed out after $FETCH_TIMEOUT s"
         else
-            printf '%s\n' "$fetch_output" >> "$DAEMON_LOG"
+            printf '%s\n' "$fetch_output" >>"$DAEMON_LOG"
             fetch_error="$(first_git_error "$fetch_output")"
         fi
         log "Fetch attempt $attempt failed: $fetch_error"
-        (( attempt++ < FETCH_ATTEMPTS )) || return 1
+        ((attempt++ < FETCH_ATTEMPTS)) || return 1
         sleep 5
     done
-    (( attempt == 1 )) || log "Fetch succeeded on attempt $attempt"
+    ((attempt == 1)) || log "Fetch succeeded on attempt $attempt"
     return 0
 }
 
@@ -156,7 +156,7 @@ if ! fetch_release_tags; then
     # release, where every failed year lookup would use up one of the album's verification attempts
     if ! has_default_route; then
         log "No network after $FETCH_ATTEMPTS fetch attempts; run skipped"
-        exit 75  # EX_TEMPFAIL
+        exit 75 # EX_TEMPFAIL
     fi
     # A notification has room for the cause, not for git's "unable to access '<url>': " prefix
     notify_cause="${fetch_error#"fatal: unable to access '"*"': "}"
@@ -168,8 +168,8 @@ target_tag="$(gu_latest_release_tag)"
 current_tag="$(gu_current_release_tag)"
 
 # --force on every run also discards any drift in tracked files
-git -C "$GU_APP_DIR" checkout --quiet --force --detach "refs/tags/$target_tag" >> "$DAEMON_LOG" 2>&1 \
-    || fail "Checkout of $target_tag failed" "Checkout of $target_tag failed"
+git -C "$GU_APP_DIR" checkout --quiet --force --detach "refs/tags/$target_tag" >>"$DAEMON_LOG" 2>&1 ||
+    fail "Checkout of $target_tag failed" "Checkout of $target_tag failed"
 
 if [[ "$current_tag" != "$target_tag" ]]; then
     log "Switched release: ${current_tag:-<untagged>} -> $target_tag"
@@ -192,7 +192,7 @@ sync_dependencies() {
 
     sync_exit=0
     sync_output=$(uv sync --frozen --no-dev 2>&1) || sync_exit=$?
-    echo "$sync_output" >> "$DAEMON_LOG"
+    echo "$sync_output" >>"$DAEMON_LOG"
 
     if [[ $sync_exit -eq 0 ]]; then
         return 0
@@ -203,7 +203,7 @@ sync_dependencies() {
 
     sync_exit=0
     sync_output=$(uv sync --frozen --no-dev 2>&1) || sync_exit=$?
-    echo "$sync_output" >> "$DAEMON_LOG"
+    echo "$sync_output" >>"$DAEMON_LOG"
 
     if [[ $sync_exit -eq 0 ]]; then
         log "Sync succeeded after venv cleanup"
@@ -222,7 +222,7 @@ log "Starting main pipeline ($target_tag)..."
 EXIT_CODE=0
 
 if timeout "$TIMEOUT_SECONDS" uv run --frozen --no-dev python main.py --config "$GU_CONFIG_FILE" \
-    >> "$GU_LOGS_DIR/stdout.log" 2>> "$GU_LOGS_DIR/stderr.log"; then
+    >>"$GU_LOGS_DIR/stdout.log" 2>>"$GU_LOGS_DIR/stderr.log"; then
     log "Main pipeline completed successfully"
     notify "Genre Updater" "Update completed successfully ($target_tag)" "Glass"
 else

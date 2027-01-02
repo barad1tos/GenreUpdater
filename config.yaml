@@ -20,8 +20,8 @@ apple_script_concurrency: 2
 # Based on benchmarks: 10 req/s provides +13% throughput and more stable latency
 apple_script_rate_limit:
   enabled: true
-  requests_per_window: 10  # Max requests per time window
-  window_size_seconds: 1.0  # Time window in seconds
+  requests_per_window: 10 # Max requests per time window
+  window_size_seconds: 1.0 # Time window in seconds
 
 applescript_timeout_seconds: 3600
 
@@ -71,7 +71,7 @@ database_verification:
   batch_size: 10
 
 pending_verification:
-  auto_verify_days: 14  # 0 = disabled
+  auto_verify_days: 14 # 0 = disabled
 
 development:
   test_artists: []
@@ -168,7 +168,7 @@ year_retrieval:
     absurd_year_threshold: 1970
     definitive_score_threshold: 50
     definitive_score_diff: 15
-    min_confidence_for_new_year: 30  # Minimum confidence to apply year when no existing year (Issue #105)
+    min_confidence_for_new_year: 30 # Minimum confidence to apply year when no existing year (Issue #105)
     preferred_countries:
       - us
       - gb
@@ -290,8 +290,8 @@ experimental:
   # Batch Updates - RISKY OPTIMIZATION
   # WARNING: May cause Music.app stability issues or data corruption
   # Only enable after thorough testing with small batch sizes
-  batch_updates_enabled: false  # Default: disabled for safety
-  max_batch_size: 5  # Start small (5-10 tracks), increase gradually if stable
+  batch_updates_enabled: false # Default: disabled for safety
+  max_batch_size: 5 # Start small (5-10 tracks), increase gradually if stable
 
 # -----------------------------------------------------------------------
 # 9. TEST MODE (DEPRECATED — use development.test_artists instead)

@@ -45,8 +45,8 @@ restore_agent() {
         mv -f "$plist_previous" "$PLIST_TARGET"
     fi
     echo "Install failed; reloading the previous LaunchAgent from $PLIST_TARGET" >&2
-    launchctl bootstrap "$LAUNCHD_DOMAIN" "$PLIST_TARGET" \
-        || echo "Reload failed; run: launchctl bootstrap $LAUNCHD_DOMAIN \"$PLIST_TARGET\"" >&2
+    launchctl bootstrap "$LAUNCHD_DOMAIN" "$PLIST_TARGET" ||
+        echo "Reload failed; run: launchctl bootstrap $LAUNCHD_DOMAIN \"$PLIST_TARGET\"" >&2
 }
 
 # Copy the first existing source to target, never overwriting target.
@@ -73,7 +73,7 @@ echo "=== Genre Updater Daemon Installer ==="
 
 step "Checking prerequisites"
 for tool in git uv timeout plutil; do
-    command -v "$tool" > /dev/null || die "'$tool' not found in PATH"
+    command -v "$tool" >/dev/null || die "'$tool' not found in PATH"
 done
 [[ -f "$PLIST_TEMPLATE" ]] || die "Plist template not found: $PLIST_TEMPLATE (run from a repository checkout)"
 # Checking out the release tag below would rewrite this script while it runs
@@ -90,16 +90,16 @@ fi
 gu_lock_is_held && die "A daemon run is in progress (lock: $GU_LOCK_FILE). Wait for it to finish, then re-run."
 
 step "Unloading LaunchAgent $GU_LABEL"
-if launchctl print "$LAUNCHD_SERVICE" > /dev/null 2>&1; then
+if launchctl print "$LAUNCHD_SERVICE" >/dev/null 2>&1; then
     agent_was_loaded=true
     trap restore_agent EXIT
     launchctl bootout "$LAUNCHD_SERVICE"
     # bootout returns before the service is gone; bootstrapping too early fails with "Input/output error"
     for _ in {1..50}; do
-        launchctl print "$LAUNCHD_SERVICE" > /dev/null 2>&1 || break
+        launchctl print "$LAUNCHD_SERVICE" >/dev/null 2>&1 || break
         sleep 0.2
     done
-    ! launchctl print "$LAUNCHD_SERVICE" > /dev/null 2>&1 || die "$GU_LABEL is still loaded after bootout"
+    ! launchctl print "$LAUNCHD_SERVICE" >/dev/null 2>&1 || die "$GU_LABEL is still loaded after bootout"
 else
     echo "  (was not loaded)"
 fi
@@ -114,8 +114,8 @@ rc=0
 migrate_file "$GU_CONFIG_FILE" "$LEGACY_APP/my-config.yaml" "$REPO_ROOT/my-config.yaml" || rc=$?
 case "$rc" in
     0)
-        if [[ -f "$LEGACY_APP/my-config.yaml" && -f "$REPO_ROOT/my-config.yaml" ]] \
-            && ! cmp -s "$LEGACY_APP/my-config.yaml" "$REPO_ROOT/my-config.yaml"; then
+        if [[ -f "$LEGACY_APP/my-config.yaml" && -f "$REPO_ROOT/my-config.yaml" ]] &&
+            ! cmp -s "$LEGACY_APP/my-config.yaml" "$REPO_ROOT/my-config.yaml"; then
             echo "  NOTE: the checkout's my-config.yaml differs from the migrated one. Review:"
             echo "        diff \"$REPO_ROOT/my-config.yaml\" \"$GU_CONFIG_FILE\""
         fi
@@ -166,8 +166,8 @@ if [[ "$(cat "$GU_CONFIG_FILE")" != "$config_before" ]]; then
     echo "  repointed state paths to $GU_STATE_DIR"
 fi
 for state_key in "${state_keys[@]}"; do
-    if grep -qE "^[[:space:]]*$state_key:" "$GU_CONFIG_FILE" \
-        && ! grep -qE "^[[:space:]]*$state_key: $GU_STATE_DIR/" "$GU_CONFIG_FILE"; then
+    if grep -qE "^[[:space:]]*$state_key:" "$GU_CONFIG_FILE" &&
+        ! grep -qE "^[[:space:]]*$state_key: $GU_STATE_DIR/" "$GU_CONFIG_FILE"; then
         echo "  WARN: $state_key was not repointed; set it to a file in $GU_STATE_DIR"
     fi
 done
@@ -208,8 +208,8 @@ if [[ -f "$PLIST_TARGET" && ! -f "$PLIST_LEGACY_BACKUP" ]] && grep -q "Applicati
 fi
 # Stage and lint first, so a bad template never replaces a working plist
 plist_staged="$PLIST_TARGET.new"
-sed "s|\$HOME|$HOME|g" "$PLIST_TEMPLATE" > "$plist_staged"
-plutil -lint "$plist_staged" > /dev/null || die "Invalid plist: $plist_staged"
+sed "s|\$HOME|$HOME|g" "$PLIST_TEMPLATE" >"$plist_staged"
+plutil -lint "$plist_staged" >/dev/null || die "Invalid plist: $plist_staged"
 if [[ -f "$PLIST_TARGET" ]]; then
     plist_previous="$PLIST_TARGET.previous"
     cp "$PLIST_TARGET" "$plist_previous"
@@ -220,7 +220,7 @@ trap - EXIT
 rm -f "$plist_previous"
 echo "  loaded $GU_LABEL"
 
-cat << EOF
+cat <<EOF
 
 === Installation complete ===
 Release: $release_tag
