@@ -2,7 +2,7 @@ name: Nightly (macOS)
 
 on:
   schedule:
-    - cron: '0 2 * * *' # nightly at 02:00 UTC
+    - cron: "0 2 * * *" # nightly at 02:00 UTC
   workflow_dispatch:
 
 concurrency:
@@ -28,7 +28,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --locked
@@ -59,7 +59,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: '3.13'
+          python-version: "3.13"
 
       - name: Install dependencies
         run: uv sync --locked
