@@ -743,8 +743,10 @@ class TestNoAnswerStaysNoAnswer:
         releases: list[ScoredRelease] = [candidate]
         if earlier:
             releases.append(release_for("2012", "2012-01-15"))
+        lookup_time = dt(2026, 12, 16, tzinfo=UTC)
+        orchestrator.year_score_resolver.current_year = lookup_time.year
         with patch("services.api.orchestrator.dt", wraps=dt) as clock:
-            clock.now.return_value = dt(2026, 12, 16, tzinfo=UTC)
+            clock.now.return_value = lookup_time
             result, _, _, _ = await orchestrator._process_api_results(
                 releases, artist=artist, album=album, log_artist=artist, log_album=album, current_library_year=None, update_pending=False
             )
