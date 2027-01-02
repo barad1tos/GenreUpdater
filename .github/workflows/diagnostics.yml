@@ -40,15 +40,15 @@ jobs:
           FIXTURE="tests/fixtures/pending_year_verification.csv"
           if [ ! -f "$FIXTURE" ]; then
             echo "::warning::pending_year_verification.csv not found. Skipping diagnostics."
-            echo "skip=true" >> $GITHUB_OUTPUT
+            echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             LINES=$(wc -l < "$FIXTURE" | tr -d ' ')
             echo "Found $LINES lines in pending_year_verification.csv"
             if [ "$LINES" -le 1 ]; then
               echo "::notice::No pending albums to diagnose"
-              echo "skip=true" >> $GITHUB_OUTPUT
+              echo "skip=true" >> "$GITHUB_OUTPUT"
             else
-              echo "skip=false" >> $GITHUB_OUTPUT
+              echo "skip=false" >> "$GITHUB_OUTPUT"
             fi
           fi
 
@@ -135,24 +135,26 @@ jobs:
       - name: Generate summary
         if: always()
         run: |
-          echo "## Diagnostics Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
+          {
+            echo "## Diagnostics Summary"
+            echo ""
 
-          if [ "${{ steps.check-fixture.outputs.skip }}" = "true" ]; then
-            echo ":warning: **Skipped** - No pending albums to diagnose" >> $GITHUB_STEP_SUMMARY
-          elif [ -f diagnostic_results.json ]; then
-            COUNT=$(cat diagnostic_results.json | python3 -c "import sys, json; print(len(json.load(sys.stdin)['diagnoses']))")
-            echo ":white_check_mark: **Diagnosed $COUNT albums**" >> $GITHUB_STEP_SUMMARY
+            if [ "${{ steps.check-fixture.outputs.skip }}" = "true" ]; then
+              echo ":warning: **Skipped** - No pending albums to diagnose"
+            elif [ -f diagnostic_results.json ]; then
+              COUNT=$(cat diagnostic_results.json | python3 -c "import sys, json; print(len(json.load(sys.stdin)['diagnoses']))")
+              echo ":white_check_mark: **Diagnosed $COUNT albums**"
 
-            if [ -f issue_results.json ]; then
-              CREATED=$(cat issue_results.json | python3 -c "import sys, json; d=json.load(sys.stdin); print(sum(1 for r in d['results'] if r['action']=='created'))")
-              UPDATED=$(cat issue_results.json | python3 -c "import sys, json; d=json.load(sys.stdin); print(sum(1 for r in d['results'] if r['action']=='updated'))")
-              echo "" >> $GITHUB_STEP_SUMMARY
-              echo "| Action | Count |" >> $GITHUB_STEP_SUMMARY
-              echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
-              echo "| Issues Created | $CREATED |" >> $GITHUB_STEP_SUMMARY
-              echo "| Issues Updated | $UPDATED |" >> $GITHUB_STEP_SUMMARY
+              if [ -f issue_results.json ]; then
+                CREATED=$(cat issue_results.json | python3 -c "import sys, json; d=json.load(sys.stdin); print(sum(1 for r in d['results'] if r['action']=='created'))")
+                UPDATED=$(cat issue_results.json | python3 -c "import sys, json; d=json.load(sys.stdin); print(sum(1 for r in d['results'] if r['action']=='updated'))")
+                echo ""
+                echo "| Action | Count |"
+                echo "|--------|-------|"
+                echo "| Issues Created | $CREATED |"
+                echo "| Issues Updated | $UPDATED |"
+              fi
+            else
+              echo ":x: **Failed** - Check logs for details"
             fi
-          else
-            echo ":x: **Failed** - Check logs for details" >> $GITHUB_STEP_SUMMARY
-          fi
+          } >> "$GITHUB_STEP_SUMMARY"
