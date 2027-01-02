@@ -13,7 +13,7 @@ import logging
 import secrets
 import time
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any
@@ -85,10 +85,9 @@ def _parse_retry_after(value: str | None) -> float | None:
     """Read the wait a Retry-After header asks for, in either its delta-seconds or its HTTP-date form; garbage gives None."""
     if not value:
         return None
-    try:
+    # A nonnumeric Retry-After can still be a valid HTTP date.
+    with suppress(ValueError):
         return max(float(value), 0.0)
-    except ValueError:
-        pass
     try:
         resume_at = parsedate_to_datetime(value)
     except (TypeError, ValueError):

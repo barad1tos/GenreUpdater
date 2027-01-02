@@ -42,7 +42,6 @@ if TYPE_CHECKING:
     from core.tracks.track_processor import TrackProcessor
 
 
-# noinspection PyArgumentEqualDefault
 async def run_full_resync(
     console_logger: logging.Logger,
     error_logger: logging.Logger,
