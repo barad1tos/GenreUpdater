@@ -387,27 +387,32 @@ end sampleDate
 
 
 @pytest.mark.skipif(OSASCRIPT is None, reason="osascript is macOS only")
-def test_id_lookup_emits_optional_duration_in_milliseconds() -> None:
-    """Serialize native records with duration and keep a record whose duration is absent."""
+def test_id_lookup_preserves_years_and_duration() -> None:
+    """Keep the editable year separate from the release year and report optional duration in milliseconds."""
     source = (SCRIPTS / FETCH_TRACKS_BY_IDS).read_text(encoding="utf-8")
     native_read = "properties of (first track of library playlist 1 whose persistent ID is trackIdText)"
     assert native_read in source
     source = _use_music_terms(source.replace(native_read, "my fixtureTrack(trackIdText)"))
     source += """
 on fixtureTrack(trackID)
+    set releasedAt to current date
+    set day of releasedAt to 1
+    set year of releasedAt to 2019
     using terms from application "Music"
         set fixture to {persistent ID:trackID, name:"Song", artist:"Artist", album artist:"Artist", album:"Album", ¬
             genre:"Jazz", date added:missing value, modification date:missing value, cloud status:"prerelease", year:2026}
-        if trackID is "TIMED" then return fixture & {duration:219.4676}
+        if trackID is "TIMED" then return fixture & {release date:releasedAt, duration:219.4676}
+        if trackID is "MISSING" then return fixture & {release date:missing value}
         return fixture
     end using terms from
 end fixtureTrack
 """
     assert OSASCRIPT is not None
-    result = subprocess.run([OSASCRIPT, "-", "TIMED,UNTIMED"], input=source, check=True, capture_output=True, text=True, timeout=10)
+    result = subprocess.run([OSASCRIPT, "-", "TIMED,UNTIMED,MISSING"], input=source, check=True, capture_output=True, text=True, timeout=10)
 
     rows = [row.split(FIELD_SEPARATOR) for row in result.stdout.rstrip("\r\n").split(LINE_SEPARATOR)]
-    assert [(row[0], len(row), row[8], row[11]) for row in rows] == [
-        ("TIMED", 12, "prerelease", "219468"),
-        ("UNTIMED", 12, "prerelease", ""),
+    assert [(row[0], len(row), row[8], row[9], row[10], row[11]) for row in rows] == [
+        ("TIMED", 12, "prerelease", "2026", "2019", "219468"),
+        ("UNTIMED", 12, "prerelease", "2026", "", ""),
+        ("MISSING", 12, "prerelease", "2026", "", ""),
     ]

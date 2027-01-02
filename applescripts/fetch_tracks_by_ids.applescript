@@ -129,7 +129,8 @@ on extractReleaseYear(trackRef)
         tell application "Music"
             set releaseDateValue to release date of trackRef
         end tell
-        return my formatDate(releaseDateValue)
+        if class of releaseDateValue is date then return (year of releaseDateValue) as text
+        return ""
     on error
         return ""
     end try
